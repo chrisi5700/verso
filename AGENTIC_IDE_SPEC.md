@@ -6,11 +6,11 @@ Draft 0.1 · 24 December 2026 · C++ review workflow
 
 Help a developer who reads the code understand and steer a change from the first working-tree diff to the final PR. Optimize the common case of one main agent, occasional delegated review and an occasional second branch. Give the code the most space. Keep the main conversation accessible while builds, searches and tangents run.
 
-**First usable release.** Open a local Git repository, browse and read any file in it, run one agent, read whole changed functions at a comfortable font size, leave several comments, submit them together, review what changed since submission and edit the PR draft. The reviewer should be able to do this without opening an external terminal.
+**First usable release.** Open a local Git repository, browse, read and edit any file in it, run one agent, read whole changed functions at a comfortable font size, leave several comments, submit them together, review what changed since submission and edit the PR draft. The reviewer should be able to do this without opening an external terminal.
 
 **Scope decisions.** Keep Git responsible for version history, rollback and selective staging. Keep operating instructions in skills and AGENTS.md. Respect the user's existing agent mode, including automatic execution. Exclude automatic restorable snapshots, selective implementation acceptance, edit collision warnings, scoped permission management, decision logs, semantic breakpoints, compiler error deduplication and automatic base-branch test comparisons. Never offer a zoom level that extracts changed statements from their surrounding code.
 
-The thirteen stories below define behavior. Milestone order, layout, internal types and provider choices are implementation proposals. Examples describe review fixtures derived from the developer's account. They are not measurements or claims about a checked-out repository.
+The fifteen stories below define behavior. Milestone order, layout, internal types and provider choices are implementation proposals. Examples describe review fixtures derived from the developer's account. They are not measurements or claims about a checked-out repository.
 
 ## 2. First implementation pass
 
@@ -86,7 +86,7 @@ As a developer, I want a search for `selection` to surface the class and file im
 
 As a developer, I want the agent, code and running work accessible together.
 
-- Proposed layout uses a collapsible change/search pane, central editor, dockable agent conversation and bottom drawer for processes, terminal, diagnostics and artifacts. Restore layout and per-task navigation history across sessions. Switching agents preserves unsent drafts, selection and scroll position.
+- Proposed layout uses a menu bar, an icon sidebar that switches between files, search and Git changes, a collapsible pane for the chosen one, central editor, dockable agent conversation and bottom drawer for processes, terminal, diagnostics and artifacts. Restore layout and per-task navigation history across sessions. Switching agents preserves unsent drafts, selection and scroll position.
 - Stream the main conversation. Allow interruption and a separate queue of follow-up messages that can be reordered, edited or removed until dispatched. Send the next message when the current turn finishes. Pause after interruption or error.
 - Support scratch buffers for pseudocode, direct attachments and per-agent usage/cost statistics where available. Mark estimates and missing data explicitly.
 
@@ -166,11 +166,35 @@ As a developer, I want to open and read any file, whether or not it changed, so 
 
 **Acceptance.** In a clean repository, reach any file from the tree and by name, follow a call to its definition in another file and return to the same line. In a repository with 10,000 files, expanding a folder and scrolling stay smooth. A 500-line generated HTML file with thousands of characters on each line opens without a visible wait.
 
+### US14 · Edit code
+
+As a developer, I want to fix what I notice while reading, without switching to another editor.
+
+- Support what any editor has: selection by mouse and keyboard, copy, cut, paste, undo, redo, find and replace, and a context menu for code, files and tabs. Old code can be selected and copied but not edited.
+- Keep highlighting, change marks, comments and review marks in step while typing. An edit to a reviewed function reopens it, whoever made it.
+- Mark files with unsaved edits and ask before closing them. Preserve encoding, line endings and the final newline.
+- An agent may write to a file that has unsaved edits here. Never overwrite either version silently. Keep the buffer, say that the file changed on disk and offer both versions for comparison. This protects unsaved text and does not track who else is editing.
+- Scroll long lines sideways with a visible scroll bar. Typing stays immediate in large files and while a language server is busy.
+
+**Acceptance.** Edit a function, undo and redo it, save it and see the change marks match `git diff`. Let an agent change the same file while it has unsaved edits, and lose neither version. Opening and saving a file without editing it leaves its bytes unchanged.
+
+### US15 · Find and adjust any command
+
+As a developer, I want to discover what the IDE can do and change how it looks and responds.
+
+- Define every command once, with its name, shortcut and availability. The menu bar, context menus, buttons and command search all use that definition, so none of them can disagree.
+- Ctrl+Shift+P searches all commands and shows their shortcuts. Ctrl+P opens files by name in the same popup. Use Cmd on macOS, along with its system menu bar.
+- Hovering over a button shows its name and current shortcut.
+- Settings cover fonts and sizes, themes, where old code appears, language servers and every shortcut. Keep them in a readable file with a page to edit them, and apply changes at once. Report conflicting shortcuts and invalid values, and keep the last working value.
+- Keep the toolbar for what is used constantly. Anything set once belongs in settings.
+
+**Acceptance.** Change a shortcut in settings. The menu, hint and command search all show the new one without a restart, and the old one stops working. Every command in the menus can be found and run from the command search.
+
 ## 4. Review loop and additional features
 
 ### Review checkpoints and feedback
 
-Keep review state separate from Git staging and commit history. Support comparisons against branch base, parent commit, a chosen Git revision, last agent turn, last feedback batch and a user-defined review checkpoint.
+Keep review state separate from Git staging and commit history. Support comparisons against branch base, parent commit, a chosen Git revision, last agent turn, last feedback batch and a user-defined review checkpoint. Choose a sensible comparison automatically and name it in the status bar. Change it through an action, not a permanent toolbar control.
 
 - Persist the comparison endpoints, symbol identity, reviewed content fingerprint and relevant surrounding context. Include changed callers or guards as a reason to flag context changes even when the function body matches.
 - A fingerprint can detect an edit but cannot reconstruct old text. For an exact incremental diff, retain only the necessary reviewed text or patch for the active comparison, or reference existing Git objects. This limited review data has no restore operation. If unavailable, show the full current diff and label the missing baseline.
@@ -212,6 +236,8 @@ Keep the first version in one application with testable modules. Only the machin
 | Repository | File listing, Git endpoints, merge base, index, working tree, renames, raw hunks and worktrees | Show raw status for binary, untracked or unsupported content |
 | Source index | Revision-specific syntax, declarations, definitions, calls, references and member uses | Paths and text search while indexing |
 | Change analysis | Block matching, symbol pairing, classification, dependency edges and grouping | Every unmatched hunk in an explicit group |
+| Editor | Text buffers, selection, undo, saving and external changes | Read-only view of the file on disk |
+| Actions | Every command, its shortcut, availability and settings | Built-in defaults when settings cannot be read |
 | Review | Comparison, marks, anchors, filters, feedback and navigation | Full current source on an ambiguous match |
 | Agent adapter | Session lifecycle, provider events, message queue, capabilities and attachments | Terminal with unavailable integrations clearly marked |
 | Execution | Admission, job state, process trees, output streams and artifacts | Observe only when launch control is unavailable |
@@ -247,7 +273,7 @@ Treat Jev as a candidate for bounded classification and ranking. Keep the model 
 
 ## 7. Release sequence and open experiments
 
-1. **Review loop.** Ship the end-to-end pass in section 2 with US01–02 basics, US05 file and symbol search, US06–07, US13, review checkpoints and batched feedback. Use one workspace and one provider.
+1. **Review loop.** Ship the end-to-end pass in section 2 with US01–02 basics, US05 file and symbol search, US06–07, US13–15, review checkpoints and batched feedback. Use one workspace and one provider.
 2. **Understanding and execution.** Add US03–04, US08–09 and US12. Validate old-revision navigation, logical ordering, hidden subprocess handling and resource controls.
 3. **Parallel work.** Add US10–11, stacked PR support and counterfactual review. Require working queue coverage for managed parallel build tests.
 4. **Refinement.** Complete semantic zoom, artifact browsing, build estimates, benchmark integration and additional providers.
