@@ -1,0 +1,405 @@
+//! Runs the reader against real repositories created by the user's `git`.
+
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+use verso_core::{LineIndex, RepoPath};
+use verso_git::{
+    Body, ChangeKind, ChangeSet, Comparison, Endpoint, Error, FileChange, Hunk, LineOrigin,
+    Repository,
+};
+
+struct TestRepo {
+    dir: TempDir,
+}
+
+impl TestRepo {
+    fn new() -> Self {
+        let repo = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo
+    }
+
+    fn with_files(files: &[(&str, &str)]) -> Self {
+        let repo = Self::new();
+        for (path, text) in files {
+            repo.write(path, text);
+        }
+        repo.commit("base");
+        repo
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.dir.path().join(path)
+    }
+
+    fn write(&self, path: &str, text: impl AsRef<[u8]>) {
+        let path = self.path(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn try_git(&self, args: &[&str]) -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(self.dir.path())
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn git(&self, args: &[&str]) {
+        assert!(self.try_git(args), "git {args:?} failed");
+    }
+
+    fn commit(&self, message: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", message]);
+    }
+
+    fn open(&self) -> Repository {
+        Repository::discover(self.dir.path()).unwrap()
+    }
+
+    fn staged(&self) -> ChangeSet {
+        let repo = self.open();
+        let head = Endpoint::Revision(repo.head().unwrap());
+        repo.diff(&Comparison::new(head, Endpoint::Index).unwrap())
+            .unwrap()
+    }
+
+    fn unstaged(&self) -> ChangeSet {
+        self.open().diff(&Comparison::unstaged()).unwrap()
+    }
+}
+
+fn path_of(file: &FileChange) -> String {
+    let version = file.after.as_ref().or(file.before.as_ref()).unwrap();
+    version.path.to_string()
+}
+
+fn hunks(file: &FileChange) -> &[Hunk] {
+    match &file.body {
+        Body::Text(hunks) => hunks,
+        Body::Binary => panic!("{} is binary", path_of(file)),
+    }
+}
+
+fn changed_lines(changes: &ChangeSet, file: &FileChange) -> Vec<String> {
+    hunks(file)
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .filter_map(|line| {
+            let marker = match line.origin {
+                LineOrigin::Context { .. } => return None,
+                LineOrigin::Removed { .. } => '-',
+                LineOrigin::Added { .. } => '+',
+            };
+            let text = String::from_utf8_lossy(changes.text(line)).into_owned();
+            Some(format!("{marker}{text}"))
+        })
+        .collect()
+}
+
+/// Checks every diff line against the full text of the side it came from.
+fn assert_locations_match(repo: &Repository, changes: &ChangeSet) {
+    for file in &changes.files {
+        let load = |version: Option<&_>| {
+            let text = version.map_or_else(Vec::new, |v| repo.read(v).unwrap());
+            (LineIndex::new(&text), text)
+        };
+        let before = load(file.before.as_ref());
+        let after = load(file.after.as_ref());
+        let check = |(index, text): &(LineIndex, Vec<u8>), number: usize, expected: &[u8]| {
+            let range = index.bytes(verso_core::LineRange {
+                start: number,
+                len: 1,
+            });
+            let line = &text[range.expect("line exists")];
+            assert_eq!(line.strip_suffix(b"\n").unwrap_or(line), expected);
+        };
+        for line in hunks(file).iter().flat_map(|hunk| &hunk.lines) {
+            let text = changes.text(line);
+            match line.origin {
+                LineOrigin::Context {
+                    before: old,
+                    after: new,
+                } => {
+                    check(&before, old, text);
+                    check(&after, new, text);
+                }
+                LineOrigin::Removed { before: old } => check(&before, old, text),
+                LineOrigin::Added { after: new } => check(&after, new, text),
+            }
+        }
+    }
+}
+
+/// The exit test for step 1 of the specification.
+#[test]
+fn staged_and_unstaged_edits_to_one_file_stay_separate() {
+    let repo = TestRepo::with_files(&[("a.cpp", "one\ntwo\nthree\n"), ("gone.cpp", "bye\n")]);
+    repo.write("a.cpp", "ONE\ntwo\nthree\n");
+    repo.git(&["add", "a.cpp"]);
+    repo.write("a.cpp", "ONE\ntwo\nTHREE\n");
+    std::fs::remove_file(repo.path("gone.cpp")).unwrap();
+    let index = std::fs::read(repo.path(".git/index")).unwrap();
+
+    let staged = repo.staged();
+    assert_eq!(staged.files.len(), 1);
+    assert_eq!(changed_lines(&staged, &staged.files[0]), ["-one", "+ONE"]);
+
+    let unstaged = repo.unstaged();
+    assert_eq!(unstaged.files.len(), 2);
+    assert_eq!(
+        changed_lines(&unstaged, &unstaged.files[0]),
+        ["-three", "+THREE"]
+    );
+    assert_eq!(unstaged.files[1].kind, ChangeKind::Deleted);
+    assert!(unstaged.files[1].after.is_none());
+    assert_eq!(changed_lines(&unstaged, &unstaged.files[1]), ["-bye"]);
+
+    assert_locations_match(&repo.open(), &staged);
+    assert_locations_match(&repo.open(), &unstaged);
+    assert_eq!(index, std::fs::read(repo.path(".git/index")).unwrap());
+}
+
+#[test]
+fn touched_file_is_not_a_change_and_does_not_rewrite_the_index() {
+    let repo = TestRepo::with_files(&[("a", "a\n"), ("b", "b\n")]);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(repo.path("a"))
+        .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    repo.write("b", "B\n");
+    let index = std::fs::read(repo.path(".git/index")).unwrap();
+
+    let changes = repo.unstaged();
+    repo.open().status().unwrap();
+
+    assert_eq!(changes.files.len(), 1);
+    assert_eq!(path_of(&changes.files[0]), "b");
+    assert_eq!(index, std::fs::read(repo.path(".git/index")).unwrap());
+}
+
+#[test]
+fn unusual_changes_are_all_reported() {
+    let odd = "we\"ird\t\\ ñ\u{1} name";
+    let repo = TestRepo::with_files(&[
+        ("link", "x\n"),
+        ("mode", "m\n"),
+        ("old name", "1\n2\n3\n4\n5\n"),
+        (odd, "q\n"),
+    ]);
+    std::fs::remove_file(repo.path("link")).unwrap();
+    symlink("mode", repo.path("link")).unwrap();
+    std::fs::set_permissions(repo.path("mode"), PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(repo.path("old name"), repo.path("new name")).unwrap();
+    repo.write("binary", b"a\0b");
+    repo.write(odd, "no newline");
+    repo.git(&["add", "-A"]);
+
+    let changes = repo.staged();
+    let find = |path: &str| {
+        changes
+            .files
+            .iter()
+            .find(|file| path_of(file) == path)
+            .unwrap()
+    };
+    assert_eq!(changes.files.len(), 5);
+    assert_eq!(find("binary").body, Body::Binary);
+    assert_eq!(find("link").kind, ChangeKind::TypeChanged);
+    assert_eq!(changed_lines(&changes, find("link")), ["-x", "+mode"]);
+    assert_eq!(find("mode").body, Body::Text(vec![]));
+    assert_eq!(find("mode").after.as_ref().unwrap().mode, 0o100755);
+    let renamed = find("new name");
+    assert_eq!(renamed.kind, ChangeKind::Renamed);
+    assert_eq!(
+        renamed.before.as_ref().unwrap().path,
+        RepoPath::from("old name")
+    );
+    assert_eq!(changed_lines(&changes, find(odd)), ["-q", "+no newline"]);
+    assert!(!hunks(find(odd))[0].lines[1].newline);
+
+    let status = repo.open().status().unwrap();
+    assert_eq!(status.tracked.len(), 5);
+    assert!(
+        status
+            .tracked
+            .iter()
+            .any(|entry| entry.original == Some(RepoPath::from("old name")))
+    );
+}
+
+#[test]
+fn text_that_looks_like_a_patch_stays_text() {
+    let repo = TestRepo::with_files(&[("a", "x\n"), ("b", "y\n")]);
+    repo.write("a", "diff --git a/b b/b\n@@ -1 +1 @@\n\\ odd\n-- x\n\n");
+    repo.write("b", "z\n");
+    let changes = repo.unstaged();
+    assert_eq!(changes.files.len(), 2);
+    assert_eq!(
+        changed_lines(&changes, &changes.files[0]),
+        [
+            "-x",
+            "+diff --git a/b b/b",
+            "+@@ -1 +1 @@",
+            "+\\ odd",
+            "+-- x",
+            "+"
+        ]
+    );
+    let hunk = &hunks(&changes.files[1])[0];
+    assert_eq!(changes.raw(hunk), b"@@ -1 +1 @@\n-y\n+z\n");
+}
+
+#[test]
+fn conflicts_are_listed_and_remain_readable() {
+    let repo = TestRepo::with_files(&[("f", "base\n"), ("z", "z\n")]);
+    repo.git(&["checkout", "-q", "-b", "other"]);
+    repo.write("f", "other\n");
+    repo.commit("other");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("f", "main\n");
+    repo.commit("main");
+    assert!(!repo.try_git(&["merge", "other"]));
+    repo.write("z", "Z\n");
+
+    let unstaged = repo.unstaged();
+    assert_eq!(unstaged.conflicted, [RepoPath::from("f")]);
+    assert_eq!(unstaged.files.len(), 2);
+    assert!(changed_lines(&unstaged, &unstaged.files[0]).contains(&"+other".to_owned()));
+    assert_eq!(repo.staged().conflicted, [RepoPath::from("f")]);
+    let status = repo.open().status().unwrap();
+    assert_eq!(status.conflicted, [RepoPath::from("f")]);
+}
+
+#[test]
+fn works_before_the_first_commit() {
+    let repo = TestRepo::new();
+    repo.write("staged", "s\n");
+    repo.git(&["add", "staged"]);
+    repo.write("dir/untracked", "u\n");
+
+    let staged = repo.staged();
+    assert_eq!(staged.files.len(), 1);
+    assert_eq!(staged.files[0].kind, ChangeKind::Added);
+    let status = repo.open().status().unwrap();
+    assert_eq!(status.head, None);
+    assert_eq!(status.branch.as_deref(), Some("main"));
+    assert_eq!(status.untracked, [RepoPath::from("dir/untracked")]);
+}
+
+#[test]
+fn reading_a_file_edited_since_the_diff_reports_stale() {
+    let repo = TestRepo::with_files(&[("a", "one\n")]);
+    repo.write("a", "two\n");
+    let changes = repo.unstaged();
+    let after = changes.files[0].after.as_ref().unwrap();
+    assert_eq!(repo.open().read(after).unwrap(), b"two\n");
+    repo.write("a", "three\n");
+    assert!(matches!(repo.open().read(after), Err(Error::Stale(_))));
+    std::fs::remove_file(repo.path("a")).unwrap();
+    assert!(matches!(repo.open().read(after), Err(Error::Stale(_))));
+}
+
+#[test]
+fn line_ending_conversion_does_not_look_stale() {
+    let repo = TestRepo::with_files(&[(".gitattributes", "*.txt eol=crlf\n"), ("a.txt", "one\n")]);
+    repo.write("a.txt", "two\r\n");
+    let changes = repo.unstaged();
+    let after = changes.files[0].after.as_ref().unwrap();
+    assert_eq!(repo.open().read(after).unwrap(), b"two\r\n");
+}
+
+#[test]
+fn user_configuration_does_not_change_the_result() {
+    let repo = TestRepo::with_files(&[("dir/a", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
+    for (key, value) in [
+        ("color.ui", "always"),
+        ("diff.context", "0"),
+        ("diff.external", "false"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.noprefix", "true"),
+        ("diff.relative", "true"),
+        ("diff.suppressBlankEmpty", "true"),
+        ("status.showUntrackedFiles", "no"),
+    ] {
+        repo.git(&["config", key, value]);
+    }
+    repo.write("dir/a", "1\n2\n3\n4\nFIVE\n6\n7\n8\n9\n");
+    repo.write("new", "n\n");
+    let changes = repo.unstaged();
+    let hunk = &hunks(&changes.files[0])[0];
+    assert_eq!((hunk.before.start, hunk.before.len), (1, 7));
+    assert_eq!(repo.open().status().unwrap().untracked.len(), 1);
+}
+
+#[test]
+fn revisions_and_merge_base() {
+    let repo = TestRepo::with_files(&[("a", "1\n")]);
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("a", "2\n");
+    repo.commit("feature");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("b", "b\n");
+    repo.commit("main moves on");
+
+    let open = repo.open();
+    let main = open.resolve("main").unwrap();
+    let feature = open.resolve("feature").unwrap();
+    let base = open.merge_base(&main, &feature).unwrap();
+    assert_eq!(base, open.resolve("main~1").unwrap());
+    let comparison =
+        Comparison::new(Endpoint::Revision(base), Endpoint::Revision(feature)).unwrap();
+    let changes = open.diff(&comparison).unwrap();
+    assert_eq!(changes.files.len(), 1);
+    assert_locations_match(&open, &changes);
+
+    assert!(open.resolve("--all").is_err());
+    assert!(matches!(
+        Comparison::new(Endpoint::WorkTree, Endpoint::Index),
+        Err(Error::UnsupportedComparison { .. })
+    ));
+}
+
+#[test]
+fn mesh_import_fixture_applies_and_reads_back() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mesh-import");
+    let repo = TestRepo::new();
+    let copied = Command::new("cp")
+        .arg("-r")
+        .arg(fixture.join("base/."))
+        .arg(repo.dir.path())
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    repo.commit("base");
+
+    for (patch, files) in [
+        ("0001-count-failures.patch", 5),
+        ("0002-skip-failed-meshes.patch", 2),
+    ] {
+        let patch = fixture.join("patches").join(patch).canonicalize().unwrap();
+        repo.git(&["apply", patch.to_str().unwrap()]);
+        let changes = repo.unstaged();
+        assert_eq!(changes.files.len(), files);
+        assert_locations_match(&repo.open(), &changes);
+        repo.commit("patch");
+    }
+}

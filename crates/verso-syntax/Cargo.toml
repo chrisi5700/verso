@@ -1,0 +1,9 @@
+[package]
+name = "verso-syntax"
+description = "Syntax ranges that work without a language server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

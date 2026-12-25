@@ -1,0 +1,9 @@
+[package]
+name = "verso-lang"
+description = "Language servers and per-language review rules"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

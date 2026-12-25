@@ -1,0 +1,9 @@
+[package]
+name = "verso-core"
+description = "Language-neutral types shared by every Verso crate"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

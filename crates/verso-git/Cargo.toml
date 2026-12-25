@@ -1,0 +1,16 @@
+[package]
+name = "verso-git"
+description = "Read-only access to Git repositories"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+verso-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
