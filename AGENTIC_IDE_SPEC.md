@@ -6,11 +6,11 @@ Draft 0.1 · 24 December 2026 · C++ review workflow
 
 Help a developer who reads the code understand and steer a change from the first working-tree diff to the final PR. Optimize the common case of one main agent, occasional delegated review and an occasional second branch. Give the code the most space. Keep the main conversation accessible while builds, searches and tangents run.
 
-**First usable release.** Open a local Git repository, run one agent, read whole changed functions at a comfortable font size, leave several comments, submit them together, review what changed since submission and edit the PR draft. The reviewer should be able to do this without opening an external terminal.
+**First usable release.** Open a local Git repository, browse and read any file in it, run one agent, read whole changed functions at a comfortable font size, leave several comments, submit them together, review what changed since submission and edit the PR draft. The reviewer should be able to do this without opening an external terminal.
 
 **Scope decisions.** Keep Git responsible for version history, rollback and selective staging. Keep operating instructions in skills and AGENTS.md. Respect the user's existing agent mode, including automatic execution. Exclude automatic restorable snapshots, selective implementation acceptance, edit collision warnings, scoped permission management, decision logs, semantic breakpoints, compiler error deduplication and automatic base-branch test comparisons. Never offer a zoom level that extracts changed statements from their surrounding code.
 
-The twelve stories below define behavior. Milestone order, layout, internal types and provider choices are implementation proposals. Examples describe review fixtures derived from the developer's account. They are not measurements or claims about a checked-out repository.
+The thirteen stories below define behavior. Milestone order, layout, internal types and provider choices are implementation proposals. Examples describe review fixtures derived from the developer's account. They are not measurements or claims about a checked-out repository.
 
 ## 2. First implementation pass
 
@@ -154,6 +154,18 @@ As a developer, I want two agents to continue editing while heavyweight jobs sha
 
 **Acceptance.** With two managed worktrees, queue a direct build and a Python-launched build. Their compiler intervals must not overlap. A lightweight status query completes during the first build. Cancelling a queued job does not launch it. Test with bounded synthetic workers before using real builds.
 
+### US13 · Look around the repository
+
+As a developer, I want to open and read any file, whether or not it changed, so that I can understand the code around a change or explore a project with no changes at all.
+
+- Show the whole repository as a file tree beside the views of the change set. Include tracked and untracked files and leave out ignored ones. Merge chains of folders that contain only another folder. Mark changed files and show how many changes a collapsed folder contains.
+- Open an unchanged file in the same viewer as a changed one, with the same highlighting, navigation and font size. Keep it open when the repository refreshes or its last change is committed.
+- Open any file by typing part of its name or path. Go to a definition, its references or its callers from any file, and return to the previous location. These use the search in US05 and work without a change set.
+- Open a repository with no changes on the file tree, not on an empty change list.
+- Keep long lines and generated files responsive. Opening a file must not block the window, and a file that takes noticeable time says so. Files that cannot be shown state the reason.
+
+**Acceptance.** In a clean repository, reach any file from the tree and by name, follow a call to its definition in another file and return to the same line. In a repository with 10,000 files, expanding a folder and scrolling stay smooth. A 500-line generated HTML file with thousands of characters on each line opens without a visible wait.
+
 ## 4. Review loop and additional features
 
 ### Review checkpoints and feedback
@@ -197,7 +209,7 @@ Keep the first version in one application with testable modules. Only the machin
 
 | Module | Owns | First fallback |
 |---|---|---|
-| Repository | Git endpoints, merge base, index, working tree, renames, raw hunks and worktrees | Show raw status for binary, untracked or unsupported content |
+| Repository | File listing, Git endpoints, merge base, index, working tree, renames, raw hunks and worktrees | Show raw status for binary, untracked or unsupported content |
 | Source index | Revision-specific syntax, declarations, definitions, calls, references and member uses | Paths and text search while indexing |
 | Change analysis | Block matching, symbol pairing, classification, dependency edges and grouping | Every unmatched hunk in an explicit group |
 | Review | Comparison, marks, anchors, filters, feedback and navigation | Full current source on an ambiguous match |
@@ -235,7 +247,7 @@ Treat Jev as a candidate for bounded classification and ranking. Keep the model 
 
 ## 7. Release sequence and open experiments
 
-1. **Review loop.** Ship the end-to-end pass in section 2 with US01–02 basics, US05 file and symbol search, US06–07, review checkpoints and batched feedback. Use one workspace and one provider.
+1. **Review loop.** Ship the end-to-end pass in section 2 with US01–02 basics, US05 file and symbol search, US06–07, US13, review checkpoints and batched feedback. Use one workspace and one provider.
 2. **Understanding and execution.** Add US03–04, US08–09 and US12. Validate old-revision navigation, logical ordering, hidden subprocess handling and resource controls.
 3. **Parallel work.** Add US10–11, stacked PR support and counterfactual review. Require working queue coverage for managed parallel build tests.
 4. **Refinement.** Complete semantic zoom, artifact browsing, build estimates, benchmark integration and additional providers.
