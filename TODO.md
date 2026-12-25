@@ -21,7 +21,7 @@ Everything below hangs off this, so it comes first.
 ## 2. Window
 
 - [x] Sidebar of icons for files and Git changes.
-- [ ] Search icon, together with searching text (part 5).
+- [x] Search icon, together with searching text (part 5).
 - [x] File icons in the lists, trees and tabs.
 - [x] Take "Compare with" out of the toolbar.
 - [x] Horizontal scroll bar for long lines.
@@ -36,7 +36,8 @@ Everything below hangs off this, so it comes first.
 - [x] Where old code appears: below, in place or unfolded. Replaces the
       buttons above the code.
 - [x] Shortcuts, with a warning when two actions share one.
-- [ ] Language servers, currently fixed in `crates/verso-lang/servers.toml`.
+- [x] Language servers: `[[server]]` entries as in
+      `crates/verso-lang/servers.toml`, only in the file so far.
 
 ## 4. Editing (US14)
 
@@ -51,10 +52,10 @@ Everything below hangs off this, so it comes first.
 
 ## 5. Reading and review
 
-- [ ] Go to definition, references and callers, and back (US05, US13).
-- [ ] Search symbols and text (US05).
-- [ ] Mark reviewed, with marks that survive line shifts (section 4).
-- [ ] Watch for file changes instead of asking Git every two seconds.
+- [x] Go to definition, references and callers, and back (US05, US13).
+- [x] Search symbols and text (US05).
+- [x] Mark reviewed, with marks that survive line shifts (section 4).
+- [x] Watch for file changes instead of asking Git every two seconds.
 - [ ] Connect an agent (US06).
 
 ## Checks still to do

@@ -1,7 +1,8 @@
 //! The code pane: a complete file with its changes marked, and the old code.
 
 use crate::command::Command;
-use crate::document::{Derived, Document};
+use crate::document::{Change, Derived, Document};
+use crate::reviewed::Reviewed;
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
     Mode, VersoWindow, command_button, count, ellipsis, list_row, muted, notice, panel_heading,
@@ -503,7 +504,7 @@ impl CodePane {
         self.select(next);
     }
 
-    fn select(&mut self, block: usize) {
+    pub fn select(&mut self, block: usize) {
         self.current = block;
         let start = self.document().and_then(|d| d.blocks.get(block)).copied();
         if let Some(block) = start {
@@ -514,6 +515,25 @@ impl CodePane {
             self.lay_out();
         }
         self.reveal();
+    }
+
+    /// Selects text and shows it with some lines around it.
+    pub fn go_to(&mut self, bytes: std::ops::Range<usize>) {
+        let side = self.search_side();
+        self.show_side(side);
+        let Some(document) = self.document_mut() else {
+            return;
+        };
+        let buffer = &mut document.side_mut(side).buffer;
+        buffer.select(bytes.start, bytes.end);
+        let line = buffer.line_at(buffer.selection().range().start);
+        self.follow_caret();
+        let is_line = |row: &Row| matches!(*row, Row::Line { side: s, line: l, .. } if s == side && l == line);
+        if let Some(row) = self.main.rows.iter().position(is_line) {
+            self.main
+                .scroll
+                .scroll_to_item_strict_with_offset(row, ScrollStrategy::Top, LEAD);
+        }
     }
 
     /// Makes a change the current one without moving in the text.
@@ -545,7 +565,11 @@ impl CodePane {
     }
 
     /// The list of changes in the open file, grouped by function.
-    pub fn change_list(&self, cx: &mut Context<VersoWindow>) -> Option<impl IntoElement + use<>> {
+    pub fn change_list(
+        &self,
+        reviewed: &Reviewed,
+        cx: &mut Context<VersoWindow>,
+    ) -> Option<impl IntoElement + use<>> {
         let document = self.document()?;
         if document.changes.is_empty() {
             return None;
@@ -560,7 +584,11 @@ impl CodePane {
             }
             rows.push(Ok(index));
         }
-        let heading = count(document.changes.len(), "change");
+        let done = document.changes.iter().filter(|c| is_reviewed(c, reviewed));
+        let heading = match done.count() {
+            0 => count(document.changes.len(), "change"),
+            done => format!("{done} of {} reviewed", document.changes.len()),
+        };
         Some(
             div()
                 .flex_1()
@@ -576,7 +604,7 @@ impl CodePane {
                         rows.len(),
                         cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                             let row = |row: &Result<usize, SharedString>| match row {
-                                Ok(index) => this.code().change_row(*index, cx),
+                                Ok(index) => this.code().change_row(*index, &this.reviewed, cx),
                                 Err(function) => function_heading(function.clone()),
                             };
                             rows[range].iter().map(row).collect()
@@ -588,18 +616,26 @@ impl CodePane {
         )
     }
 
-    fn change_row(&self, index: usize, cx: &mut Context<VersoWindow>) -> AnyElement {
+    fn change_row(
+        &self,
+        index: usize,
+        reviewed: &Reviewed,
+        cx: &mut Context<VersoWindow>,
+    ) -> AnyElement {
         let Some(document) = self.document() else {
             return div().into_any_element();
         };
         let kind = document.blocks[index].kind();
+        let done = is_reviewed(&document.changes[index], reviewed);
         list_row(("change", index), index == self.current)
             .child(bar(Some(kind)).h(ui(14.)))
             .child(
                 ellipsis(document.changes[index].summary.clone())
                     .font_family(theme::code_font())
+                    .when(done, |text| text.text_color(rgb(theme::MUTED)))
                     .text_size(ui(12.)),
             )
+            .children(done.then(check_mark))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.code_mut().select(index);
                 this.focus_code();
@@ -612,6 +648,7 @@ impl CodePane {
         &self,
         focus: &FocusHandle,
         find: Option<AnyElement>,
+        reviewed: &Reviewed,
         window: &mut Window,
         cx: &mut Context<VersoWindow>,
     ) -> AnyElement {
@@ -644,7 +681,7 @@ impl CodePane {
             .map(|text| crate::edit::handle_keys(text, cx))
             .child(crate::edit::input_area(focus.clone(), cx))
             .child(self.listing(Pane::Main, focused, window, cx).flex_1())
-            .children(self.summary(document))
+            .children(self.summary(document, reviewed, cx))
             .children(old);
         div()
             .flex_1()
@@ -743,9 +780,15 @@ impl CodePane {
     }
 
     /// Describes the current change below the code.
-    fn summary(&self, document: &Document) -> Option<impl IntoElement + use<>> {
+    fn summary(
+        &self,
+        document: &Document,
+        reviewed: &Reviewed,
+        cx: &mut Context<VersoWindow>,
+    ) -> Option<impl IntoElement + use<>> {
         let block = document.blocks.get(self.current)?;
         let change = document.changes.get(self.current)?;
+        let done = is_reviewed(change, reviewed);
         let kind = block.kind();
         let state = match kind {
             BlockKind::Added => "added",
@@ -764,7 +807,7 @@ impl CodePane {
         let position = format!("{} of {}", self.current + 1, document.blocks.len());
         Some(
             div()
-                .h(ui(30.))
+                .h(ui(34.))
                 .flex_none()
                 .px_3()
                 .flex()
@@ -782,7 +825,13 @@ impl CodePane {
                         .child(state),
                 )
                 .child(muted(size))
-                .child(muted(position)),
+                .child(muted(position))
+                .child(segments().child(command_button(
+                    if done { "Reviewed" } else { "Mark reviewed" },
+                    Command::MarkReviewed,
+                    done,
+                    cx,
+                ))),
         )
     }
 
@@ -992,6 +1041,19 @@ fn code_row(
                 .into_any_element()
         }
     }
+}
+
+fn is_reviewed(change: &Change, reviewed: &Reviewed) -> bool {
+    change
+        .fingerprint
+        .is_some_and(|change| reviewed.contains(change))
+}
+
+pub(crate) fn check_mark() -> gpui::Div {
+    div()
+        .flex_none()
+        .text_color(rgb(theme::ADDED))
+        .child("\u{2713}")
 }
 
 fn function_heading(name: SharedString) -> AnyElement {

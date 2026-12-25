@@ -2,11 +2,13 @@
 //! versions, so it runs on a background thread.
 
 use crate::project::{ChangedFile, GitState};
+use crate::reviewed::Fingerprint;
 use gpui::{HighlightStyle, SharedString};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use verso_core::LineIndex;
+use verso_core::{LineIndex, RepoPath};
 use verso_edit::{Buffer, Edited};
 use verso_git::{Content, FileVersion, Repository};
 use verso_review::{Block, BlockKind, Side, compare, inline_changes, note_edit};
@@ -33,6 +35,7 @@ pub struct Document {
     language: Option<Language>,
     /// Whether the syntax of the old version is known.
     parsed: bool,
+    path: RepoPath,
 }
 
 /// One entry in the list of changes. There is one for every block.
@@ -41,6 +44,8 @@ pub struct Change {
     pub function: Option<SharedString>,
     /// The first changed line that is not blank.
     pub summary: SharedString,
+    /// Identifies the change by its content, once it is known.
+    pub fingerprint: Option<Fingerprint>,
 }
 
 /// One version of the file.
@@ -61,6 +66,7 @@ pub struct Input {
     language: Option<Language>,
     version: u64,
     parsed: bool,
+    path: RepoPath,
 }
 
 /// The parts of a document that follow from its two texts.
@@ -102,7 +108,13 @@ impl Document {
         if file.binary {
             return Err("This is a binary file.".into());
         }
-        let (after, valid) = Source::read(repository, file.after.as_ref())?;
+        let (after, valid) = if file.outside {
+            let path = file.path.to_path().ok_or("This path is not valid.")?;
+            let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+            (Source::from_bytes(bytes, file.after.as_ref())?.0, false)
+        } else {
+            Source::read(repository, file.after.as_ref())?
+        };
         let unchanged = file.git == GitState::Committed && file.before.is_none();
         let before = if unchanged {
             after.clone()
@@ -131,8 +143,9 @@ impl Document {
             editable: valid && file.after.as_ref().is_some_and(is_plain_file),
             language: language(file.after.as_ref()),
             parsed: true,
+            path: file.path.clone(),
         };
-        let derived = Derived::new(&before, &after, blocks, 0)
+        let derived = Derived::new(&before, &after, blocks, 0, &file.path)
             .ok_or("This file changed while it was being read.")?;
         document.accept(derived);
         Ok(document)
@@ -163,6 +176,7 @@ impl Document {
             language: self.language,
             version: self.after.buffer.version(),
             parsed: self.parsed,
+            path: self.path.clone(),
         }
     }
 
@@ -230,6 +244,7 @@ impl Document {
         let change = Change {
             function: nearby.and_then(|change| change.function.clone()),
             summary: self.after.lines[start].summary(),
+            fingerprint: None,
         };
         self.changes.splice(index..index + replaced, [change]);
         (index, replaced)
@@ -244,14 +259,20 @@ impl Input {
         }
         let after = Source::new(self.after, self.language);
         let blocks = compare(&self.before.text, &after.text);
-        Derived::new(&self.before, &after, blocks, self.version)
+        Derived::new(&self.before, &after, blocks, self.version, &self.path)
             .expect("the blocks come from these texts")
     }
 }
 
 impl Derived {
     /// `None` if the blocks do not fit the texts.
-    fn new(before: &Source, after: &Source, blocks: Vec<Block>, version: u64) -> Option<Self> {
+    fn new(
+        before: &Source,
+        after: &Source,
+        blocks: Vec<Block>,
+        version: u64,
+        path: &RepoPath,
+    ) -> Option<Self> {
         let mut changed_before = Vec::new();
         let mut changed_after = Vec::new();
         for block in &blocks {
@@ -267,13 +288,29 @@ impl Derived {
                 changed_after.extend(inline.after.into_iter().map(shift(new.start)));
             }
         }
-        let changes = blocks
-            .iter()
-            .map(|block| match block.kind() {
-                BlockKind::Removed => before.change(block, Side::Before),
-                _ => after.change(block, Side::After),
-            })
-            .collect();
+        let mut seen = HashMap::new();
+        let mut changes = Vec::with_capacity(blocks.len());
+        for block in &blocks {
+            let (source, side) = match block.kind() {
+                BlockKind::Removed => (before, Side::Before),
+                _ => (after, Side::After),
+            };
+            let (mut change, function) = source.change(block, side);
+            let old = &before.text[before.index.bytes(block.before)?];
+            let new = &after.text[after.index.bytes(block.after)?];
+            let parts = [
+                path.as_bytes(),
+                function.as_bytes(),
+                old.as_bytes(),
+                new.as_bytes(),
+            ];
+            // The same change made twice is two changes.
+            let count: &mut u64 = seen.entry(Fingerprint::new(parts)).or_default();
+            let number = count.to_le_bytes();
+            *count += 1;
+            change.fingerprint = Some(Fingerprint::new(parts.into_iter().chain([&number[..]])));
+            changes.push(change);
+        }
         Some(Self {
             before: before.style(&changed_before, theme::CHANGED_OLD_TEXT),
             after: after.style(&changed_after, theme::CHANGED_TEXT),
@@ -340,6 +377,10 @@ impl Source {
             Some(version) => repository.read(version).map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
+        Self::from_bytes(bytes, version)
+    }
+
+    fn from_bytes(bytes: Vec<u8>, version: Option<&FileVersion>) -> Result<(Self, bool), String> {
         if bytes.len() > MAX_BYTES {
             return Err("This file is too large to show.".into());
         }
@@ -358,19 +399,23 @@ impl Source {
         Ok((Self::new(Arc::new(text), language(version)), valid))
     }
 
-    fn change(&self, block: &Block, side: Side) -> Change {
+    /// Describes a change, and returns the text of the function around it.
+    fn change(&self, block: &Block, side: Side) -> (Change, &str) {
         let bytes = self.index.bytes(block.side(side)).unwrap_or(0..0);
         let text = &self.text[bytes.clone()];
         let summary = text.lines().map(str::trim).find(|line| !line.is_empty());
         let indent = text.len() - text.trim_start().len();
         let function = self.syntax.function_at(bytes.start + indent);
-        Change {
+        let change = Change {
             function: function.map(|function| function.name.clone().into()),
             summary: match summary {
                 Some(line) => line.chars().take(MAX_SUMMARY).collect::<String>().into(),
                 None => "Blank lines".into(),
             },
-        }
+            fingerprint: None,
+        };
+        let around = function.map_or("", |function| &self.text[function.bytes.clone()]);
+        (change, around)
     }
 
     /// Splits the text into styled lines, marking the `changed` ranges.
@@ -648,7 +693,8 @@ mod tests {
             before: range,
             after: range,
         };
-        let change = source.change(&block, Side::After);
+        let (change, around) = source.change(&block, Side::After);
+        assert!(around.starts_with("fn a"));
         assert_eq!(change.function.as_deref(), Some("a"));
         assert_eq!(change.summary, "one();");
     }

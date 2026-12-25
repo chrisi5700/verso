@@ -12,6 +12,7 @@ publish = false
 verso-core = { path = "crates/verso-core" }
 verso-edit = { path = "crates/verso-edit" }
 verso-git = { path = "crates/verso-git" }
+verso-lang = { path = "crates/verso-lang" }
 verso-review = { path = "crates/verso-review" }
 verso-syntax = { path = "crates/verso-syntax" }
 tempfile = "3"

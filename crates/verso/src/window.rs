@@ -1,15 +1,21 @@
 //! The window: its state, its frame and the panels around the code.
 
-use crate::code::{CodePane, Pane};
+use crate::code::{CodePane, Pane, check_mark};
 use crate::command::{Command, Group, Run};
 use crate::find::Find;
-use crate::palette::{Palette, PaletteEvent};
+use crate::language::Languages;
+use crate::palette::{Kind, Palette, PaletteEvent};
 use crate::project::{Base, ChangedFile, Snapshot};
+use crate::reviewed::Reviewed;
+use crate::search::Search;
 use crate::settings::{self, ThemeChoice};
 use crate::settings_page::SettingsPage;
 use crate::tabs::{FileTab, full_path};
 use crate::theme::{self, rgb, ui};
 use crate::tree::TreeRow;
+use crate::watch::Watch;
+use futures::StreamExt;
+use futures::future::Either;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle,
     FontWeight, IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, PromptLevel, Render,
@@ -24,12 +30,18 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use verso_core::RepoPath;
 use verso_git::Repository;
 
 /// How often the repository is checked for changes made elsewhere.
 const REFRESH: Duration = Duration::from_secs(2);
+
+/// The same when the system reports changes, in case it missed one.
+const RARE_REFRESH: Duration = Duration::from_secs(30);
+
+/// Several files are often written together.
+const GATHER: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -47,6 +59,8 @@ pub enum Files {
     Tree,
     /// Every file in the repository, in folders.
     All,
+    /// Results of a search instead of files.
+    Search,
 }
 
 /// Which halves of the window are visible.
@@ -82,7 +96,17 @@ pub struct VersoWindow {
     pub(crate) code_focus: FocusHandle,
     /// Whether the code should have the focus when it is drawn next.
     pub(crate) wants_focus: bool,
-    panel: Files,
+    pub(crate) panel: Files,
+    pub(crate) search: Option<Search>,
+    pub(crate) languages: Arc<Languages>,
+    /// What a language server is doing, or why it could not answer.
+    pub(crate) language_note: Option<SharedString>,
+    /// Places the reader left by jumping elsewhere: path, whether it is
+    /// outside the repository, and byte.
+    pub(crate) places_behind: Vec<(RepoPath, bool, usize)>,
+    pub(crate) places_ahead: Vec<(RepoPath, bool, usize)>,
+    pub(crate) reviewed: Reviewed,
+    reviews: Option<PathBuf>,
     /// How changes were last shown: as a list or a tree.
     changes_panel: Files,
     sidebar: bool,
@@ -93,6 +117,7 @@ pub struct VersoWindow {
     settings: Option<Entity<SettingsPage>>,
     /// The settings that decide the colours in the open document.
     colors: (ThemeChoice, Vec<(usize, u32)>),
+    servers: String,
     /// Folders the reader closed among the changes, where they start open.
     closed: HashSet<SharedString>,
     /// Folders the reader opened among all files, where they start closed.
@@ -108,7 +133,22 @@ impl VersoWindow {
     pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let settings = settings::get(cx);
+        let root = repository.root().to_owned();
+        let languages = Arc::new(Languages::new(root.clone(), settings.servers()));
+        let servers = settings.servers.clone();
+        // Tests keep neither settings nor marks.
+        let reviews = settings::path(cx).and(dirs::data_local_dir());
+        let reviews = reviews.map(|directory| directory.join("verso").join("reviewed"));
         let mut this = Self {
+            search: None,
+            languages,
+            language_note: None,
+            places_behind: Vec::new(),
+            places_ahead: Vec::new(),
+            reviewed: Reviewed::open(reviews.as_deref(), &root),
+            reviews,
+            servers,
             repository: Arc::new(repository),
             snapshot: None,
             problem: None,
@@ -160,10 +200,15 @@ impl VersoWindow {
         }
         if self.changes_panel != settings.changes {
             self.changes_panel = settings.changes;
-            if self.panel != Files::All {
+            if matches!(self.panel, Files::List | Files::Tree) {
                 self.panel = settings.changes;
             }
             self.arrange();
+        }
+        if self.servers != settings.servers {
+            let root = self.repository.root().to_owned();
+            self.languages = Arc::new(Languages::new(root, settings.servers()));
+            self.servers = settings.servers.clone();
         }
         let colors = (settings.theme, settings.colors);
         if self.colors != colors {
@@ -178,7 +223,12 @@ impl VersoWindow {
         let repository = self.repository.clone();
         let base = self.preferred_base;
         self.watching = cx.spawn(async move |this, cx| {
+            let root = repository.root().to_owned();
+            // Tests move a clock of their own, which files know nothing of.
+            let watch = async move { (!cfg!(test)).then(|| Watch::new(&root).ok()).flatten() };
+            let mut watching = cx.background_executor().spawn(watch).await;
             loop {
+                let started = Instant::now();
                 let repository = repository.clone();
                 let read = cx
                     .background_executor()
@@ -197,7 +247,53 @@ impl VersoWindow {
                 if updated.is_err() {
                     return;
                 }
-                cx.background_executor().timer(REFRESH).await;
+                let took = started.elapsed();
+                if let Some((mut watch, events)) = watching.take() {
+                    let files = this.update(cx, |this, _| {
+                        let snapshot = this.snapshot.as_ref();
+                        snapshot.map(|snapshot| snapshot.full_tree.clone())
+                    });
+                    let follow = async move {
+                        if let Ok(Some(files)) = files {
+                            let mut paths = Vec::new();
+                            files.for_each(&mut |path, _| paths.push(path));
+                            watch.follow(paths.into_iter());
+                        }
+                        watch
+                    };
+                    let watch = cx.background_executor().spawn(follow).await;
+                    watching = Some((watch, events));
+                }
+                // Never spend more than a part of the time on this.
+                let pause = GATHER.max(took * 2);
+                let mut waited = Duration::ZERO;
+                loop {
+                    let timer = cx.background_executor().timer(REFRESH);
+                    let Some((_, events)) = &mut watching else {
+                        timer.await;
+                        break;
+                    };
+                    match futures::future::select(events.next(), timer).await {
+                        Either::Left((Some(()), _)) => {
+                            cx.background_executor().timer(pause).await;
+                            // One look is enough for everything until now.
+                            while events.try_recv().is_ok() {}
+                            break;
+                        }
+                        Either::Left((None, timer)) => {
+                            timer.await;
+                            watching = None;
+                            break;
+                        }
+                        Either::Right(_) => waited += REFRESH,
+                    }
+                    if this.update(cx, |_, cx| settings::reload(cx)).is_err() {
+                        return;
+                    }
+                    if waited >= RARE_REFRESH {
+                        break;
+                    }
+                }
             }
         });
     }
@@ -241,7 +337,7 @@ impl VersoWindow {
     pub fn toggle_folder(&mut self, path: SharedString, cx: &mut Context<Self>) {
         let toggled = match self.panel {
             Files::All => &mut self.opened,
-            Files::List | Files::Tree => &mut self.closed,
+            _ => &mut self.closed,
         };
         if !toggled.remove(&path) {
             toggled.insert(path);
@@ -259,7 +355,7 @@ impl VersoWindow {
             (Some(snapshot), Files::All) => snapshot
                 .full_tree
                 .rows(&|folder| self.opened.contains(folder)),
-            (None, _) | (_, Files::List) => Vec::new(),
+            (None, _) | (_, Files::List | Files::Search) => Vec::new(),
         };
         self.tree = Rc::new(rows);
     }
@@ -329,6 +425,13 @@ impl VersoWindow {
             Command::Replace => self.reads_code() && self.code().can_edit(),
             Command::FindNext | Command::FindPrevious => !self.code().matches.is_empty(),
             Command::NextTab | Command::PreviousTab => self.tabs.len() > 1,
+            Command::GoToDefinition | Command::FindReferences | Command::FindCallers => {
+                self.reads_code() && self.can_ask_language()
+            }
+            Command::Back => !self.places_behind.is_empty(),
+            Command::Forward => !self.places_ahead.is_empty(),
+            Command::SearchFiles | Command::GoToSymbol => self.snapshot.is_some(),
+            Command::MarkReviewed => self.tab == Tab::Code && self.code().has_changes(),
             Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
             Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
             Command::CloseTab => match self.tab {
@@ -416,8 +519,16 @@ impl VersoWindow {
             }
             Command::CopyPath => self.copy_path(false, cx),
             Command::CopyFullPath => self.copy_path(true, cx),
-            Command::SearchCommands => self.open_palette(true, window, cx),
-            Command::GoToFile => self.open_palette(false, window, cx),
+            Command::SearchCommands => self.open_palette(Kind::Commands, window, cx),
+            Command::GoToFile => self.open_palette(Kind::Files, window, cx),
+            Command::GoToSymbol => self.open_palette(Kind::Symbols, window, cx),
+            Command::SearchFiles
+            | Command::GoToDefinition
+            | Command::FindReferences
+            | Command::FindCallers
+            | Command::Back
+            | Command::Forward => self.run_navigation(command, window, cx),
+            Command::MarkReviewed => self.mark_reviewed(window, cx),
             Command::ShowFiles => self.show_files(Files::All, cx),
             Command::ShowChanges => self.show_files(self.changes_panel, cx),
             Command::ToggleSidebar => {
@@ -447,6 +558,46 @@ impl VersoWindow {
             Command::NextChange => self.move_change(true, cx),
             Command::PreviousChange => self.move_change(false, cx),
         }
+    }
+
+    /// Marks the current change, or takes the mark back, and moves on to the
+    /// next change that is still open.
+    fn mark_reviewed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = self.code();
+        let current = code.current;
+        let Some(document) = code.document() else {
+            return;
+        };
+        let changes: Vec<_> = document.changes.iter().map(|c| c.fingerprint).collect();
+        let Some(Some(change)) = changes.get(current).copied() else {
+            // The text is being compared again after an edit.
+            return;
+        };
+        let on = !self.reviewed.contains(change);
+        let unsaved = code.is_unsaved();
+        let mut result = self.reviewed.set(change, on);
+        let open = |index: &usize| !changes[*index].is_some_and(|c| self.reviewed.contains(c));
+        let next = (current..changes.len()).chain(0..current).find(open);
+        // The file is done when all its changes are.
+        if let Some(file) = self
+            .file()
+            .filter(|_| !unsaved)
+            .map(ChangedFile::fingerprint)
+        {
+            result = result.and(self.reviewed.set(file, next.is_none()));
+        }
+        if let Some(next) = next.filter(|_| on) {
+            self.code_mut().select(next);
+        }
+        if let Err(error) = result {
+            warn(
+                "The mark could not be saved",
+                &error.to_string(),
+                window,
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     fn turn_tab(&mut self, by: usize, cx: &mut Context<Self>) {
@@ -494,9 +645,9 @@ impl VersoWindow {
         self.menu_state = state;
     }
 
-    fn open_palette(&mut self, commands: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_palette(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((palette, _)) = &self.palette {
-            palette.update(cx, |palette, cx| palette.start(commands, window, cx));
+            palette.update(cx, |palette, cx| palette.start(kind, window, cx));
             return;
         }
         let available = Command::ALL.iter().copied();
@@ -504,7 +655,10 @@ impl VersoWindow {
             .filter(|&command| self.can_run(command, cx))
             .collect();
         let files = self.snapshot.as_ref().map(|s| s.full_tree.clone());
-        let palette = cx.new(|cx| Palette::new(commands, available, files, window, cx));
+        let languages = self.languages.clone();
+        let root = self.repository.root().to_owned();
+        let palette =
+            cx.new(|cx| Palette::new(kind, available, files, languages, root, window, cx));
         let events = cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
             this.palette = None;
             this.focus.focus(window, cx);
@@ -512,6 +666,7 @@ impl VersoWindow {
             match event {
                 PaletteEvent::Run(command) => this.run(*command, window, cx),
                 PaletteEvent::Open(path) => this.open_path(path, cx),
+                PaletteEvent::Go(hit) => this.go_to(Some(hit.clone()), cx),
                 PaletteEvent::Close => {}
             }
             cx.notify();
@@ -592,6 +747,13 @@ impl VersoWindow {
     /// Shows another repository in this window.
     fn switch_to(&mut self, repository: Repository, window: &mut Window, cx: &mut Context<Self>) {
         window.set_window_title(&title(&repository));
+        let root = repository.root().to_owned();
+        let servers = settings::get(cx).servers();
+        self.languages = Arc::new(Languages::new(root.clone(), servers));
+        self.reviewed = Reviewed::open(self.reviews.as_deref(), &root);
+        self.search = None;
+        self.places_behind.clear();
+        self.places_ahead.clear();
         self.repository = Arc::new(repository);
         self.snapshot = None;
         self.problem = None;
@@ -641,7 +803,7 @@ impl VersoWindow {
 
     /// The strip of icons that chooses what the panel beside it shows.
     fn icon_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let all = self.panel == Files::All;
+        let changes = matches!(self.panel, Files::List | Files::Tree);
         let icon = |path: &'static str, command: Command, on: bool, cx: &mut Context<Self>| {
             let on = on && self.sidebar;
             let colour = if on { theme::TEXT } else { theme::LINE_NUMBER };
@@ -669,8 +831,24 @@ impl VersoWindow {
             .bg(rgb(theme::PANEL))
             .border_r_1()
             .border_color(rgb(theme::BORDER))
-            .child(icon("icons/files.svg", Command::ShowFiles, all, cx))
-            .child(icon("icons/git-branch.svg", Command::ShowChanges, !all, cx))
+            .child(icon(
+                "icons/files.svg",
+                Command::ShowFiles,
+                self.panel == Files::All,
+                cx,
+            ))
+            .child(icon(
+                "icons/search.svg",
+                Command::SearchFiles,
+                self.panel == Files::Search,
+                cx,
+            ))
+            .child(icon(
+                "icons/git-branch.svg",
+                Command::ShowChanges,
+                changes,
+                cx,
+            ))
     }
 
     fn file_row(
@@ -705,6 +883,7 @@ impl VersoWindow {
                             .child(directory)
                     })),
             )
+            .children(self.reviewed.contains(file.fingerprint()).then(check_mark))
             .child(line_count(file))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.open(target.clone(), cx);
@@ -772,10 +951,12 @@ impl VersoWindow {
                 let open = self.file().is_some_and(|file| file.path == *path);
                 let target = path.clone();
                 let change = change.and_then(|index| self.files().get(index));
+                let done = change.is_some_and(|file| self.reviewed.contains(file.fingerprint()));
                 let row = list_row(("tree", index), open)
                     .pl(indent(*depth) + ui(18.))
                     .child(file_icon(name))
                     .child(ellipsis(name.clone()))
+                    .children(done.then(check_mark))
                     .children(change.map(line_count))
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         this.open_path(&target, cx);
@@ -791,12 +972,13 @@ impl VersoWindow {
     fn panel_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let title = match self.panel {
             Files::All => "Files",
+            Files::Search => "Search",
             Files::List | Files::Tree => "Changes",
         };
         let button = |label, command, cx: &mut Context<Self>| {
             command_button(label, command, self.is_on(command), cx)
         };
-        let views = (self.panel != Files::All).then(|| {
+        let views = matches!(self.panel, Files::List | Files::Tree).then(|| {
             segments()
                 .child(button("List", Command::ChangesAsList, cx))
                 .child(button("Tree", Command::ChangesAsTree, cx))
@@ -810,12 +992,19 @@ impl VersoWindow {
             .gap_2()
             .bg(rgb(theme::CHROME))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(muted(format!("{} changed", self.files().len())).flex_1())
+            .child(
+                div().flex_1().children(
+                    (self.panel != Files::Search)
+                        .then(|| muted(format!("{} changed", self.files().len()))),
+                ),
+            )
             .children(views)
     }
 
     fn changes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let list = self.panel == Files::List;
+        let files = self.panel != Files::Search;
+        let results = (!files).then(|| self.search_results(cx)).flatten();
         let rows = if list {
             self.files().len()
         } else {
@@ -835,7 +1024,8 @@ impl VersoWindow {
             .border_r_1()
             .border_color(rgb(theme::BORDER))
             .child(self.panel_header(cx))
-            .child(
+            .children(results)
+            .children(files.then(|| {
                 uniform_list(
                     // Each view keeps its own place.
                     ("files", self.panel as usize),
@@ -851,9 +1041,13 @@ impl VersoWindow {
                 )
                 .flex_1()
                 .min_h_0()
-                .py_1(),
+                .py_1()
+            }))
+            .children(
+                files
+                    .then(|| self.code().change_list(&self.reviewed, cx))
+                    .flatten(),
             )
-            .children(self.code().change_list(cx))
     }
 
     fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -972,7 +1166,8 @@ impl VersoWindow {
                     self.code_focus.focus(window, cx);
                 }
                 let find = self.find_bar(cx);
-                self.code().render(&self.code_focus, find, window, cx)
+                self.code()
+                    .render(&self.code_focus, find, &self.reviewed, window, cx)
             }
         }
     }
@@ -999,6 +1194,7 @@ impl VersoWindow {
                 format!("{branch}, compared with {base}")
             }))
             .child(div().flex_1())
+            .children(self.language_note.clone())
             .child(path.unwrap_or_default())
     }
 }
@@ -1097,7 +1293,7 @@ fn path_items(menu: PopupMenu, path: String, full: Option<PathBuf>) -> PopupMenu
     menu.item(copy_full).item(show)
 }
 
-fn file_icon(name: &str) -> gpui::Svg {
+pub(crate) fn file_icon(name: &str) -> gpui::Svg {
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
     let (icon, color) = match extension.to_ascii_lowercase().as_str() {
         "rs" | "c" | "cc" | "cpp" | "cxx" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java"
@@ -1412,5 +1608,44 @@ mod tests {
 
         cx.update(|_, cx| settings::set(Some("shortcuts"), "go-to-file", None, cx));
         assert_eq!(go_to_file(cx).as_deref(), Some("Ctrl+P"));
+    }
+
+    #[gpui::test]
+    fn review_marks_follow_the_code_and_not_its_line_numbers(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.rs");
+        let function =
+            |name: &str, body: &str| format!("fn {name}() {{\n    {body}\n    end();\n}}\n\n");
+        let text = |a: &str, b: &str| function("a", a) + &function("b", b);
+        std::fs::write(&path, text("one();", "one();")).unwrap();
+        let (view, cx) = open(directory.path(), ["same\n", "same\n"], cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(REFRESH);
+            settle(cx);
+        };
+        let marked = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let changes = &view.code().document().unwrap().changes;
+                let marked =
+                    |c: &crate::document::Change| view.reviewed.contains(c.fingerprint.unwrap());
+                let file = view.reviewed.contains(view.file().unwrap().fingerprint());
+                (changes.iter().map(marked).collect::<Vec<_>>(), file)
+            })
+        };
+        std::fs::write(&path, text("two();", "two();")).unwrap();
+        refresh(cx);
+        view.update(cx, |view, cx| view.open_path(&RepoPath::new("a.rs"), cx));
+        settle(cx);
+        cx.simulate_keystrokes("alt-r");
+        assert_eq!(marked(cx), (vec![true, false], false));
+        view.read_with(cx, |view, _| assert_eq!(view.code().current, 1));
+        cx.simulate_keystrokes("alt-r");
+        assert_eq!(marked(cx), (vec![true, true], true));
+
+        // Lines above move both, and an edit to one function opens only that.
+        let edited = text("two();", "two();\n    more();");
+        std::fs::write(&path, format!("// new\n\n{edited}")).unwrap();
+        refresh(cx);
+        assert_eq!(marked(cx), (vec![false, true, false], false));
     }
 }

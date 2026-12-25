@@ -6,6 +6,7 @@ use crate::project::ChangedFile;
 use crate::settings;
 use crate::window::{Tab, VersoWindow, warn};
 use gpui::{Context, PromptLevel, Task, Window};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use verso_core::RepoPath;
@@ -25,6 +26,18 @@ pub(crate) struct FileTab {
     opening: [Task<()>; 2],
     /// Set while the text is being prepared after an edit.
     refreshing: Option<Task<()>>,
+    /// Where to go once the file has been read.
+    destination: Option<Range<usize>>,
+}
+
+impl FileTab {
+    pub fn go_to(&mut self, bytes: Range<usize>) {
+        if self.code.document().is_some() {
+            self.code.go_to(bytes);
+        } else {
+            self.destination = Some(bytes);
+        }
+    }
 }
 
 impl VersoWindow {
@@ -67,6 +80,7 @@ impl VersoWindow {
             kept: false,
             opening: [Task::ready(()), Task::ready(())],
             refreshing: None,
+            destination: None,
         };
         let replaces = |tab: &FileTab| !tab.kept && !tab.code.is_unsaved();
         if self.tabs.get(self.current).is_some_and(replaces) {
@@ -98,7 +112,11 @@ impl VersoWindow {
             // Fails only if the window has closed.
             let _ = this.update(cx, |this, cx| {
                 if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id) {
-                    if tab.code.load(loaded) {
+                    let stale = tab.code.load(loaded);
+                    if let Some(bytes) = tab.destination.take() {
+                        tab.code.go_to(bytes);
+                    }
+                    if stale {
                         this.refresh(id, cx);
                     }
                     this.search_again(cx);
@@ -127,6 +145,9 @@ impl VersoWindow {
         let mut changed = Vec::new();
         let mut gone = Vec::new();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.file.outside {
+                continue;
+            }
             match snapshot.file(&tab.file.path) {
                 Some(file) if file != tab.file || moved => {
                     tab.file = file;

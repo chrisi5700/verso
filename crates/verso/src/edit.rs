@@ -115,7 +115,10 @@ pub(crate) fn handle_mouse(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                if this.code_mut().press(pane, event, window) {
+                let on_text = this.code_mut().press(pane, event, window);
+                if on_text && event.modifiers.secondary(cx) {
+                    this.run(Command::GoToDefinition, window, cx);
+                } else if on_text {
                     this.drag = Some(pane);
                 }
                 this.caret_moved(cx);
@@ -145,6 +148,12 @@ pub(crate) fn code_menu(
         for group in [
             &[Command::Cut, Command::Copy, Command::Paste][..],
             &[Command::SelectAll, Command::Find],
+            &[
+                Command::GoToDefinition,
+                Command::FindReferences,
+                Command::FindCallers,
+            ],
+            &[Command::MarkReviewed],
             &[Command::Undo, Command::Redo, Command::Save],
         ] {
             for &command in group {
@@ -417,7 +426,7 @@ impl CodePane {
     }
 
     /// Makes the change at the caret the current one.
-    fn follow_caret(&mut self) {
+    pub fn follow_caret(&mut self) {
         let (side, line) = (self.active, self.caret_line(self.active));
         let Some(document) = self.document() else {
             return;

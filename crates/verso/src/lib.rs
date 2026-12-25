@@ -5,14 +5,18 @@ mod command;
 mod document;
 mod edit;
 mod find;
+mod language;
 mod palette;
 mod project;
+mod reviewed;
+mod search;
 mod settings;
 mod settings_page;
 mod status;
 mod tabs;
 mod theme;
 mod tree;
+mod watch;
 mod window;
 
 pub use command::Command;

@@ -1,9 +1,13 @@
 //! The popup that finds files by name and commands.
 
 use crate::command::Command;
+use crate::language::Languages;
+use crate::search::{Hit, on_thread};
 use crate::theme::{self, rgb, ui};
 use crate::tree::Folder;
 use crate::window::{ellipsis, list_row, muted};
+use futures::channel::oneshot::Canceled;
+use futures::future::Either;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, KeyBinding, ScrollStrategy, SharedString,
     Stateful, Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*,
@@ -14,14 +18,21 @@ use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use std::cmp::Reverse;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use verso_core::RepoPath;
+use verso_lang::{Cancel, Symbol, SymbolKind};
 
 /// Text starting with this searches commands instead of files.
 const COMMAND_PREFIX: char = '>';
+/// Text starting with this searches symbols by name.
+const SYMBOL_PREFIX: char = '@';
 /// Nobody reads further than this; typing more is quicker.
 const MAX_RESULTS: usize = 200;
 const ROW_HEIGHT: f32 = 26.;
+/// Asking a language server for half a word is a waste.
+const PAUSE: Duration = Duration::from_millis(150);
 const VISIBLE_ROWS: usize = 14;
 
 actions!(palette, [SelectNext, SelectPrevious, Close]);
@@ -40,6 +51,11 @@ pub struct Palette {
     input: Entity<InputState>,
     commands: Vec<Command>,
     files: Option<Arc<Folder>>,
+    languages: Arc<Languages>,
+    root: PathBuf,
+    /// Why there are no results.
+    note: SharedString,
+    cancel: Cancel,
     results: Vec<Found>,
     selected: usize,
     scroll: UniformListScrollHandle,
@@ -53,11 +69,21 @@ pub struct Palette {
 enum Found {
     Command(Command),
     File { path: RepoPath, changed: bool },
+    Symbol { name: SharedString, hit: Hit },
+}
+
+/// What the popup searches when it opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Files,
+    Commands,
+    Symbols,
 }
 
 pub enum PaletteEvent {
     Run(Command),
     Open(RepoPath),
+    Go(Hit),
     Close,
 }
 
@@ -67,14 +93,17 @@ impl Palette {
     /// `commands` are those that can run now. There are no `files` until the
     /// repository has been read.
     pub fn new(
-        for_commands: bool,
+        kind: Kind,
         commands: Vec<Command>,
         files: Option<Arc<Folder>>,
+        languages: Arc<Languages>,
+        root: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Go to file, or type > to search commands")
+            InputState::new(window, cx)
+                .placeholder("Go to file, or type > for commands and @ for symbols")
         });
         let changes = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
             InputEvent::Change => this.search(cx),
@@ -85,6 +114,10 @@ impl Palette {
             input,
             commands,
             files,
+            languages,
+            root,
+            note: "".into(),
+            cancel: Cancel::new(),
             results: Vec::new(),
             selected: 0,
             scroll: UniformListScrollHandle::new(),
@@ -92,17 +125,17 @@ impl Palette {
             confirmed: false,
             _changes: changes,
         };
-        this.start(for_commands, window, cx);
+        this.start(kind, window, cx);
         this
     }
 
     /// Clears the text and searches files or commands.
-    pub fn start(&mut self, for_commands: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            let text = if for_commands {
-                COMMAND_PREFIX.to_string()
-            } else {
-                String::new()
+            let text = match kind {
+                Kind::Commands => COMMAND_PREFIX.to_string(),
+                Kind::Symbols => SYMBOL_PREFIX.to_string(),
+                Kind::Files => String::new(),
             };
             input.set_value(text, window, cx);
             input.focus(window, cx);
@@ -112,6 +145,12 @@ impl Palette {
 
     fn search(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value();
+        self.cancel.cancel();
+        self.note = "Nothing found".into();
+        if let Some(name) = text.strip_prefix(SYMBOL_PREFIX) {
+            self.search_symbols(name.trim().to_owned(), cx);
+            return;
+        }
         let commands = self.commands.clone();
         let files = self.files.clone();
         let search = cx.background_executor().spawn(async move {
@@ -127,6 +166,56 @@ impl Palette {
             let _ = this.update(cx, |this, cx| {
                 this.results = results;
                 this.searching = None;
+                this.select(0, cx);
+                if std::mem::take(&mut this.confirmed) {
+                    this.confirm(cx);
+                }
+            });
+        }));
+    }
+
+    fn search_symbols(&mut self, name: String, cx: &mut Context<Self>) {
+        self.results.clear();
+        cx.notify();
+        if name.is_empty() {
+            self.note = "Type the name of a symbol".into();
+            self.searching = None;
+            return;
+        }
+        self.cancel = Languages::limit();
+        let (cancel, languages) = (self.cancel.clone(), self.languages.clone());
+        let root = self.root.clone();
+        self.searching = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            let asked = languages.clone();
+            let mut found = on_thread(move || {
+                let symbols = asked.symbols(&name, &cancel)?;
+                Ok::<_, String>(find_symbols(symbols, &name, &root))
+            });
+            let found = loop {
+                let pause = cx.background_executor().timer(PAUSE * 2);
+                match futures::future::select(&mut found, pause).await {
+                    Either::Left((found, _)) => break found,
+                    Either::Right(_) => {}
+                }
+                let note = languages.waiting().unwrap_or_default();
+                let shown = this.update(cx, |this, cx| {
+                    this.note = note.into();
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+            };
+            let found = found.unwrap_or_else(|_: Canceled| Ok(Vec::new()));
+            // Fails only if the popup has closed.
+            let _ = this.update(cx, |this, cx| {
+                this.searching = None;
+                this.note = "Nothing found".into();
+                match found {
+                    Ok(found) => this.results = found,
+                    Err(problem) => this.note = SharedString::from(problem),
+                }
                 this.select(0, cx);
                 if std::mem::take(&mut this.confirmed) {
                     this.confirm(cx);
@@ -157,6 +246,7 @@ impl Palette {
         match self.results.get(self.selected) {
             Some(Found::Command(command)) => cx.emit(PaletteEvent::Run(*command)),
             Some(Found::File { path, .. }) => cx.emit(PaletteEvent::Open(path.clone())),
+            Some(Found::Symbol { hit, .. }) => cx.emit(PaletteEvent::Go(hit.clone())),
             None => {}
         }
     }
@@ -173,6 +263,9 @@ impl Palette {
                 .child(muted(format!("{:?}", command.group())).w(ui(40.)))
                 .child(ellipsis(command.name()))
                 .children(command.shortcut(window).map(muted)),
+            Found::Symbol { name, hit } => row
+                .child(div().flex_none().child(name.clone()))
+                .child(ellipsis(hit.path.to_string()).text_color(rgb(theme::MUTED))),
             Found::File { path, changed } => {
                 let path = path.to_string();
                 let (directory, name) = path.rsplit_once('/').unwrap_or(("", &path));
@@ -187,7 +280,8 @@ impl Palette {
 impl Render for Palette {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.results.len().min(VISIBLE_ROWS);
-        let nothing = self.results.is_empty() && self.searching.is_none();
+        let symbols = self.input.read(cx).value().starts_with(SYMBOL_PREFIX);
+        let nothing = self.results.is_empty() && (symbols || self.searching.is_none());
         div()
             .key_context("Palette")
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(true, cx)))
@@ -214,7 +308,7 @@ impl Render for Palette {
                 .track_scroll(&self.scroll)
                 .h(ui(ROW_HEIGHT * rows as f32)),
             )
-            .children(nothing.then(|| muted("Nothing found").px_3().py_1()))
+            .children(nothing.then(|| muted(self.note.clone()).px_3().py_1()))
     }
 }
 
@@ -231,6 +325,40 @@ fn find_commands(commands: &[Command], query: &str) -> Vec<Found> {
     // Commands that match equally well stay in menu order.
     found.sort_by_key(|(score, _)| *score);
     found.into_iter().map(|(_, c)| Found::Command(c)).collect()
+}
+
+/// Exact names come first, then types before everything else.
+fn find_symbols(mut symbols: Vec<Symbol>, name: &str, root: &Path) -> Vec<Found> {
+    symbols.sort_by_key(|symbol| {
+        let found = symbol.name.to_lowercase();
+        let name = name.to_lowercase();
+        let rank = if found == name {
+            0
+        } else if found.starts_with(&name) {
+            1
+        } else {
+            2
+        };
+        let outside = !symbol.location.path.starts_with(root);
+        (
+            outside,
+            rank,
+            symbol.kind != SymbolKind::Type,
+            symbol.name.len(),
+        )
+    });
+    symbols.truncate(MAX_RESULTS);
+    let found = symbols.into_iter().map(|symbol| {
+        let name = match &symbol.container {
+            Some(container) if !container.is_empty() => format!("{container}::{}", symbol.name),
+            _ => symbol.name,
+        };
+        Found::Symbol {
+            name: name.into(),
+            hit: Hit::of(root, symbol.location),
+        }
+    });
+    found.collect()
 }
 
 fn find_files(files: &Folder, query: &str) -> Vec<Found> {
@@ -296,7 +424,7 @@ mod tests {
         found
             .map(|found| match found {
                 Found::File { path, .. } => path.to_string(),
-                Found::Command(command) => panic!("{command:?}"),
+                found => panic!("{found:?}"),
             })
             .collect()
     }

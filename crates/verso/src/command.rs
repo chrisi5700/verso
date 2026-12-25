@@ -75,6 +75,7 @@ commands! {
         Paste "Paste" "mod-v",
         Find "Find" "mod-f",
         Replace "Replace" "mod-h",
+        SearchFiles "Search in all files" "mod-shift-f",
         FindNext "Find next" "f3",
         FindPrevious "Find previous" "shift-f3",
         CopyPath "Copy path",
@@ -105,10 +106,17 @@ commands! {
     }
     Go {
         GoToFile "Go to file" "mod-p",
+        GoToSymbol "Go to symbol" "mod-t",
+        GoToDefinition "Go to definition" "f12",
+        FindReferences "Find references" "shift-f12",
+        FindCallers "Find callers" "alt-f12",
+        Back "Go back" "mod-alt-left",
+        Forward "Go forward" "mod-alt-right",
         NextTab "Next tab" "ctrl-tab",
         PreviousTab "Previous tab" "ctrl-shift-tab",
         NextChange "Next change" "f7",
         PreviousChange "Previous change" "shift-f7",
+        MarkReviewed "Mark change as reviewed" "alt-r",
     }
 }
 
@@ -151,6 +159,8 @@ impl Command {
                 | Self::LayoutCode
                 | Self::ToggleOldCode
                 | Self::CompareWithLastCommit
+                | Self::GoToDefinition
+                | Self::Back
                 | Self::NextTab
                 | Self::NextChange
         )

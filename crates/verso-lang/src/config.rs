@@ -49,6 +49,16 @@ impl Servers {
         Ok(toml::from_str(text)?)
     }
 
+    /// Adds servers, which take precedence over ones with the same name and
+    /// over ones for the same language.
+    pub fn with(mut self, preferred: Self) -> Self {
+        let known = |server: &ServerConfig| preferred.named(&server.name).is_some();
+        self.servers.retain(|server| !known(server));
+        let mut servers = preferred.servers;
+        servers.append(&mut self.servers);
+        Self { servers }
+    }
+
     pub fn named(&self, name: &str) -> Option<&ServerConfig> {
         self.servers.iter().find(|server| server.name == name)
     }

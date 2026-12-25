@@ -1,6 +1,7 @@
 //! What changed in the repository. Everything here may block on Git, so it
 //! runs on background threads.
 
+use crate::reviewed::Fingerprint;
 use crate::tree::Folder;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -59,6 +60,8 @@ pub struct ChangedFile {
     /// `None` for untracked files, whose lines have not been read.
     pub lines: Option<LineCount>,
     pub blocks: Vec<Block>,
+    /// Whether it is outside the repository. Its path is the full one then.
+    pub outside: bool,
     /// Detects edits to untracked files, for which Git reports no hash.
     modified: Option<(SystemTime, u64)>,
 }
@@ -187,6 +190,7 @@ impl ChangedFile {
             git,
             lines: Some(lines),
             blocks: verso_review::blocks(&hunks),
+            outside: false,
             modified: None,
         })
     }
@@ -208,8 +212,23 @@ impl ChangedFile {
                 removed: 0,
             }),
             blocks: Vec::new(),
+            outside: false,
             modified: None,
         }
+    }
+
+    /// A file elsewhere, such as the source of a library.
+    pub fn outside(path: RepoPath) -> Self {
+        Self {
+            outside: true,
+            ..Self::unchanged(path)
+        }
+    }
+
+    /// Identifies what was compared, for marking the whole file as reviewed.
+    pub fn fingerprint(&self) -> Fingerprint {
+        let versions = format!("{:?} {:?} {:?}", self.before, self.after, self.modified);
+        Fingerprint::new([self.path.as_bytes(), versions.as_bytes()])
     }
 
     fn untracked(repository: &Repository, path: &RepoPath) -> Self {
@@ -230,6 +249,7 @@ impl ChangedFile {
             git: GitState::Untracked,
             lines: None,
             blocks: Vec::new(),
+            outside: false,
             modified,
         }
     }

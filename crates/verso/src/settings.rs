@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 use toml_edit::{DocumentMut, Item, Table, Value};
+use verso_lang::Servers;
 
 pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=32.0;
 
@@ -32,6 +33,8 @@ pub struct Settings {
     pub changes: Files,
     /// Shortcuts that differ from the default. An empty one means none.
     pub shortcuts: BTreeMap<&'static str, String>,
+    /// Language servers added by the user, in the form of `servers.toml`.
+    pub servers: String,
 }
 
 impl Default for Settings {
@@ -46,6 +49,7 @@ impl Default for Settings {
             old_code: Mode::Below,
             changes: Files::List,
             shortcuts: BTreeMap::new(),
+            servers: String::new(),
         }
     }
 }
@@ -136,6 +140,18 @@ impl Settings {
                         }
                     }
                 }
+                "server" => {
+                    let mut servers = DocumentMut::new();
+                    servers.insert(key, item.clone());
+                    let servers = servers.to_string();
+                    settings.servers = match Servers::parse(&servers) {
+                        Ok(_) => servers,
+                        Err(error) => {
+                            reader.problem(key, &format!("cannot be used: {error}"));
+                            last.servers
+                        }
+                    };
+                }
                 _ => reader.unknown(key),
             }
         }
@@ -156,6 +172,15 @@ impl Settings {
             None => command.default_keys()?,
         };
         (!keys.is_empty()).then(|| command::expand(keys))
+    }
+
+    /// The language servers to choose from.
+    pub fn servers(&self) -> Servers {
+        let builtin = Servers::builtin();
+        match Servers::parse(&self.servers) {
+            Ok(added) => builtin.with(added),
+            Err(_) => builtin,
+        }
     }
 
     /// Pairs of commands with the same shortcut.
@@ -494,5 +519,26 @@ mod tests {
             init(None, cx);
         });
         assert_eq!(read(), "theme = ");
+    }
+
+    #[test]
+    fn language_servers_can_be_added_and_replaced() {
+        let (settings, problems) = parse(
+            r#"
+            [[server]]
+            name = "clice"
+            command = "/opt/clice"
+            languages = { cpp = ["cpp"] }
+            [[server]]
+            name = "other"
+            command = "other"
+            languages = { zig = ["zig"] }
+            "#,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let servers = settings.servers();
+        assert_eq!(servers.named("clice").unwrap().command, "/opt/clice");
+        assert!(servers.named("other").is_some() && servers.named("rust-analyzer").is_some());
+        assert_eq!(parse("server = 3").1.len(), 1);
     }
 }
