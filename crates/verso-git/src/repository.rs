@@ -120,6 +120,27 @@ impl Repository {
         status::parse(&output)
     }
 
+    /// Every file in the index or the working tree, except ignored ones. This
+    /// includes files that are in the index but have been deleted.
+    pub fn files(&self) -> Result<Vec<RepoPath>> {
+        let output = run(
+            &self.root,
+            Query::LsFiles,
+            [
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--deduplicate",
+                "--full-name",
+            ],
+        )?;
+        let paths = output.split(|byte| *byte == 0);
+        // A trailing slash marks another repository inside this one.
+        let files = paths.filter(|path| !path.is_empty() && !path.ends_with(b"/"));
+        Ok(files.map(RepoPath::new).collect())
+    }
+
     /// Every tracked change between two endpoints.
     ///
     /// Untracked files have no version to compare against and are reported by

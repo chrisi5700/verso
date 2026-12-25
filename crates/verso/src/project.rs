@@ -1,6 +1,8 @@
 //! What changed in the repository. Everything here may block on Git, so it
 //! runs on background threads.
 
+use crate::tree::Folder;
+use std::collections::HashSet;
 use std::time::SystemTime;
 use verso_core::{LineRange, RepoPath};
 use verso_git::{
@@ -23,11 +25,16 @@ pub enum Base {
 /// The state of the repository at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
+    pub head: Oid,
     pub branch: Option<String>,
     /// The main branch, if there is one to compare with.
     pub main: Option<&'static str>,
     pub base: Base,
     pub files: Vec<ChangedFile>,
+    /// The files above, arranged in folders.
+    pub changed_tree: Folder,
+    /// Every file in the repository.
+    pub full_tree: Folder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +80,7 @@ impl Snapshot {
                 Some((name, repository.merge_base(&main, head).ok()?))
             })
         });
-        let (base, start) = choose_base(preferred, head, fork.as_ref().map(|(_, oid)| oid));
+        let (base, start) = choose_base(preferred, head.clone(), fork.as_ref().map(|(_, oid)| oid));
         let comparison = Comparison::new(Endpoint::Revision(start), Endpoint::WorkTree)?;
         let changes = repository.diff(&comparison)?;
 
@@ -88,13 +95,44 @@ impl Snapshot {
                 .iter()
                 .map(|path| ChangedFile::untracked(repository, path)),
         );
+        let (changed_tree, full_tree) = trees(&files, repository.files()?);
         Ok(Self {
+            head,
             branch: status.branch,
             main: fork.map(|(name, _)| name),
             base,
             files,
+            changed_tree,
+            full_tree,
         })
     }
+
+    /// The current state of a file, whether or not it has changed.
+    pub fn file(&self, path: &RepoPath) -> Option<ChangedFile> {
+        let changed = self.files.iter().find(|file| file.path == *path);
+        changed.cloned().or_else(|| {
+            let exists = self.full_tree.contains(path);
+            exists.then(|| ChangedFile::unchanged(path.clone()))
+        })
+    }
+}
+
+fn trees(files: &[ChangedFile], all: Vec<RepoPath>) -> (Folder, Folder) {
+    let changed = files.iter().enumerate();
+    let changed: Vec<_> = changed
+        .map(|(index, file)| (file.path.clone(), Some(index)))
+        .collect();
+    let known: HashSet<_> = files.iter().map(|file| &file.path).collect();
+    // Deleted files may still be in the index, but there is nothing to open.
+    let present = changed
+        .iter()
+        .filter(|(_, index)| index.is_some_and(|index| files[index].after.is_some()));
+    let unchanged = all.iter().filter(|path| !known.contains(path));
+    let full = present
+        .cloned()
+        .chain(unchanged.map(|path| (path.clone(), None)));
+    let full = Folder::new(full);
+    (Folder::new(changed), full)
 }
 
 fn choose_base(preferred: Option<Base>, head: Oid, fork: Option<&Oid>) -> (Base, Oid) {
@@ -150,6 +188,27 @@ impl ChangedFile {
             blocks: verso_review::blocks(&hunks),
             modified: None,
         })
+    }
+
+    fn unchanged(path: RepoPath) -> Self {
+        Self {
+            kind: ChangeKind::Modified,
+            before: None,
+            after: Some(FileVersion {
+                path: path.clone(),
+                mode: 0o100644,
+                content: Content::WorkTree { compared: None },
+            }),
+            path,
+            binary: false,
+            git: GitState::Committed,
+            lines: Some(LineCount {
+                added: 0,
+                removed: 0,
+            }),
+            blocks: Vec::new(),
+            modified: None,
+        }
     }
 
     fn untracked(repository: &Repository, path: &RepoPath) -> Self {

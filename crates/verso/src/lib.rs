@@ -5,9 +5,10 @@ mod document;
 mod project;
 mod status;
 mod theme;
+mod tree;
 mod window;
 
-pub use window::{Layout, Mode, Tab, VersoWindow};
+pub use window::{Files, Layout, Mode, Tab, VersoWindow};
 
 use gpui::{
     App, AppContext, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size,

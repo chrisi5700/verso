@@ -4,15 +4,18 @@ use crate::code::CodePane;
 use crate::document::Document;
 use crate::project::{Base, ChangedFile, Snapshot};
 use crate::theme;
+use crate::tree::TreeRow;
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, FocusHandle, FontWeight, IntoElement,
     ParentElement, Render, SharedString, Stateful, Styled, Task, Window, actions, div, prelude::*,
     px, rgb, uniform_list,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+use verso_core::RepoPath;
 use verso_git::Repository;
 
 /// How often the repository is checked for changes made elsewhere.
@@ -27,6 +30,17 @@ actions!(verso, [NextChange, PreviousChange, ToggleOldCode, Quit]);
 pub enum Tab {
     Code,
     Status,
+}
+
+/// How the panel on the left shows files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Files {
+    /// Changed files in a flat list.
+    List,
+    /// Changed files in their folders.
+    Tree,
+    /// Every file in the repository, in folders.
+    All,
 }
 
 /// Which halves of the window are visible.
@@ -52,6 +66,12 @@ pub struct VersoWindow {
     preferred_base: Option<Base>,
     pub(crate) file: Option<ChangedFile>,
     pub(crate) code: CodePane,
+    panel: Files,
+    /// Folders the reader closed among the changes, where they start open.
+    closed: HashSet<SharedString>,
+    /// Folders the reader opened among all files, where they start closed.
+    opened: HashSet<SharedString>,
+    tree: Rc<Vec<TreeRow>>,
     tab: Tab,
     layout: Layout,
     focus: FocusHandle,
@@ -70,6 +90,10 @@ impl VersoWindow {
             preferred_base: None,
             file: None,
             code: CodePane::default(),
+            panel: Files::List,
+            closed: HashSet::new(),
+            opened: HashSet::new(),
+            tree: Rc::default(),
             tab: Tab::Code,
             layout: Layout::Code,
             focus,
@@ -111,15 +135,19 @@ impl VersoWindow {
             return;
         }
         self.problem = None;
+        if self.snapshot.is_none() && snapshot.files.is_empty() {
+            self.panel = Files::All;
+        }
         let open = self.file.as_ref();
-        let current = snapshot
-            .files
-            .iter()
-            .find(|file| open.is_some_and(|open| open.path == file.path))
-            .or(snapshot.files.first())
-            .cloned();
+        let current = open
+            .and_then(|open| snapshot.file(&open.path))
+            .or_else(|| snapshot.files.first().cloned());
+        // Files that match the commit change with it, for example when another
+        // branch is checked out.
+        let moved = self.snapshot.as_ref().map(|s| &s.head) != Some(&snapshot.head);
         self.snapshot = Some(snapshot);
-        if current != self.file {
+        self.arrange();
+        if moved || current != self.file {
             match current {
                 Some(file) => self.open(file, cx),
                 None => {
@@ -164,14 +192,44 @@ impl VersoWindow {
         cx.notify();
     }
 
-    pub fn open_path(&mut self, path: &str, cx: &mut Context<Self>) {
-        let file = self
-            .files()
-            .iter()
-            .find(|file| file.path.to_string() == path);
-        if let Some(file) = file.cloned() {
+    pub fn open_path(&mut self, path: &RepoPath, cx: &mut Context<Self>) {
+        let file = self.snapshot.as_ref().and_then(|s| s.file(path));
+        if let Some(file) = file {
+            self.tab = Tab::Code;
             self.open(file, cx);
         }
+    }
+
+    pub fn show_files(&mut self, panel: Files, cx: &mut Context<Self>) {
+        self.panel = panel;
+        self.arrange();
+        cx.notify();
+    }
+
+    pub fn toggle_folder(&mut self, path: SharedString, cx: &mut Context<Self>) {
+        let toggled = match self.panel {
+            Files::All => &mut self.opened,
+            Files::List | Files::Tree => &mut self.closed,
+        };
+        if !toggled.remove(&path) {
+            toggled.insert(path);
+        }
+        self.arrange();
+        cx.notify();
+    }
+
+    /// Works out which lines of the tree are visible.
+    fn arrange(&mut self) {
+        let rows = match (&self.snapshot, self.panel) {
+            (Some(snapshot), Files::Tree) => snapshot
+                .changed_tree
+                .rows(&|folder| !self.closed.contains(folder)),
+            (Some(snapshot), Files::All) => snapshot
+                .full_tree
+                .rows(&|folder| self.opened.contains(folder)),
+            (None, _) | (_, Files::List) => Vec::new(),
+        };
+        self.tree = Rc::new(rows);
     }
 
     pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
@@ -287,8 +345,76 @@ impl VersoWindow {
             }))
     }
 
+    fn tree_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        let indent = |depth: usize| px(12. + 14. * depth as f32);
+        match &self.tree[index] {
+            TreeRow::Folder {
+                depth,
+                name,
+                path,
+                changed,
+                open,
+            } => {
+                let target = path.clone();
+                let arrow = if *open { "▾" } else { "▸" };
+                // An open folder shows its changes itself.
+                let hidden = (!open && *changed > 0).then(|| muted(changed.to_string()));
+                list_row(("tree", index), false)
+                    .pl(indent(*depth))
+                    .child(muted(arrow).w(px(10.)))
+                    .child(ellipsis(name.clone()))
+                    .children(hidden)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_folder(target.clone(), cx);
+                    }))
+            }
+            TreeRow::File {
+                depth,
+                name,
+                path,
+                change,
+            } => {
+                let open = self.file.as_ref().is_some_and(|file| file.path == *path);
+                let target = path.clone();
+                let change = change.and_then(|index| self.files().get(index));
+                list_row(("tree", index), open)
+                    .pl(indent(*depth) + px(18.))
+                    .child(ellipsis(name.clone()))
+                    .children(change.map(line_count))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_path(&target, cx)))
+            }
+        }
+    }
+
+    fn panel_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let button = |label: &'static str, panel: Files, cx: &mut Context<Self>| {
+            segment(label, self.panel == panel)
+                .on_click(cx.listener(move |this, _, _, cx| this.show_files(panel, cx)))
+        };
+        div()
+            .h(px(34.))
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(rgb(theme::CHROME))
+            .child(
+                segments()
+                    .child(button("List", Files::List, cx))
+                    .child(button("Tree", Files::Tree, cx))
+                    .child(button("All files", Files::All, cx)),
+            )
+            .child(muted(format!("{} changed", self.files().len())))
+    }
+
     fn changes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let files = self.files().len();
+        let list = self.panel == Files::List;
+        let rows = if list {
+            self.files().len()
+        } else {
+            self.tree.len()
+        };
         let mut names = HashMap::new();
         for file in self.files() {
             *names.entry(file.name_and_directory().0).or_insert(0) += 1;
@@ -302,14 +428,18 @@ impl VersoWindow {
             .bg(rgb(theme::PANEL))
             .border_r_1()
             .border_color(rgb(theme::BORDER))
-            .child(panel_heading("Changes", count(files, "file")))
+            .child(self.panel_switch(cx))
             .child(
                 uniform_list(
-                    "files",
-                    files,
+                    // Each view keeps its own place.
+                    ("files", self.panel as usize),
+                    rows,
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         range
-                            .map(|index| this.file_row(index, &names, cx))
+                            .map(|index| match list {
+                                true => this.file_row(index, &names, cx),
+                                false => this.tree_row(index, cx),
+                            })
                             .collect()
                     }),
                 )
@@ -369,7 +499,9 @@ impl VersoWindow {
         }
         match (&self.snapshot, self.tab) {
             (None, _) => notice("Reading the repository").into_any_element(),
-            (Some(snapshot), _) if snapshot.files.is_empty() => {
+            (Some(snapshot), tab)
+                if snapshot.files.is_empty() && (tab == Tab::Status || self.file.is_none()) =>
+            {
                 notice("Nothing has changed").into_any_element()
             }
             (_, Tab::Status) => self.status_table(cx).into_any_element(),
@@ -550,4 +682,65 @@ pub(crate) fn line_count(file: &ChangedFile) -> impl IntoElement {
 pub(crate) fn count(number: usize, noun: &str) -> String {
     let plural = if number == 1 { "" } else { "s" };
     format!("{number} {noun}{plural}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code::tests::{git, open, settle};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn unchanged_files_open_and_stay_open(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/other.rs"), "fn other() {}\n").unwrap();
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        let opened = |view: &VersoWindow| view.file.as_ref().unwrap().path.to_string();
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(REFRESH);
+            settle(cx);
+        };
+        view.read_with(cx, |view, _| assert_eq!(opened(view), "a.txt"));
+
+        view.update(cx, |view, cx| {
+            view.show_files(Files::All, cx);
+            assert_eq!(view.tree.len(), 2);
+            view.toggle_folder("src/".into(), cx);
+            assert_eq!(view.tree.len(), 3);
+            view.open_path(&RepoPath::new("src/other.rs"), cx);
+        });
+        settle(cx);
+        // Neither other edits nor a commit take the reader elsewhere.
+        std::fs::write(directory.path().join("a.txt"), "newer\n").unwrap();
+        refresh(cx);
+        view.read_with(cx, |view, _| assert_eq!(opened(view), "src/other.rs"));
+        git(directory.path(), &["commit", "-qam", "done"]);
+        refresh(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.files().is_empty());
+            assert_eq!(opened(view), "src/other.rs");
+            assert_eq!(view.tree.len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    fn a_clean_repository_starts_with_all_files(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["same\n", "same\n"], cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.panel, Files::All);
+            assert!(view.file.is_none());
+            view.open_path(&RepoPath::new("a.txt"), cx);
+        });
+        settle(cx);
+        // Keys that act on changes do nothing here.
+        view.update(cx, |view, cx| {
+            view.move_change(true, cx);
+            view.toggle_old_code(cx);
+            view.set_mode(Mode::Unfolded, cx);
+        });
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.file.is_some()));
+    }
 }

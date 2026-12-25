@@ -227,6 +227,9 @@ impl CodePane {
     /// Shows or hides the old code of the current mode, keeping the reader's
     /// place in the file.
     pub fn toggle_old_code(&mut self) {
+        if !self.document().is_some_and(|d| Self::has_both(d)) {
+            return;
+        }
         match self.mode {
             Mode::Below => {
                 self.mode = Mode::InPlace;
@@ -299,6 +302,9 @@ impl CodePane {
     /// The list of changes in the open file, grouped by function.
     pub fn change_list(&self, cx: &mut Context<VersoWindow>) -> Option<impl IntoElement + use<>> {
         let document = self.document()?.clone();
+        if document.changes.is_empty() {
+            return None;
+        }
         // Headings, which have no change of their own, and changes.
         let mut rows = Vec::new();
         for (index, change) in document.changes.iter().enumerate() {
@@ -439,8 +445,10 @@ impl CodePane {
             .children(modes)
             .children(swap)
             .child(div().flex_1())
-            .child(step("Previous", false, cx))
-            .child(step("Next", true, cx))
+            .when(!document.blocks.is_empty(), |bar| {
+                bar.child(step("Previous", false, cx))
+                    .child(step("Next", true, cx))
+            })
     }
 
     /// Describes the current change below the code.
@@ -649,13 +657,13 @@ fn bar(kind: Option<BlockKind>) -> gpui::Div {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
     use std::process::Command;
     use verso_git::Repository;
 
-    fn git(directory: &std::path::Path, args: &[&str]) {
+    pub fn git(directory: &std::path::Path, args: &[&str]) {
         let output = Command::new("git")
             .arg("-C")
             .arg(directory)
@@ -686,7 +694,7 @@ mod tests {
     }
 
     /// Opens a window on a file that was `old` and is now `new`.
-    fn open<'a>(
+    pub fn open<'a>(
         directory: &std::path::Path,
         [old, new]: [&str; 2],
         cx: &'a mut TestAppContext,
@@ -704,7 +712,7 @@ mod tests {
         (view, cx)
     }
 
-    fn settle(cx: &mut VisualTestContext) {
+    pub fn settle(cx: &mut VisualTestContext) {
         for _ in 0..2 {
             cx.run_until_parked();
             cx.update(|window, cx| window.draw(cx).clear(cx));

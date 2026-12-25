@@ -211,6 +211,18 @@ fn touched_file_is_not_a_change_and_does_not_rewrite_the_index() {
     assert_eq!(index, std::fs::read(repo.path(".git/index")).unwrap());
 }
 
+#[test]
+fn files_are_listed_once_without_ignored_ones() {
+    let repo = TestRepo::with_files(&[("src/a", "a\n"), ("b", "b\n"), (".gitignore", "out/\n")]);
+    repo.write("out/skipped", "");
+    repo.write("ñ new", "");
+    repo.write("b", "changed\n");
+    let mut files: Vec<_> = repo.open().files().unwrap();
+    files.sort();
+    let files: Vec<_> = files.iter().map(ToString::to_string).collect();
+    assert_eq!(files, [".gitignore", "b", "src/a", "ñ new"]);
+}
+
 /// Uses modes, links and names that Windows file systems cannot hold.
 #[cfg(unix)]
 #[test]

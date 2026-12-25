@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use gpui::{AppContext, HeadlessAppContext, px, size};
     use std::path::PathBuf;
     use std::sync::Arc;
-    use verso::{Layout, Mode, Tab, VersoWindow};
+    use verso::{Files, Layout, Mode, Tab, VersoWindow};
 
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let (repository, output) = match args.as_slice() {
@@ -30,12 +30,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     cx.run_until_parked();
     if let Some(file) = args.get(2) {
         window.update(&mut cx, |view, _, cx| {
-            view.open_path(&file.to_string_lossy(), cx);
+            let path = verso_core::RepoPath::new(file.as_os_str().as_encoded_bytes());
+            view.open_path(&path, cx);
         })?;
     }
 
     type Step = fn(&mut VersoWindow, &mut gpui::Context<VersoWindow>);
-    let steps: [(&str, Step); 7] = [
+    let steps: [(&str, Step); 9] = [
         ("1-below", |_, _| {}),
         ("2-next", |view, cx| view.move_change(true, cx)),
         ("3-in-place", |view, cx| view.set_mode(Mode::InPlace, cx)),
@@ -46,6 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             view.set_tab(Tab::Code, cx);
             view.set_layout(Layout::Both, cx);
         }),
+        ("8-tree", |view, cx| view.show_files(Files::Tree, cx)),
+        ("9-all-files", |view, cx| view.show_files(Files::All, cx)),
     ];
     for (name, step) in steps {
         window.update(&mut cx, |view, _, cx| step(view, cx))?;
