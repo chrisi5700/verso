@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use verso_core::background_command;
 
 /// The only Git subcommands this crate can run.
 #[derive(Clone, Copy, Debug)]
@@ -95,7 +96,7 @@ fn command<S: AsRef<OsStr>>(
     query: Query,
     args: impl IntoIterator<Item = S>,
 ) -> Command {
-    let mut command = Command::new("git");
+    let mut command = background_command("git");
     command.arg("-C").arg(dir);
     for setting in CONFIG {
         command.args(["-c", setting]);

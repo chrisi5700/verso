@@ -1,8 +1,8 @@
 use crate::command::{Query, run, run_with_input};
 use crate::{ChangeSet, Content, Error, FileVersion, Oid, Result, Status, diff, status};
-use std::ffi::OsStr;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use verso_core::RepoPath;
 
 const SYMLINK: u32 = 0o120000;
 const SUBMODULE: u32 = 0o160000;
@@ -60,9 +60,11 @@ impl Repository {
     pub fn discover(path: &Path) -> Result<Self> {
         let mut root = run(path, Query::RevParse, ["--show-toplevel"])?;
         root.pop_if(|byte| *byte == b'\n');
-        Ok(Self {
-            root: PathBuf::from(std::ffi::OsString::from_vec(root)),
-        })
+        let root = RepoPath::new(root);
+        match root.to_path() {
+            Some(root) => Ok(Self { root }),
+            None => Err(Error::InvalidPath(root)),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -179,9 +181,11 @@ impl Repository {
     }
 
     fn read_work_tree(&self, version: &FileVersion) -> Result<Vec<u8>> {
-        let path = self.root.join(version.path.as_path());
-        let result = if version.mode == SYMLINK {
-            std::fs::read_link(path).map(|target| target.into_os_string().into_vec())
+        let path = self.root.join(native_path(&version.path)?);
+        // Git on Windows often checks symbolic links out as plain text files,
+        // so look at the file itself rather than trusting the mode.
+        let result = if version.mode == SYMLINK && path.is_symlink() {
+            std::fs::read_link(path).map(link_text)
         } else {
             std::fs::read(path)
         };
@@ -197,17 +201,17 @@ impl Repository {
     /// Hashes working tree text the way Git would, including line ending and
     /// clean filters. Nothing is written to the object database.
     fn hash(&self, version: &FileVersion, text: &[u8]) -> Result<Oid> {
-        let mut path = b"--path=".to_vec();
-        path.extend_from_slice(version.path.as_bytes());
         let filter = if version.mode == SYMLINK {
-            OsStr::new("--no-filters")
+            OsString::from("--no-filters")
         } else {
-            OsStr::from_bytes(&path)
+            let mut argument = OsString::from("--path=");
+            argument.push(native_path(&version.path)?);
+            argument
         };
         let output = run_with_input(
             &self.root,
             Query::HashObject,
-            [OsStr::new("--stdin"), filter],
+            [OsString::from("--stdin"), filter],
             text,
         )?;
         parse_oid(Query::HashObject, &output)
@@ -215,6 +219,24 @@ impl Repository {
 
     fn rev_parse(&self, args: &[&str]) -> Result<Oid> {
         parse_oid(Query::RevParse, &run(&self.root, Query::RevParse, args)?)
+    }
+}
+
+fn native_path(path: &RepoPath) -> Result<PathBuf> {
+    path.to_path()
+        .ok_or_else(|| Error::InvalidPath(path.clone()))
+}
+
+/// The target of a symbolic link as Git stores it.
+fn link_text(target: PathBuf) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        target.into_os_string().into_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        target.to_string_lossy().replace('\\', "/").into_bytes()
     }
 }
 

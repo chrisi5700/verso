@@ -72,6 +72,8 @@ pub enum Error {
     Stale(RepoPath),
     #[error("{0} is a submodule and has no text")]
     Submodule(RepoPath),
+    #[error("{0} is not a valid path on this system")]
+    InvalidPath(RepoPath),
     #[error("could not read {path}: {source}")]
     Read {
         path: RepoPath,

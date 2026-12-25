@@ -1,6 +1,5 @@
 //! Runs the reader against real repositories created by the user's `git`.
 
-use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -20,6 +19,9 @@ impl TestRepo {
             dir: tempfile::tempdir().unwrap(),
         };
         repo.git(&["init", "-q", "-b", "main"]);
+        // The reader honours system configuration, which on Windows usually
+        // turns on line ending conversion.
+        repo.git(&["config", "core.autocrlf", "false"]);
         repo
     }
 
@@ -83,6 +85,19 @@ impl TestRepo {
 
     fn unstaged(&self) -> ChangeSet {
         self.open().diff(&Comparison::unstaged()).unwrap()
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
     }
 }
 
@@ -196,8 +211,12 @@ fn touched_file_is_not_a_change_and_does_not_rewrite_the_index() {
     assert_eq!(index, std::fs::read(repo.path(".git/index")).unwrap());
 }
 
+/// Uses modes, links and names that Windows file systems cannot hold.
+#[cfg(unix)]
 #[test]
 fn unusual_changes_are_all_reported() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
     let odd = "we\"ird\t\\ ñ\u{1} name";
     let repo = TestRepo::with_files(&[
         ("link", "x\n"),
@@ -382,20 +401,14 @@ fn revisions_and_merge_base() {
 fn mesh_import_fixture_applies_and_reads_back() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/mesh-import");
     let repo = TestRepo::new();
-    let copied = Command::new("cp")
-        .arg("-r")
-        .arg(fixture.join("base/."))
-        .arg(repo.dir.path())
-        .status()
-        .unwrap();
-    assert!(copied.success());
+    copy_dir(&fixture.join("base"), repo.dir.path());
     repo.commit("base");
 
     for (patch, files) in [
         ("0001-count-failures.patch", 5),
         ("0002-skip-failed-meshes.patch", 2),
     ] {
-        let patch = fixture.join("patches").join(patch).canonicalize().unwrap();
+        let patch = fixture.join("patches").join(patch);
         repo.git(&["apply", patch.to_str().unwrap()]);
         let changes = repo.unstaged();
         assert_eq!(changes.files.len(), files);

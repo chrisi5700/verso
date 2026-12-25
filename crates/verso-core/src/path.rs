@@ -1,11 +1,9 @@
-use std::ffi::OsStr;
 use std::fmt;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::PathBuf;
 
 /// A path relative to the repository root, exactly as Git stores it.
 ///
-/// Git paths are bytes and need not be UTF-8. [`fmt::Display`] is lossy, so it
+/// Git paths are bytes separated by `/` and need not be UTF-8. [`fmt::Display`] is lossy, so it
 /// is only suitable for showing a path to a person.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RepoPath(Box<[u8]>);
@@ -19,8 +17,19 @@ impl RepoPath {
         &self.0
     }
 
-    pub fn as_path(&self) -> &Path {
-        Path::new(OsStr::from_bytes(&self.0))
+    /// The path in the platform's form, or `None` if the platform cannot
+    /// express it. Windows paths are Unicode, so that happens there for names
+    /// that are not UTF-8.
+    pub fn to_path(&self) -> Option<PathBuf> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Some(std::ffi::OsStr::from_bytes(&self.0).into())
+        }
+        #[cfg(not(unix))]
+        {
+            std::str::from_utf8(&self.0).ok().map(PathBuf::from)
+        }
     }
 }
 
