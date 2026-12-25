@@ -7,7 +7,7 @@ use crate::palette::{Palette, PaletteEvent};
 use crate::project::{Base, ChangedFile, Snapshot};
 use crate::settings::{self, ThemeChoice};
 use crate::settings_page::SettingsPage;
-use crate::tabs::FileTab;
+use crate::tabs::{FileTab, full_path};
 use crate::theme::{self, rgb, ui};
 use crate::tree::TreeRow;
 use gpui::{
@@ -17,10 +17,11 @@ use gpui::{
     uniform_list,
 };
 use gpui_component::GlobalState;
-use gpui_component::menu::AppMenuBar;
+use gpui_component::menu::{AppMenuBar, ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -476,10 +477,12 @@ impl VersoWindow {
             .map(|group| {
                 let commands = Command::ALL.iter().zip(&state);
                 let items = commands.filter(|(command, _)| command.group() == group);
-                let items = items.map(|(&command, &(available, on))| {
-                    MenuItem::action(command.name(), Run(command))
+                let items = items.flat_map(|(&command, &(available, on))| {
+                    let item = MenuItem::action(command.name(), Run(command))
                         .disabled(!available)
-                        .checked(on)
+                        .checked(on);
+                    let divider = command.starts_section().then(MenuItem::separator);
+                    divider.into_iter().chain([item])
                 });
                 Menu::new(format!("{group:?}")).items(items)
             })
@@ -675,13 +678,14 @@ impl VersoWindow {
         index: usize,
         names: &HashMap<String, usize>,
         cx: &mut Context<Self>,
-    ) -> Stateful<gpui::Div> {
+    ) -> AnyElement {
         let file = &self.files()[index];
         let open = self.file().is_some_and(|f| f.path == file.path);
         let (name, directory) = file.name_and_directory();
         let ambiguous = names[&name] > 1 && !directory.is_empty();
         let target = file.clone();
-        list_row(("file", index), open)
+        let row = list_row(("file", index), open)
+            .child(file_icon(&name))
             .child(
                 div()
                     .flex_1()
@@ -707,10 +711,35 @@ impl VersoWindow {
                 if event.click_count() > 1 {
                     this.keep_tab();
                 }
-            }))
+            }));
+        self.file_menu(row, file.path.clone(), cx)
     }
 
-    fn tree_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+    /// Adds what can be done with a file to a right click on it.
+    fn file_menu(
+        &self,
+        row: Stateful<gpui::Div>,
+        path: RepoPath,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let this = cx.weak_entity();
+        let full = full_path(self.repository.root(), &path);
+        row.context_menu(move |menu, _, _| {
+            let (this, target) = (this.clone(), path.clone());
+            let open = PopupMenuItem::new("Open").on_click(move |_, _, cx| {
+                // Fails only if the window has closed.
+                let _ = this.update(cx, |this, cx| {
+                    this.open_path(&target, cx);
+                    this.keep_tab();
+                });
+            });
+            let menu = menu.item(open).separator();
+            path_items(menu, path.to_string(), full.clone())
+        })
+        .into_any_element()
+    }
+
+    fn tree_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let indent = |depth: usize| ui(12. + 14. * depth as f32);
         match &self.tree[index] {
             TreeRow::Folder {
@@ -732,6 +761,7 @@ impl VersoWindow {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_folder(target.clone(), cx);
                     }))
+                    .into_any_element()
             }
             TreeRow::File {
                 depth,
@@ -742,8 +772,9 @@ impl VersoWindow {
                 let open = self.file().is_some_and(|file| file.path == *path);
                 let target = path.clone();
                 let change = change.and_then(|index| self.files().get(index));
-                list_row(("tree", index), open)
+                let row = list_row(("tree", index), open)
                     .pl(indent(*depth) + ui(18.))
+                    .child(file_icon(name))
                     .child(ellipsis(name.clone()))
                     .children(change.map(line_count))
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -751,7 +782,8 @@ impl VersoWindow {
                         if event.click_count() > 1 {
                             this.keep_tab();
                         }
-                    }))
+                    }));
+                self.file_menu(row, path.clone(), cx)
             }
         }
     }
@@ -838,7 +870,9 @@ impl VersoWindow {
                 cx.stop_propagation();
                 this.close_tab(index, window, cx);
             });
-            let tab = tab(id, open.file.name_and_directory().0.into(), on)
+            let name = open.file.name_and_directory().0;
+            let icon = file_icon(&name).mr(ui(6.));
+            let tab = tab(id, name.into(), Some(icon), on)
                 .when(!open.kept, |tab| tab.italic())
                 .child(close_button(mark).on_click(close))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -850,15 +884,16 @@ impl VersoWindow {
                     this.search_again(cx);
                     this.set_tab(Tab::Code, cx);
                 }));
-            tabs.push(tab);
+            tabs.push(self.tab_menu(tab, index, cx));
         }
         let status = tab(
             "status".into(),
             "Git status".into(),
+            None,
             self.tab == Tab::Status,
         )
         .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Status, cx)));
-        tabs.push(status);
+        tabs.push(status.into_any_element());
         if self.settings.is_some() {
             let close = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
@@ -868,11 +903,12 @@ impl VersoWindow {
             let settings = tab(
                 "settings".into(),
                 "Settings".into(),
+                None,
                 self.tab == Tab::Settings,
             )
             .child(close_button("\u{d7}").on_click(close))
             .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Settings, cx)));
-            tabs.push(settings);
+            tabs.push(settings.into_any_element());
         }
         div()
             .id("tabs")
@@ -884,6 +920,35 @@ impl VersoWindow {
             .border_b_1()
             .border_color(rgb(theme::BORDER))
             .children(tabs)
+    }
+
+    fn tab_menu(
+        &self,
+        tab: Stateful<gpui::Div>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let this = cx.weak_entity();
+        let path = self.tabs[index].file.path.clone();
+        let full = full_path(self.repository.root(), &path);
+        let others = self.tabs.len() > 1;
+        tab.context_menu(move |menu, _, _| {
+            let close = |label, others: bool| {
+                let (this, path) = (this.clone(), path.clone());
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    // Fails only if the window has closed.
+                    let _ = this.update(cx, |this, cx| {
+                        this.close_tabs(|file| (file.path == path) != others, window, cx);
+                    });
+                })
+            };
+            let menu = menu
+                .item(close("Close", false))
+                .item(close("Close others", true).disabled(!others))
+                .separator();
+            path_items(menu, path.to_string(), full.clone())
+        })
+        .into_any_element()
     }
 
     fn main_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1015,7 +1080,51 @@ pub(crate) fn title(repository: &Repository) -> String {
     format!("{} - Verso", name.to_string_lossy())
 }
 
-fn tab(id: ElementId, label: SharedString, on: bool) -> Stateful<gpui::Div> {
+/// Menu items that are about where a file is.
+fn path_items(menu: PopupMenu, path: String, full: Option<PathBuf>) -> PopupMenu {
+    let copy = |label, text: String| {
+        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        })
+    };
+    let menu = menu.item(copy("Copy path", path));
+    let Some(full) = full else {
+        return menu;
+    };
+    let copy_full = copy("Copy full path", full.display().to_string());
+    let show = PopupMenuItem::new("Show in file manager");
+    let show = show.on_click(move |_, _, cx| cx.reveal_path(&full));
+    menu.item(copy_full).item(show)
+}
+
+fn file_icon(name: &str) -> gpui::Svg {
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let (icon, color) = match extension.to_ascii_lowercase().as_str() {
+        "rs" | "c" | "cc" | "cpp" | "cxx" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java"
+        | "cs" | "swift" | "kt" | "lua" | "rb" | "zig" => ("file-code", theme::ACCENT),
+        "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp" => ("file-code", theme::KEYWORD),
+        "html" | "css" | "scss" | "xml" | "vue" => ("file-code", theme::REMOVED),
+        "json" | "toml" | "yaml" | "yml" | "ini" | "cmake" => ("file-braces", theme::LITERAL),
+        "md" | "txt" | "rst" => ("file-text", theme::TYPE),
+        "sh" | "bat" | "ps1" | "zsh" | "fish" => ("file-terminal", theme::ADDED),
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" => ("file-image", theme::ADDED),
+        "lock" => ("file-lock", theme::LINE_NUMBER),
+        _ if name.starts_with('.') => ("file-cog", theme::LINE_NUMBER),
+        _ => ("file", theme::LINE_NUMBER),
+    };
+    svg()
+        .path(format!("icons/{icon}.svg"))
+        .flex_none()
+        .size(ui(15.))
+        .text_color(rgb(color))
+}
+
+fn tab(
+    id: ElementId,
+    label: SharedString,
+    icon: Option<gpui::Svg>,
+    on: bool,
+) -> Stateful<gpui::Div> {
     div()
         .id(id)
         .h_full()
@@ -1039,6 +1148,7 @@ fn tab(id: ElementId, label: SharedString, on: bool) -> Stateful<gpui::Div> {
             )
         })
         .relative()
+        .children(icon)
         .child(label)
 }
 

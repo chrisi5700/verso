@@ -284,17 +284,28 @@ impl VersoWindow {
     }
 
     pub(crate) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(index) else {
-            return;
-        };
-        let id = tab.id;
-        let unsaved = if tab.code.is_unsaved() {
-            vec![id]
-        } else {
-            Vec::new()
-        };
+        if let Some(path) = self.tabs.get(index).map(|tab| tab.file.path.clone()) {
+            self.close_tabs(|file| file.path == path, window, cx);
+        }
+    }
+
+    pub(crate) fn close_tabs(
+        &mut self,
+        which: impl Fn(&ChangedFile) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut ids, mut unsaved) = (Vec::new(), Vec::new());
+        for tab in self.tabs.iter().filter(|tab| which(&tab.file)) {
+            ids.push(tab.id);
+            if tab.code.is_unsaved() {
+                unsaved.push(tab.id);
+            }
+        }
         self.after_saving(unsaved, window, cx, move |this, _, cx| {
-            this.remove_tab(id);
+            for id in ids {
+                this.remove_tab(id);
+            }
             this.search_again(cx);
             cx.notify();
         });

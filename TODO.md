@@ -13,18 +13,19 @@ Everything below hangs off this, so it comes first.
 - [x] Ctrl+Shift+P: search all actions and run one.
 - [x] Ctrl+P: open a file by typing part of its name, in the same popup.
 - [x] Menu bar: File, Edit, View, Go.
-- [ ] Selection and Run menus, once there is something to put in them.
-- [ ] Dividers between related items in the View menu.
+- [x] Selection menu.
+- [ ] Run menu, once there is something to run.
+- [x] Dividers between related items in the View menu.
 - [x] Hints over buttons that name the action and its current shortcut.
 
 ## 2. Window
 
 - [x] Sidebar of icons for files and Git changes.
 - [ ] Search icon, together with searching text (part 5).
-- [ ] File icons in the lists, trees and tabs.
+- [x] File icons in the lists, trees and tabs.
 - [x] Take "Compare with" out of the toolbar.
-- [ ] Horizontal scroll bar for long lines.
-- [ ] Vertical scroll bars.
+- [x] Horizontal scroll bar for long lines.
+- [x] Vertical scroll bars.
 
 ## 3. Settings (US15)
 
@@ -39,14 +40,14 @@ Everything below hangs off this, so it comes first.
 
 ## 4. Editing (US14)
 
-- [ ] Select text with the mouse and keyboard, and copy it.
-- [ ] Context menu for code, files and tabs.
-- [ ] Text buffer with typing, cut, paste, undo and redo.
-- [ ] Save, and mark files that have unsaved edits.
-- [ ] Handle a file that changes on disk while it has unsaved edits.
-- [ ] Update highlighting and change marks while typing.
-- [ ] Find and replace in the file.
-- [ ] Several files open in tabs.
+- [x] Select text with the mouse and keyboard, and copy it.
+- [x] Context menu for code, files and tabs.
+- [x] Text buffer with typing, cut, paste, undo and redo.
+- [x] Save, and mark files that have unsaved edits.
+- [x] Handle a file that changes on disk while it has unsaved edits.
+- [x] Update highlighting and change marks while typing.
+- [x] Find and replace in the file.
+- [x] Several files open in tabs.
 
 ## 5. Reading and review
 

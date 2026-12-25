@@ -137,6 +137,25 @@ impl Command {
         Some(Self::ALL[index])
     }
 
+    /// Whether a divider comes before it in its menu.
+    pub fn starts_section(self) -> bool {
+        matches!(
+            self,
+            Self::OpenSettings
+                | Self::CloseTab
+                | Self::Cut
+                | Self::Find
+                | Self::CopyPath
+                | Self::ShowFiles
+                | Self::ChangesAsList
+                | Self::LayoutCode
+                | Self::ToggleOldCode
+                | Self::CompareWithLastCommit
+                | Self::NextTab
+                | Self::NextChange
+        )
+    }
+
     /// Where the shortcut works. Text fields let keys through that they have no
     /// use for, and those must not reach the code from there.
     fn context(self) -> Option<&'static str> {
