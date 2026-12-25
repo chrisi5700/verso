@@ -1,13 +1,14 @@
 //! The window: its state, its frame and the panels around the code.
 
+use crate::agent::{AgentEvent, AgentPane};
 use crate::code::{CodePane, Pane, check_mark};
 use crate::command::{Command, Group, Run};
 use crate::find::Find;
 use crate::language::Languages;
 use crate::palette::{Kind, Palette, PaletteEvent};
 use crate::project::{Base, ChangedFile, Snapshot};
-use crate::reviewed::Reviewed;
-use crate::search::Search;
+use crate::reviewed::{Fingerprint, Reviewed};
+use crate::search::{Search, repo_path};
 use crate::settings::{self, ThemeChoice};
 use crate::settings_page::SettingsPage;
 use crate::tabs::{FileTab, full_path};
@@ -105,6 +106,8 @@ pub struct VersoWindow {
     /// outside the repository, and byte.
     pub(crate) places_behind: Vec<(RepoPath, bool, usize)>,
     pub(crate) places_ahead: Vec<(RepoPath, bool, usize)>,
+    pub(crate) agent: Entity<AgentPane>,
+    _agent_events: [Subscription; 2],
     pub(crate) reviewed: Reviewed,
     reviews: Option<PathBuf>,
     /// How changes were last shown: as a list or a tree.
@@ -140,7 +143,10 @@ impl VersoWindow {
         // Tests keep neither settings nor marks.
         let reviews = settings::path(cx).and(dirs::data_local_dir());
         let reviews = reviews.map(|directory| directory.join("verso").join("reviewed"));
+        let (agent, agent_events) = Self::connect_agent(root.clone(), window, cx);
         let mut this = Self {
+            agent,
+            _agent_events: agent_events,
             search: None,
             languages,
             language_note: None,
@@ -429,6 +435,9 @@ impl VersoWindow {
                 self.reads_code() && self.can_ask_language()
             }
             Command::Back => !self.places_behind.is_empty(),
+            Command::StopAgent => self.agent.read(cx).is_working(),
+            Command::NewConversation => !self.agent.read(cx).is_empty(),
+            Command::AddToMessage => self.tab == Tab::Code && self.code().document().is_some(),
             Command::Forward => !self.places_ahead.is_empty(),
             Command::SearchFiles | Command::GoToSymbol => self.snapshot.is_some(),
             Command::MarkReviewed => self.tab == Tab::Code && self.code().has_changes(),
@@ -450,6 +459,7 @@ impl VersoWindow {
             | Command::ChangesAsList
             | Command::ChangesAsTree
             | Command::ShowGitStatus
+            | Command::WriteToAgent
             | Command::LayoutCode
             | Command::LayoutBoth
             | Command::LayoutAgent => true,
@@ -481,8 +491,7 @@ impl VersoWindow {
         match command {
             Command::OpenFolder => self.choose_folder(window, cx),
             Command::Quit => {
-                let unsaved = self.unsaved();
-                self.after_saving(unsaved, window, cx, |_, _, cx| cx.quit());
+                self.before_leaving(window, cx, |_, _, cx| cx.quit());
             }
             Command::Save => self.save_current(window, cx),
             Command::SaveAll => {
@@ -529,6 +538,13 @@ impl VersoWindow {
             | Command::Back
             | Command::Forward => self.run_navigation(command, window, cx),
             Command::MarkReviewed => self.mark_reviewed(window, cx),
+            Command::WriteToAgent => {
+                self.show_agent(cx);
+                self.agent.update(cx, |agent, cx| agent.focus(window, cx));
+            }
+            Command::AddToMessage => self.add_to_message(window, cx),
+            Command::StopAgent => self.agent.update(cx, AgentPane::stop),
+            Command::NewConversation => self.start_over(window, cx),
             Command::ShowFiles => self.show_files(Files::All, cx),
             Command::ShowChanges => self.show_files(self.changes_panel, cx),
             Command::ToggleSidebar => {
@@ -558,6 +574,80 @@ impl VersoWindow {
             Command::NextChange => self.move_change(true, cx),
             Command::PreviousChange => self.move_change(false, cx),
         }
+    }
+
+    fn connect_agent(
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<AgentPane>, [Subscription; 2]) {
+        let name = Fingerprint::new([root.as_os_str().as_encoded_bytes()]);
+        // Tests keep no conversations.
+        let file = settings::path(cx).and(dirs::data_local_dir());
+        let file = file.map(|directory| {
+            let directory = directory.join("verso").join("conversations");
+            directory.join(format!("{name}.json"))
+        });
+        let pane = cx.new(|cx| AgentPane::new(root, file, window, cx));
+        let events = [
+            cx.observe(&pane, |_, _, cx| cx.notify()),
+            cx.subscribe(&pane, |this, _, event, cx| {
+                let AgentEvent::Open(path) = event;
+                let (path, outside) = repo_path(this.repository.root(), path);
+                if this.layout == Layout::Agent {
+                    this.set_layout(Layout::Both, cx);
+                }
+                this.go_to_file(path, outside, cx);
+            }),
+        ];
+        (pane, events)
+    }
+
+    /// Mentions the selected lines, or the current one, in the message to the
+    /// agent, which reads the file itself.
+    fn add_to_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((file, document)) = self.file().zip(self.code().document()) else {
+            return;
+        };
+        let buffer = &document.after.buffer;
+        let selected = buffer.selection().range();
+        let first = buffer.line_at(selected.start) + 1;
+        let mut last = buffer.line_at(selected.end) + 1;
+        if last > first && buffer.line_at(selected.end.saturating_sub(1)) + 1 < last {
+            // The caret is at the start of the line after the selection.
+            last -= 1;
+        }
+        let place = match first == last {
+            true => format!("{}:{first}", file.path),
+            false => format!("{}:{first}-{last}", file.path),
+        };
+        self.show_agent(cx);
+        self.agent
+            .update(cx, |agent, cx| agent.add_to_message(&place, window, cx));
+    }
+
+    fn show_agent(&mut self, cx: &mut Context<Self>) {
+        if self.layout == Layout::Code {
+            self.set_layout(Layout::Both, cx);
+        }
+        self.wants_focus = false;
+    }
+
+    fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Start a new conversation?",
+            Some("This one will no longer be shown here."),
+            &["Start a new one", "Cancel"],
+            cx,
+        );
+        let agent = self.agent.clone();
+        cx.spawn(async move |_, cx| {
+            if answer.await == Ok(0) {
+                agent.update(cx, |agent, cx| agent.start_over(cx));
+            }
+        })
+        .detach();
     }
 
     /// Marks the current change, or takes the mark back, and moves on to the
@@ -623,6 +713,7 @@ impl VersoWindow {
                 Group::Edit,
                 Group::Selection,
                 Group::View,
+                Group::Agent,
                 Group::Go,
             ]
             .map(|group| {
@@ -731,8 +822,7 @@ impl VersoWindow {
             // Fails only if the window has closed.
             let _ = this.update_in(cx, |this, window, cx| match repository {
                 Ok(repository) => {
-                    let unsaved = this.unsaved();
-                    this.after_saving(unsaved, window, cx, |this, window, cx| {
+                    this.before_leaving(window, cx, |this, window, cx| {
                         this.switch_to(repository, window, cx);
                     });
                 }
@@ -751,6 +841,7 @@ impl VersoWindow {
         let servers = settings::get(cx).servers();
         self.languages = Arc::new(Languages::new(root.clone(), servers));
         self.reviewed = Reviewed::open(self.reviews.as_deref(), &root);
+        (self.agent, self._agent_events) = Self::connect_agent(root.clone(), window, cx);
         self.search = None;
         self.places_behind.clear();
         self.places_ahead.clear();
@@ -1172,7 +1263,7 @@ impl VersoWindow {
         }
     }
 
-    fn status_bar(&self) -> impl IntoElement {
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let path = self.file().map(|file| file.path.to_string());
         div()
             .h(ui(24.))
@@ -1194,6 +1285,16 @@ impl VersoWindow {
                 format!("{branch}, compared with {base}")
             }))
             .child(div().flex_1())
+            .children(self.agent.read(cx).state().map(|state| {
+                div()
+                    .id("agent-state")
+                    .cursor_pointer()
+                    .text_color(rgb(theme::TEXT))
+                    .child(state)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run(Command::WriteToAgent, window, cx);
+                    }))
+            }))
             .children(self.language_note.clone())
             .child(path.unwrap_or_default())
     }
@@ -1248,11 +1349,11 @@ impl Render for VersoWindow {
                                 .bg(rgb(theme::EDITOR))
                                 .border_l_1()
                                 .border_color(rgb(theme::BORDER))
-                                .child(notice("No agent is connected yet")),
+                                .child(self.agent.clone()),
                         )
                     }),
             )
-            .child(self.status_bar())
+            .child(self.status_bar(cx))
             .children(self.palette.as_ref().map(|(palette, _)| {
                 let place = div()
                     .absolute()
@@ -1360,7 +1461,7 @@ fn close_button(mark: &'static str) -> Stateful<gpui::Div> {
 }
 
 /// Names a button's command and its shortcut when the mouse rests on it.
-fn hint(button: Stateful<gpui::Div>, command: Command) -> Stateful<gpui::Div> {
+pub(crate) fn hint(button: Stateful<gpui::Div>, command: Command) -> Stateful<gpui::Div> {
     button.tooltip(move |window, cx| {
         Tooltip::new(command.name())
             .action(&Run(command), None)

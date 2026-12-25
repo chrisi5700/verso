@@ -56,7 +56,17 @@ Everything below hangs off this, so it comes first.
 - [x] Search symbols and text (US05).
 - [x] Mark reviewed, with marks that survive line shifts (section 4).
 - [x] Watch for file changes instead of asking Git every two seconds.
-- [ ] Connect an agent (US06).
+- [x] Connect an agent (US06): Claude Code, with a queue, stopping, questions
+      and usage. `replay-agent` plays back a recorded session without an account.
+
+## 6. More with the agent
+
+- [ ] Comments on changes, sent together (US15).
+- [ ] What changed since the last message or review.
+- [ ] Side questions that do not interrupt the agent (US04).
+- [ ] What helper agents are doing (US08). Their steps are left out for now.
+- [ ] Return to earlier conversations. Only the latest one is shown.
+- [ ] A second agent, such as Codex.
 
 ## Checks still to do
 

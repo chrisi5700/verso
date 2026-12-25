@@ -1,0 +1,929 @@
+//! The conversation with the agent, beside the code.
+
+use crate::command::Command;
+use crate::settings;
+use crate::theme::{self, rgb, ui};
+use crate::window::{count, ellipsis, hint, muted, segment};
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::{
+    AnyElement, Context, Entity, EventEmitter, FollowMode, FontWeight, ListAlignment, ListState,
+    SharedString, StyleRefinement, Subscription, Task, Window, div, list, prelude::*, px,
+};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::scroll::ScrollableElement;
+use gpui_component::text::TextView;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use verso_agent::{
+    Ask, Conversation, Event, Item, Launch, Question, Queued, Reply, Session, Tool, ToolState, Turn,
+};
+
+/// Reports that arrive together are shown together.
+const MAX_BATCH: usize = 512;
+/// A draft is saved this long after the last change.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// Items above and below the visible ones that are kept laid out.
+const OVERDRAW: f32 = 600.;
+
+pub(crate) struct AgentPane {
+    root: PathBuf,
+    /// Where the conversation is kept. `None` in tests.
+    file: Option<PathBuf>,
+    talk: Conversation,
+    session: Option<Session>,
+    /// Receives what the agent reports. Replacing it drops late reports.
+    reports: Task<()>,
+    list: ListState,
+    /// Steps whose details are shown.
+    unfolded: HashSet<usize>,
+    message: Entity<TextareaState>,
+    editing: Option<(u64, Entity<TextareaState>, Subscription)>,
+    /// The options chosen so far for each question asked.
+    chosen: Vec<Vec<String>>,
+    since: Instant,
+    clock: Task<()>,
+    saving: Task<()>,
+    _events: [Subscription; 2],
+}
+
+pub(crate) enum AgentEvent {
+    Open(PathBuf),
+}
+
+impl EventEmitter<AgentEvent> for AgentPane {}
+
+fn read(file: &PathBuf) -> Option<Conversation> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+fn write(file: &PathBuf, talk: &Conversation) -> std::io::Result<()> {
+    if let Some(directory) = file.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let temporary = file.with_extension("new");
+    std::fs::write(&temporary, serde_json::to_vec(talk)?)?;
+    std::fs::rename(temporary, file)
+}
+
+impl AgentPane {
+    pub fn new(
+        root: PathBuf,
+        file: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let talk = file.as_ref().and_then(read);
+        let talk = talk.map(Conversation::restored).unwrap_or_default();
+        let message = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 12)
+                .submit_on_enter(true)
+                .placeholder("Message the agent")
+                .default_value(talk.draft.clone())
+        });
+        let events = [
+            cx.subscribe_in(
+                &message,
+                window,
+                |this, message, event, window, cx| match event {
+                    InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                    InputEvent::Change => {
+                        this.talk.draft = message.read(cx).value().to_string();
+                        this.save_soon(cx);
+                    }
+                    _ => {}
+                },
+            ),
+            cx.on_app_quit(|this, cx| {
+                this.save();
+                // This stops the turn, for which the program must be told.
+                this.session = None;
+                cx.background_executor().timer(Duration::from_millis(50))
+            }),
+        ];
+        let list = ListState::new(talk.items().len(), ListAlignment::Top, px(OVERDRAW));
+        list.set_follow_mode(FollowMode::Tail);
+        Self {
+            root,
+            file,
+            talk,
+            session: None,
+            reports: Task::ready(()),
+            list,
+            unfolded: HashSet::new(),
+            message,
+            editing: None,
+            chosen: Vec::new(),
+            since: Instant::now(),
+            clock: Task::ready(()),
+            saving: Task::ready(()),
+            _events: events,
+        }
+    }
+
+    fn save(&self) {
+        if let Some(file) = &self.file {
+            // Without a place to save, the conversation still goes on.
+            let _ = write(file, &self.talk);
+        }
+    }
+
+    fn save_soon(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else {
+            return;
+        };
+        self.saving = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            if let Ok(talk) = this.update(cx, |this, _| this.talk.clone()) {
+                let saved = cx
+                    .background_executor()
+                    .spawn(async move { write(&file, &talk) });
+                let _ = saved.await;
+            }
+        });
+    }
+
+    pub fn is_working(&self) -> bool {
+        self.talk.is_working()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.talk.items().is_empty()
+    }
+
+    /// What to tell a reader who is looking at something else.
+    pub fn state(&self) -> Option<&'static str> {
+        match self.talk.turn() {
+            _ if self.talk.ask().is_some() => Some("The agent asks for an answer"),
+            Turn::Idle if self.talk.is_paused() => Some("Queued messages are waiting"),
+            Turn::Idle => None,
+            Turn::Stopping => Some("The agent is stopping"),
+            _ => Some("The agent is working"),
+        }
+    }
+
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.message
+            .update(cx, |message, cx| message.focus(window, cx));
+    }
+
+    /// Adds text to the message being written.
+    pub fn add_to_message(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = &self.talk.draft;
+        let apart = draft.is_empty() || draft.ends_with(char::is_whitespace);
+        let text = format!("{}{text} ", if apart { "" } else { " " });
+        self.message
+            .update(cx, |message, cx| message.insert(text, window, cx));
+        self.focus(window, cx);
+    }
+
+    fn set_message(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.talk.draft.clone_from(&text);
+        self.message.update(cx, |message, cx| {
+            message.set_value(text, window, cx);
+        });
+        self.save_soon(cx);
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.talk.draft.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.set_message(String::new(), window, cx);
+        if let Some(text) = self.talk.submit(text) {
+            self.deliver(&text, cx);
+        }
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
+    }
+
+    /// Sends the next queued message if it is time for it.
+    fn go_on(&mut self, cx: &mut Context<Self>) {
+        let edited = self.editing.as_ref().map(|(id, ..)| *id);
+        if let Some(text) = self.talk.next(edited) {
+            self.deliver(&text, cx);
+        }
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    fn deliver(&mut self, text: &str, cx: &mut Context<Self>) {
+        let old = self.list.item_count();
+        let new = self.talk.items().len();
+        self.list.splice(old..old, new.saturating_sub(old));
+        self.since = Instant::now();
+        self.clock = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let working = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.is_working()
+                });
+                if !working.unwrap_or(false) {
+                    return;
+                }
+            }
+        });
+        if self.session.is_none() {
+            self.start(cx);
+        }
+        if let Some(session) = &self.session {
+            session.send(text);
+        }
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) {
+            // Tests must not talk to a real agent.
+            return;
+        }
+        let settings = settings::get(cx);
+        let launch = Launch {
+            command: settings.agent_command.clone(),
+            arguments: settings.agent_arguments.clone(),
+            root: self.root.clone(),
+            resume: self.talk.session.clone(),
+        };
+        let (sender, reports) = mpsc::unbounded();
+        // Fails once nobody listens any more.
+        let report = move |event| drop(sender.unbounded_send(event));
+        self.session = Some(Session::start(launch, report));
+        let mut reports = reports.ready_chunks(MAX_BATCH);
+        self.reports = cx.spawn(async move |this, cx| {
+            while let Some(events) = reports.next().await {
+                if this.update(cx, |this, cx| this.apply(events, cx)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn apply(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
+        let old = self.list.item_count();
+        let mut changed = old;
+        for event in events {
+            if let Event::Exited(error) = &event {
+                self.session = None;
+                let gone = error.as_ref();
+                if gone.is_some_and(|error| error.contains("No conversation found")) {
+                    // It was deleted, so the next message starts a new one.
+                    self.talk.session = None;
+                }
+            }
+            let asked = self.talk.ask().map(|ask| ask.id.clone());
+            changed = changed.min(self.talk.apply(event));
+            self.note_question(asked);
+        }
+        let new = self.talk.items().len();
+        let changed = changed.min(new);
+        if changed < new || new < old {
+            self.list.splice(changed..old, new - changed);
+        }
+        self.unfolded.retain(|index| *index < new);
+        self.go_on(cx);
+    }
+
+    /// Prepares for answering if there is another question than before.
+    fn note_question(&mut self, before: Option<String>) {
+        let ask = self.talk.ask();
+        if ask.map(|ask| &ask.id) != before.as_ref() {
+            self.chosen = vec![Vec::new(); ask.map_or(0, |ask| ask.questions.len())];
+        }
+    }
+
+    fn answer(&mut self, id: &str, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ask) = self.talk.answered(id) {
+            if let Some(session) = &self.session {
+                session.reply(&ask, &reply);
+            }
+            self.note_question(Some(ask.id));
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn choose(&mut self, question: usize, option: &str, several: bool, cx: &mut Context<Self>) {
+        if let Some(chosen) = self.chosen.get_mut(question) {
+            let before = chosen.iter().position(|chosen| chosen == option);
+            match before {
+                Some(index) => drop(chosen.remove(index)),
+                None => {
+                    if !several {
+                        chosen.clear();
+                    }
+                    chosen.push(option.to_owned());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ends the turn. Asking twice ends the program.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.session {
+            if self.talk.turn() == Turn::Stopping {
+                session.kill();
+            } else {
+                session.interrupt();
+            }
+        }
+        self.talk.stopping();
+        cx.notify();
+    }
+
+    /// Forgets this conversation, but not the message being written.
+    pub fn start_over(&mut self, cx: &mut Context<Self>) {
+        self.reports = Task::ready(());
+        self.session = None;
+        let draft = std::mem::take(&mut self.talk.draft);
+        self.talk = Conversation::default();
+        self.talk.draft = draft;
+        self.editing = None;
+        self.chosen.clear();
+        self.unfolded.clear();
+        self.list.reset(0);
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    fn edit_queued(&mut self, queued: &Queued, window: &mut Window, cx: &mut Context<Self>) {
+        let id = queued.id;
+        let text = queued.text.clone();
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .default_value(text)
+        });
+        let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.finish_editing(window, cx);
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.editing = Some((id, input, events));
+        cx.notify();
+    }
+
+    fn finish_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, input, _)) = self.editing.take() {
+            let text = input.read(cx).value().trim().to_owned();
+            if text.is_empty() {
+                self.talk.remove(id);
+            } else {
+                self.talk.edit(id, text);
+            }
+        }
+        self.focus(window, cx);
+        // The queue may have been waiting for this.
+        self.go_on(cx);
+    }
+
+    fn item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(item) = self.talk.items().get(index) else {
+            return div().into_any_element();
+        };
+        let row = div().w_full().px_4().py(ui(5.));
+        match item {
+            Item::User(text) => row
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .bg(rgb(theme::CHROME))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER))
+                        .child(SharedString::from(text.clone())),
+                )
+                .into_any_element(),
+            Item::Agent(text) => {
+                let text = TextView::markdown(("agent-text", index), text.clone());
+                let code = StyleRefinement::default().bg(rgb(theme::CHROME));
+                row.child(text.selectable(true).inline_code_style(code))
+                    .into_any_element()
+            }
+            Item::Tool(tool) => self.tool(index, tool, window, cx),
+            Item::Note(text) => row
+                .text_color(rgb(theme::MUTED))
+                .child(SharedString::from(text.clone()))
+                .into_any_element(),
+            Item::Error(text) => row
+                .child(
+                    div()
+                        .pl_3()
+                        .border_l_2()
+                        .border_color(rgb(theme::REMOVED))
+                        .child(SharedString::from(text.clone())),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn tool(
+        &self,
+        index: usize,
+        tool: &Tool,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.unfolded.contains(&index);
+        let state = match tool.state {
+            ToolState::Running => Some(("running", theme::MUTED)),
+            ToolState::Done => None,
+            ToolState::Failed => Some(("failed", theme::REMOVED)),
+            ToolState::Stopped => Some(("stopped", theme::MUTED)),
+        };
+        let line = div()
+            .id(("step", index))
+            .px_2()
+            .h(ui(26.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::HOVERED)))
+            .child(muted(if open { "\u{25be}" } else { "\u{25b8}" }))
+            .child(
+                div()
+                    .flex_none()
+                    .child(SharedString::from(tool.name.clone())),
+            )
+            .child(
+                ellipsis(tool.summary.clone())
+                    .font_family(theme::code_font())
+                    .text_size(ui(12.))
+                    .text_color(rgb(theme::MUTED)),
+            )
+            .children(state.map(|(label, colour)| muted(label).text_color(rgb(colour))))
+            .children(tool.path.clone().map(|path| {
+                segment("Open", false).on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(AgentEvent::Open(path.clone()));
+                }))
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.unfolded.remove(&index) {
+                    this.unfolded.insert(index);
+                }
+                this.list.remeasure_items(index..index + 1);
+                cx.notify();
+            }));
+        let details = open.then(|| {
+            let parts = [&tool.detail, &tool.output].into_iter().enumerate();
+            parts
+                .filter(|(_, text)| !text.is_empty())
+                .map(|(part, text)| preformatted(("step-text", index * 2 + part), text.clone()))
+                .collect::<Vec<_>>()
+        });
+        div()
+            .w_full()
+            .px_2()
+            .py(px(1.))
+            .child(line)
+            .children(details.into_iter().flatten())
+            .into_any_element()
+    }
+
+    fn question(&self, ask: &Ask, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let id = ask.id.clone();
+        let button = |label: SharedString, main: bool, reply: Reply, cx: &mut Context<Self>| {
+            let id = id.clone();
+            framed(segment(label, main)).on_click(cx.listener(move |this, _, window, cx| {
+                this.answer(&id, reply.clone(), window, cx);
+            }))
+        };
+        let title = match (ask.questions.is_empty(), ask.tool.as_str()) {
+            (false, _) => "The agent has a question".to_owned(),
+            (true, "ExitPlanMode") => "Go ahead with this plan?".to_owned(),
+            (true, tool) => format!("Allow {tool}?"),
+        };
+        let mut buttons = div().flex().flex_wrap().gap_2();
+        if ask.questions.is_empty() {
+            buttons = buttons.child(button("Allow".into(), true, Reply::Allow, cx));
+        } else if self.chosen.iter().all(|chosen| !chosen.is_empty()) {
+            let answers = Reply::Answers(self.chosen.clone());
+            buttons = buttons.child(button("Answer".into(), true, answers, cx));
+        }
+        // The longest comes last, so that the others keep their places.
+        let always = ask.always.as_ref().filter(|_| ask.questions.is_empty());
+        let always = always.map(|(label, _)| button(label.into(), false, Reply::AllowAlways, cx));
+        let buttons = buttons
+            .child(button("Decline".into(), false, Reply::Deny, cx))
+            .children(always);
+        let detail = (ask.questions.is_empty() && !ask.detail.is_empty()).then(|| {
+            if ask.tool == "ExitPlanMode" {
+                let plan = TextView::markdown("plan", ask.detail.clone()).selectable(true);
+                let plan = div()
+                    .id("plan-frame")
+                    .max_h(ui(320.))
+                    .overflow_y_scroll()
+                    .child(plan);
+                plan.into_any_element()
+            } else {
+                preformatted("ask-detail", ask.detail.clone()).into_any_element()
+            }
+        });
+        let questions = ask.questions.iter().enumerate();
+        let questions: Vec<_> = questions
+            .map(|(index, question)| self.options(index, question, cx))
+            .collect();
+        div()
+            .flex_none()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(rgb(theme::ACCENT))
+            .bg(rgb(theme::CHROME))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .children(detail)
+            .children(questions)
+            .child(buttons)
+    }
+
+    fn options(&self, index: usize, question: &Question, cx: &mut Context<Self>) -> AnyElement {
+        let several = question.several;
+        let chosen = self.chosen.get(index);
+        let options = question
+            .options
+            .iter()
+            .enumerate()
+            .map(|(row, (label, about))| {
+                let on = chosen.is_some_and(|chosen| chosen.contains(label));
+                let mark = match (several, on) {
+                    (true, true) => "\u{2611}",
+                    (true, false) => "\u{2610}",
+                    (false, true) => "\u{25c9}",
+                    (false, false) => "\u{25cb}",
+                };
+                let option = label.clone();
+                div()
+                    .id(("option", index * 100 + row))
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .gap_2()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::HOVERED)))
+                    .child(muted(mark))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(SharedString::from(label.clone()))
+                            .child(
+                                div()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(SharedString::from(about.clone())),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose(index, &option, several, cx);
+                    }))
+            });
+        div()
+            .child(SharedString::from(question.text.clone()))
+            .children(options)
+            .into_any_element()
+    }
+
+    fn queue(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let queue = self.talk.queue();
+        let paused = self.talk.is_paused() && !self.is_working();
+        let heading = match paused {
+            true => format!(
+                "{} waiting. The queue is paused.",
+                count(queue.len(), "message")
+            ),
+            false => format!("{} to send after this turn", count(queue.len(), "message")),
+        };
+        let resume = paused.then(|| {
+            framed(segment("Send next", true)).on_click(cx.listener(|this, _, window, cx| {
+                this.focus(window, cx);
+                this.talk.resume();
+                this.go_on(cx);
+            }))
+        });
+        let rows = queue.iter().enumerate().map(|(index, queued)| {
+            let id = queued.id;
+            let row = div().flex().items_center().gap_1().pl_3().pr_2().py(px(2.));
+            if let Some((edited, input, _)) = &self.editing
+                && *edited == id
+            {
+                let done = framed(segment("Done", true))
+                    .on_click(cx.listener(|this, _, window, cx| this.finish_editing(window, cx)));
+                return row
+                    .child(div().flex_1().min_w_0().child(Textarea::new(input)))
+                    .child(done)
+                    .into_any_element();
+            }
+            let line = queued.text.lines().next().unwrap_or_default().to_owned();
+            let copy = queued.clone();
+            let sooner = (index > 0).then(|| {
+                let button = segment("Sooner", false).id(("sooner", id as usize));
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.talk.send_sooner(id);
+                    this.save_soon(cx);
+                    cx.notify();
+                }))
+            });
+            let edit = segment("Edit", false).id(("edit", id as usize)).on_click(
+                cx.listener(move |this, _, window, cx| this.edit_queued(&copy, window, cx)),
+            );
+            let remove = segment("Remove", false)
+                .id(("remove", id as usize))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.talk.remove(id);
+                    this.save_soon(cx);
+                    cx.notify();
+                }));
+            row.child(ellipsis(line))
+                .children(sooner)
+                .child(edit)
+                .child(remove)
+                .into_any_element()
+        });
+        let rows: Vec<_> = rows.collect();
+        (!queue.is_empty()).then(|| {
+            div()
+                .id("queue")
+                .flex_none()
+                .max_h(ui(220.))
+                .overflow_y_scroll()
+                .py_1()
+                .border_t_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .child(muted(heading).flex_1())
+                        .children(resume),
+                )
+                .children(rows)
+        })
+    }
+
+    fn progress(&self) -> Option<String> {
+        let doing = match self.talk.turn() {
+            Turn::Idle => return None,
+            _ if self.talk.ask().is_some() => "Waiting for your answer",
+            Turn::Sent => "Starting",
+            Turn::Working => "Working",
+            Turn::Thinking => "Thinking",
+            Turn::Stopping => "Stopping",
+        };
+        let seconds = self.since.elapsed().as_secs();
+        Some(match seconds {
+            0..60 => format!("{doing}, {seconds} s"),
+            _ => format!("{doing}, {} min {} s", seconds / 60, seconds % 60),
+        })
+    }
+
+    /// The model, the mode, and what it has used, as far as that is known.
+    fn usage(&self) -> Vec<String> {
+        let talk = &self.talk;
+        if talk.model.is_empty() {
+            return Vec::new();
+        }
+        let context = match (talk.context, talk.window) {
+            (Some(used), Some(window)) => {
+                format!("{} of {} tokens", thousands(used), thousands(window))
+            }
+            (Some(used), None) => format!("{} tokens", thousands(used)),
+            (None, _) => "tokens unknown".to_owned(),
+        };
+        let cost = match talk.cost {
+            Some(cost) if cost < 0.01 => "under $0.01 at API prices".to_owned(),
+            Some(cost) => format!("about ${cost:.2} at API prices"),
+            None => "cost unknown".to_owned(),
+        };
+        vec![
+            talk.model.clone(),
+            format!("{} mode", talk.mode),
+            context,
+            cost,
+        ]
+    }
+}
+
+fn thousands(tokens: u64) -> String {
+    match tokens {
+        0..1000 => tokens.to_string(),
+        1000..1_000_000 => format!("{}k", tokens / 1000),
+        _ => format!("{:.1}M", tokens as f64 / 1e6),
+    }
+}
+
+fn framed(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    button
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(theme::CONTROL_LINE))
+}
+
+fn preformatted(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
+    div()
+        .id(id)
+        .mx_2()
+        .my_1()
+        .p_2()
+        .max_h(ui(260.))
+        .overflow_y_scroll()
+        .rounded(px(4.))
+        .bg(rgb(theme::CHROME))
+        .font_family(theme::code_font())
+        .text_size(ui(12.))
+        .child(SharedString::from(text))
+}
+
+impl Render for AgentPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.is_empty();
+        let conversation = if empty {
+            let hint = "Ask for a change, or ask about this code. \
+                        The agent works in this folder, and its edits show up as changes.";
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w(ui(340.))
+                        .text_color(rgb(theme::MUTED))
+                        .child(hint),
+                )
+                .into_any_element()
+        } else {
+            let items = list(self.list.clone(), cx.processor(Self::item)).size_full();
+            div()
+                .size_full()
+                .py_2()
+                .child(items)
+                .vertical_scrollbar(&self.list)
+                .into_any_element()
+        };
+        let working = self.is_working();
+        let send = framed(segment(if working { "Queue" } else { "Send" }, true))
+            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)));
+        let stop = working.then(|| {
+            let again = self.talk.turn() == Turn::Stopping;
+            let button = framed(segment(if again { "Force stop" } else { "Stop" }, false));
+            hint(button, Command::StopAgent).on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+        });
+        let new = (!empty).then(|| {
+            hint(segment("New conversation", false), Command::NewConversation).on_click(
+                |_, window, cx| {
+                    let command = Box::new(crate::command::Run(Command::NewConversation));
+                    window.dispatch_action(command, cx);
+                },
+            )
+        });
+        let ask = self.talk.ask().cloned();
+        let ask = ask.map(|ask| self.question(&ask, cx).into_any_element());
+        let usage = self.usage().join("  \u{b7}  ");
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(ui(14.))
+            .line_height(ui(21.))
+            .child(
+                div()
+                    .h(ui(34.))
+                    .flex_none()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .bg(rgb(theme::CHROME))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .text_size(ui(13.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Agent"),
+                    )
+                    .children(new),
+            )
+            .child(div().flex_1().min_h_0().relative().child(conversation))
+            .children(ask)
+            .children(self.queue(cx))
+            .child(
+                div()
+                    .flex_none()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(Textarea::new(&self.message))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(ui(12.))
+                            .child(
+                                ellipsis(self.progress().unwrap_or(usage))
+                                    .text_color(rgb(theme::MUTED)),
+                            )
+                            .children(stop)
+                            .child(send),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code::tests::{open, settle};
+    use gpui::TestAppContext;
+
+    fn ended(error: Option<&str>) -> Vec<Event> {
+        vec![Event::Ended {
+            error: error.map(String::from),
+            result: String::new(),
+            cost: Some(0.5),
+            window: None,
+        }]
+    }
+
+    #[gpui::test]
+    fn messages_are_written_queued_and_sent_in_turn(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "a\nb\n"], cx);
+        let agent = view.read_with(cx, |view, _| view.agent.clone());
+        let said = |cx: &mut gpui::VisualTestContext| {
+            agent.read_with(cx, |agent, _| {
+                let sent = agent.talk.items().iter().filter_map(|item| match item {
+                    Item::User(text) => Some(text.clone()),
+                    _ => None,
+                });
+                let queued = agent.talk.queue().iter().map(|queued| queued.text.clone());
+                (sent.collect::<Vec<_>>(), queued.collect::<Vec<_>>())
+            })
+        };
+        cx.simulate_keystrokes("ctrl-shift-i");
+        settle(cx);
+        cx.simulate_input("why?");
+        // Neither shortcut may reach the code behind it.
+        cx.simulate_keystrokes("ctrl-a shift-enter ctrl-z enter");
+        settle(cx);
+        assert_eq!(said(cx), (vec!["a.txt:2 why?".to_owned()], vec![]));
+        for text in ["one", "two"] {
+            cx.simulate_input(text);
+            cx.simulate_keystrokes("enter");
+        }
+        assert_eq!(said(cx).1, ["one", "two"]);
+        agent.update(cx, |agent, cx| {
+            assert!(agent.is_working());
+            agent.apply(ended(None), cx);
+        });
+        assert_eq!(
+            said(cx),
+            (
+                vec!["a.txt:2 why?".into(), "one".into()],
+                vec!["two".into()]
+            )
+        );
+        agent.update(cx, |agent, cx| agent.apply(ended(Some("broken")), cx));
+        settle(cx);
+        assert_eq!(said(cx).1, ["two"]);
+        agent.read_with(cx, |agent, _| {
+            assert!(!agent.is_working());
+            assert_eq!(agent.state(), Some("Queued messages are waiting"));
+            assert_eq!(agent.list.item_count(), agent.talk.items().len());
+        });
+        let document = view.read_with(cx, |view, _| {
+            let document = view.code().document().unwrap();
+            document.after.buffer.text().to_string()
+        });
+        assert_eq!(document, "a\nb\n");
+    }
+
+    #[test]
+    fn conversations_are_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("new").join("a.json");
+        let mut talk = Conversation::default();
+        talk.submit("hello".into());
+        talk.draft = "more".into();
+        write(&file, &talk).unwrap();
+        let read = read(&file).unwrap().restored();
+        assert_eq!((read.items(), read.draft.as_str()), (talk.items(), "more"));
+    }
+}

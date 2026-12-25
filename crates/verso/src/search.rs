@@ -377,6 +377,18 @@ impl VersoWindow {
         self.open_at(hit.path, hit.outside, hit.bytes, cx);
     }
 
+    /// Opens a file where the reader left it.
+    pub(crate) fn go_to_file(&mut self, path: RepoPath, outside: bool, cx: &mut Context<Self>) {
+        self.remember_place();
+        let file = match outside {
+            true => Some(ChangedFile::outside(path)),
+            false => self.snapshot.as_ref().and_then(|s| s.file(&path)),
+        };
+        if let Some(file) = file {
+            self.open(file, cx);
+        }
+    }
+
     pub(crate) fn open_at(
         &mut self,
         path: RepoPath,

@@ -20,6 +20,7 @@ notify = "9"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+verso-agent.workspace = true
 verso-core.workspace = true
 verso-edit.workspace = true
 verso-git.workspace = true

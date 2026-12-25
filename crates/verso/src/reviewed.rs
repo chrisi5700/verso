@@ -16,6 +16,12 @@ const KEEP: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Fingerprint(u128);
 
+impl std::fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
 impl Fingerprint {
     /// FNV-1a, because the value is stored and must never change its meaning.
     pub fn new<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Self {
@@ -59,7 +65,7 @@ impl Reviewed {
     /// Reads the marks kept in `directory` for the repository at `root`.
     pub fn open(directory: Option<&Path>, root: &Path) -> Self {
         let name = Fingerprint::new([root.as_os_str().as_encoded_bytes()]);
-        let path = directory.map(|directory| directory.join(format!("{:032x}.json", name.0)));
+        let path = directory.map(|directory| directory.join(format!("{name}.json")));
         let text = path.as_ref().and_then(|path| std::fs::read(path).ok());
         let stored = text.and_then(|text| serde_json::from_slice(&text).ok());
         let mut stored: Stored = stored.unwrap_or_default();
@@ -69,14 +75,12 @@ impl Reviewed {
     }
 
     pub fn contains(&self, change: Fingerprint) -> bool {
-        self.stored
-            .marks
-            .contains_key(&format!("{:032x}", change.0))
+        self.stored.marks.contains_key(&change.to_string())
     }
 
     /// Fails if the mark cannot be kept for next time.
     pub fn set(&mut self, change: Fingerprint, reviewed: bool) -> std::io::Result<()> {
-        let key = format!("{:032x}", change.0);
+        let key = change.to_string();
         if reviewed {
             self.stored.marks.insert(key, now());
         } else {

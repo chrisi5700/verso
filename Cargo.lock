@@ -6986,12 +6986,22 @@ dependencies = [
  "tempfile",
  "toml_edit 0.25.22+spec-1.1.0",
  "unicode-width",
+ "verso-agent",
  "verso-core",
  "verso-edit",
  "verso-git",
  "verso-lang",
  "verso-review",
  "verso-syntax",
+]
+
+[[package]]
+name = "verso-agent"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "verso-core",
 ]
 
 [[package]]

@@ -35,6 +35,9 @@ pub struct Settings {
     pub shortcuts: BTreeMap<&'static str, String>,
     /// Language servers added by the user, in the form of `servers.toml`.
     pub servers: String,
+    /// The program that is the agent, and arguments to add.
+    pub agent_command: String,
+    pub agent_arguments: Vec<String>,
 }
 
 impl Default for Settings {
@@ -50,6 +53,8 @@ impl Default for Settings {
             changes: Files::List,
             shortcuts: BTreeMap::new(),
             servers: String::new(),
+            agent_command: "claude".into(),
+            agent_arguments: Vec::new(),
         }
     }
 }
@@ -137,6 +142,23 @@ impl Settings {
                                 let old = old.map(|keys| (command.id(), keys.clone()));
                                 settings.shortcuts.extend(old);
                             }
+                        }
+                    }
+                }
+                "agent" => {
+                    for (key, item) in reader.table(key, item) {
+                        let name = format!("agent.{key}");
+                        let last = last.clone();
+                        match key {
+                            "command" => {
+                                settings.agent_command =
+                                    reader.text(&name, item, last.agent_command);
+                            }
+                            "arguments" => {
+                                settings.agent_arguments =
+                                    reader.texts(&name, item, last.agent_arguments);
+                            }
+                            _ => reader.unknown(&name),
                         }
                     }
                 }
@@ -240,6 +262,18 @@ impl Reader {
             Some(text) if !text.trim().is_empty() => text.to_owned(),
             _ => {
                 self.problem(name, "should be text in quotes");
+                last
+            }
+        }
+    }
+
+    fn texts(&mut self, name: &str, item: &Item, last: Vec<String>) -> Vec<String> {
+        let texts = item.as_array().map(|items| items.iter().map(Value::as_str));
+        let texts = texts.and_then(|texts| texts.collect::<Option<Vec<_>>>());
+        match texts {
+            Some(texts) => texts.into_iter().map(String::from).collect(),
+            None => {
+                self.problem(name, "should be a list of texts in quotes");
                 last
             }
         }
@@ -519,6 +553,16 @@ mod tests {
             init(None, cx);
         });
         assert_eq!(read(), "theme = ");
+    }
+
+    #[test]
+    fn the_agent_can_be_another_program() {
+        let text = "[agent]\ncommand = \"other\"\narguments = [\"--model\", \"x\"]";
+        let (settings, problems) = parse(text);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(settings.agent_command, "other");
+        assert_eq!(settings.agent_arguments, ["--model", "x"]);
+        assert_eq!(parse("[agent]\narguments = [1]").1.len(), 1);
     }
 
     #[test]

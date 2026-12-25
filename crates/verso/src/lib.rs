@@ -1,5 +1,6 @@
 //! The Verso application window.
 
+mod agent;
 mod code;
 mod command;
 mod document;

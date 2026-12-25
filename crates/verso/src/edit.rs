@@ -153,7 +153,7 @@ pub(crate) fn code_menu(
                 Command::FindReferences,
                 Command::FindCallers,
             ],
-            &[Command::MarkReviewed],
+            &[Command::MarkReviewed, Command::AddToMessage],
             &[Command::Undo, Command::Redo, Command::Save],
         ] {
             for &command in group {

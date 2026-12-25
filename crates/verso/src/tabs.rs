@@ -382,6 +382,37 @@ impl VersoWindow {
         .detach();
     }
 
+    /// Deals with unsaved edits and a working agent, and then goes on unless
+    /// the reader wants to stay.
+    pub(crate) fn before_leaving(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let unsaved = self.unsaved();
+        self.after_saving(unsaved, window, cx, |this, window, cx| {
+            if !this.agent.read(cx).is_working() {
+                then(this, window, cx);
+                return;
+            }
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Stop the agent?",
+                Some("It is still working. You can go on with the conversation later."),
+                &["Stop it", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await == Ok(0) {
+                    // Fails only if the window has closed.
+                    let _ = this.update_in(cx, then);
+                }
+            })
+            .detach();
+        });
+    }
+
     /// Lets the window close only after unsaved edits were dealt with.
     pub(crate) fn guard_closing(window: &Window, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
@@ -389,12 +420,15 @@ impl VersoWindow {
             let Some(this) = this.upgrade() else {
                 return true;
             };
-            let unsaved = this.read(cx).unsaved();
-            if unsaved.is_empty() {
+            let (unsaved, working) = {
+                let this = this.read(cx);
+                (this.unsaved(), this.agent.read(cx).is_working())
+            };
+            if unsaved.is_empty() && !working {
                 return true;
             }
             this.update(cx, |this, cx| {
-                this.after_saving(unsaved, window, cx, |_, window, _| window.remove_window());
+                this.before_leaving(window, cx, |_, window, _| window.remove_window());
             });
             false
         });

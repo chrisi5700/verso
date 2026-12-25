@@ -20,6 +20,7 @@ pub enum Group {
     Edit,
     Selection,
     View,
+    Agent,
     Go,
 }
 
@@ -103,6 +104,12 @@ commands! {
         OldCodeUnfolded "Show old code unfolded",
         CompareWithLastCommit "Compare with the last commit",
         CompareWithMain "Compare with the main branch",
+    }
+    Agent {
+        WriteToAgent "Write to the agent" "mod-i",
+        AddToMessage "Add this code to the message" "mod-shift-i",
+        StopAgent "Stop the agent" "mod-.",
+        NewConversation "Start a new conversation",
     }
     Go {
         GoToFile "Go to file" "mod-p",
