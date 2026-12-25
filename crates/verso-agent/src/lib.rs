@@ -2,15 +2,19 @@
 //!
 //! [`Event`] is what every agent is translated to, [`Conversation`] is what
 //! has been said and what is still to be sent, and [`Session`] is the running
-//! program. Only the `claude` module knows how one particular agent talks.
+//! program. [`chats`] are earlier conversations, wherever they took place. Only
+//! the `claude` modules know how one particular agent talks and what it keeps.
 
 mod claude;
+mod claude_chats;
 mod conversation;
 mod session;
 
+pub use claude_chats::{Chat, chats, open_chat};
 pub use conversation::{Conversation, Item, Queued, Tool, ToolState, Turn};
 pub use session::{Launch, Session};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Something an agent reports.
@@ -22,6 +26,15 @@ pub enum Event {
         model: String,
         /// How the agent decides what it may do without asking.
         mode: String,
+    },
+    /// What there is to choose from.
+    Offer(Offer),
+    Skills(Vec<Skill>),
+    /// What is in force now, as far as this event tells.
+    Using {
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
     },
     Thinking,
     /// More of the text being written.
@@ -52,6 +65,83 @@ pub enum Event {
     },
     /// The program has ended, with its last words if it failed.
     Exited(Option<String>),
+}
+
+/// What the reader chose. The agent decides about the rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Picks {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Model,
+    Effort,
+    Mode,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Offer {
+    pub models: Vec<Model>,
+    pub modes: Vec<Mode>,
+    pub skills: Vec<Skill>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Model {
+    /// What to ask for.
+    pub id: String,
+    /// What the agent says it uses after that.
+    pub full_id: String,
+    pub name: String,
+    pub about: String,
+    /// Replaced by a newer one.
+    pub older: bool,
+    /// Whether this leaves the choice to the agent.
+    pub default: bool,
+    pub efforts: Vec<String>,
+}
+
+/// How the agent decides what it may do without asking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mode {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub about: &'static str,
+    /// Whether nothing at all is checked.
+    pub unchecked: bool,
+}
+
+/// Something to call by writing `/` and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skill {
+    pub name: String,
+    /// What can be written after the name.
+    pub hint: String,
+    pub about: String,
+    /// Whether it comes with the agent.
+    pub builtin: bool,
+}
+
+impl Offer {
+    /// The model that goes by this name, preferably not as the default.
+    pub fn model(&self, id: &str) -> Option<&Model> {
+        // A longer context window is noted behind the name.
+        let id = id.split('[').next().unwrap_or(id);
+        let mut models = self.models.iter().filter(|m| m.id == id || m.full_id == id);
+        let first = models.next()?;
+        if first.default {
+            return models.next().or(Some(first));
+        }
+        Some(first)
+    }
+
+    pub fn mode(&self, id: &str) -> Option<&Mode> {
+        self.modes.iter().find(|mode| mode.id == id)
+    }
 }
 
 /// A question that the agent waits on.

@@ -1,4 +1,4 @@
-use crate::{Ask, Event};
+use crate::{Ask, Event, Picks};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -64,7 +64,11 @@ pub struct Conversation {
     /// Text that has not been sent.
     pub draft: String,
     pub session: Option<String>,
+    /// Set if the agent gave it one.
+    pub title: Option<String>,
+    pub picks: Picks,
     pub model: String,
+    pub effort: String,
     pub mode: String,
     /// Estimated, in dollars.
     pub cost: Option<f64>,
@@ -191,6 +195,17 @@ impl Conversation {
                 self.mode = mode;
                 self.turn = working(self.turn, Turn::Working);
             }
+            Event::Using {
+                model,
+                effort,
+                mode,
+            } => {
+                self.model = model.unwrap_or_else(|| std::mem::take(&mut self.model));
+                self.effort = effort.unwrap_or_else(|| std::mem::take(&mut self.effort));
+                self.mode = mode.unwrap_or_else(|| std::mem::take(&mut self.mode));
+            }
+            // These are not about this conversation.
+            Event::Offer(_) | Event::Skills(_) => {}
             Event::Thinking => self.turn = working(self.turn, Turn::Thinking),
             Event::Text(text) => {
                 self.turn = working(self.turn, Turn::Working);
@@ -295,6 +310,43 @@ impl Conversation {
             self.items.push(Item::Error(error));
         }
         start
+    }
+
+    /// Adds something that was said before this program took part.
+    pub(crate) fn recall(&mut self, text: String) {
+        self.writing = false;
+        self.items.push(Item::User(text));
+    }
+
+    /// Leaves out the beginning if there are more items than this.
+    pub(crate) fn shorten(&mut self, limit: usize) {
+        if self.items.len() > limit {
+            let note = "The beginning of this long chat is not shown.";
+            self.items.drain(..self.items.len() - limit);
+            self.items.insert(0, Item::Note(note.into()));
+        }
+    }
+
+    /// A new conversation that uses the same model and permissions.
+    pub fn with_same_choices(&self) -> Self {
+        Self {
+            picks: self.picks.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            mode: self.mode.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// What it is about: its title, or else how it began.
+    pub fn title(&self) -> Option<&str> {
+        let began = || {
+            self.items.iter().find_map(|item| match item {
+                Item::User(text) => text.trim().lines().next(),
+                _ => None,
+            })
+        };
+        self.title.as_deref().or_else(began)
     }
 
     /// Prepares a conversation that was saved while a turn was running.

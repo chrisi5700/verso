@@ -1,4 +1,4 @@
-use crate::{Ask, Event, Reply, claude};
+use crate::{Ask, Event, Pick, Picks, Reply, claude, claude_chats};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,6 +22,7 @@ pub struct Launch {
     pub root: PathBuf,
     /// The earlier conversation to go on with.
     pub resume: Option<String>,
+    pub picks: Picks,
 }
 
 /// A running agent. Dropping it stops the current turn and ends the program.
@@ -45,6 +46,8 @@ impl Session {
         let shared = child.clone();
         // This keeps the channel open, so dropping the session sends a mark.
         let answers = outgoing.clone();
+        // Cannot fail, as the other end is still here.
+        let _ = outgoing.send(claude::hello());
         thread::spawn(move || {
             let ended = run(launch, messages, answers, &shared, &mut report);
             report(Event::Exited(ended.err()));
@@ -68,6 +71,11 @@ impl Session {
 
     pub fn reply(&self, ask: &Ask, reply: &Reply) {
         self.write(claude::reply(ask, reply));
+    }
+
+    /// Changes what it uses from now on, which it reports.
+    pub fn pick(&self, pick: Pick, value: &str) {
+        self.write(claude::pick(pick, value));
     }
 
     /// Asks it to end the current turn.
@@ -114,9 +122,13 @@ fn run(
     shared: &Mutex<Option<Child>>,
     report: &mut impl FnMut(Event),
 ) -> Result<(), String> {
+    let resume = launch.resume.as_deref();
+    // Two programs writing to one conversation would garble it.
+    let mut copied = resume.is_some_and(claude_chats::is_open);
     let mut child = background_command(&launch.command)
-        .args(claude::arguments(launch.resume.as_deref()))
+        .args(claude::arguments(resume, copied))
         .args(&launch.arguments)
+        .args(claude::picked(&launch.picks))
         .current_dir(&launch.root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -150,13 +162,19 @@ fn run(
         let Ok(message) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if let Some(refusal) = claude::refusal(&message) {
+        if let Some(answer) = claude::answer(&message) {
             // Fails if the program has ended.
-            let _ = answers.send(refusal);
+            let _ = answers.send(answer);
         }
-        claude::events(&message, &launch.root)
-            .into_iter()
-            .for_each(&mut *report);
+        for event in claude::events(&message, &launch.root) {
+            let started = matches!(event, Event::Started { .. });
+            report(claude::allowed(event, &launch.arguments));
+            if started && std::mem::take(&mut copied) {
+                let note = "This chat is still open in another program, so you go on with a \
+                            copy of it. What is said there does not show up here.";
+                report(Event::Note(note.into()));
+            }
+        }
     }
     let status = loop {
         // Checking instead of waiting leaves it open to being killed.

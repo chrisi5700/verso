@@ -5,7 +5,7 @@ use crate::language::Languages;
 use crate::search::{Hit, on_thread};
 use crate::theme::{self, rgb, ui};
 use crate::tree::Folder;
-use crate::window::{ellipsis, list_row, muted};
+use crate::window::{count, ellipsis, list_row, muted};
 use futures::channel::oneshot::Canceled;
 use futures::future::Either;
 use gpui::{
@@ -20,7 +20,8 @@ use std::cmp::Reverse;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use verso_agent::Chat;
 use verso_core::RepoPath;
 use verso_lang::{Cancel, Symbol, SymbolKind};
 
@@ -28,6 +29,8 @@ use verso_lang::{Cancel, Symbol, SymbolKind};
 const COMMAND_PREFIX: char = '>';
 /// Text starting with this searches symbols by name.
 const SYMBOL_PREFIX: char = '@';
+/// Text starting with this searches earlier chats with the agent.
+const CHAT_PREFIX: char = '#';
 /// Nobody reads further than this; typing more is quicker.
 const MAX_RESULTS: usize = 200;
 const ROW_HEIGHT: f32 = 26.;
@@ -47,12 +50,23 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// What there is to search.
+pub struct Sources {
+    /// Those that can run now.
+    pub commands: Vec<Command>,
+    /// `None` until the repository has been read.
+    pub files: Option<Arc<Folder>>,
+    pub languages: Arc<Languages>,
+    pub root: PathBuf,
+    /// The chat that is shown already.
+    pub chat: Option<String>,
+}
+
 pub struct Palette {
     input: Entity<InputState>,
-    commands: Vec<Command>,
-    files: Option<Arc<Folder>>,
-    languages: Arc<Languages>,
-    root: PathBuf,
+    sources: Sources,
+    /// Read when they are first searched.
+    chats: Option<Arc<Vec<Chat>>>,
     /// Why there are no results.
     note: SharedString,
     cancel: Cancel,
@@ -70,6 +84,7 @@ enum Found {
     Command(Command),
     File { path: RepoPath, changed: bool },
     Symbol { name: SharedString, hit: Hit },
+    Chat(Chat),
 }
 
 /// What the popup searches when it opens.
@@ -78,32 +93,24 @@ pub enum Kind {
     Files,
     Commands,
     Symbols,
+    Chats,
 }
 
 pub enum PaletteEvent {
     Run(Command),
     Open(RepoPath),
     Go(Hit),
+    Chat(Chat),
     Close,
 }
 
 impl EventEmitter<PaletteEvent> for Palette {}
 
 impl Palette {
-    /// `commands` are those that can run now. There are no `files` until the
-    /// repository has been read.
-    pub fn new(
-        kind: Kind,
-        commands: Vec<Command>,
-        files: Option<Arc<Folder>>,
-        languages: Arc<Languages>,
-        root: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(kind: Kind, sources: Sources, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Go to file, or type > for commands and @ for symbols")
+                .placeholder("Go to file, or type > for commands, @ for symbols and # for chats")
         });
         let changes = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
             InputEvent::Change => this.search(cx),
@@ -112,10 +119,8 @@ impl Palette {
         });
         let mut this = Self {
             input,
-            commands,
-            files,
-            languages,
-            root,
+            sources,
+            chats: None,
             note: "".into(),
             cancel: Cancel::new(),
             results: Vec::new(),
@@ -135,6 +140,7 @@ impl Palette {
             let text = match kind {
                 Kind::Commands => COMMAND_PREFIX.to_string(),
                 Kind::Symbols => SYMBOL_PREFIX.to_string(),
+                Kind::Chats => CHAT_PREFIX.to_string(),
                 Kind::Files => String::new(),
             };
             input.set_value(text, window, cx);
@@ -151,8 +157,12 @@ impl Palette {
             self.search_symbols(name.trim().to_owned(), cx);
             return;
         }
-        let commands = self.commands.clone();
-        let files = self.files.clone();
+        if let Some(title) = text.strip_prefix(CHAT_PREFIX) {
+            self.search_chats(title.trim().to_owned(), cx);
+            return;
+        }
+        let commands = self.sources.commands.clone();
+        let files = self.sources.files.clone();
         let search = cx.background_executor().spawn(async move {
             match (text.strip_prefix(COMMAND_PREFIX), files) {
                 (Some(query), _) => find_commands(&commands, query),
@@ -183,8 +193,8 @@ impl Palette {
             return;
         }
         self.cancel = Languages::limit();
-        let (cancel, languages) = (self.cancel.clone(), self.languages.clone());
-        let root = self.root.clone();
+        let (cancel, languages) = (self.cancel.clone(), self.sources.languages.clone());
+        let root = self.sources.root.clone();
         self.searching = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PAUSE).await;
             let asked = languages.clone();
@@ -224,6 +234,33 @@ impl Palette {
         }));
     }
 
+    fn search_chats(&mut self, title: String, cx: &mut Context<Self>) {
+        self.note = "No earlier chat was found for this folder".into();
+        let (root, shown) = (self.sources.root.clone(), self.sources.chat.clone());
+        let chats = self.chats.clone();
+        let search = cx.background_executor().spawn(async move {
+            let chats = chats.unwrap_or_else(|| {
+                let mut chats = verso_agent::chats(&root);
+                chats.retain(|chat| Some(&chat.id) != shown.as_ref());
+                Arc::new(chats)
+            });
+            (find_chats(&chats, &title), chats)
+        });
+        self.searching = Some(cx.spawn(async move |this, cx| {
+            let (results, chats) = search.await;
+            // Fails only if the popup has closed.
+            let _ = this.update(cx, |this, cx| {
+                this.chats = Some(chats);
+                this.results = results;
+                this.searching = None;
+                this.select(0, cx);
+                if std::mem::take(&mut this.confirmed) {
+                    this.confirm(cx);
+                }
+            });
+        }));
+    }
+
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index;
         self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
@@ -246,6 +283,7 @@ impl Palette {
         match self.results.get(self.selected) {
             Some(Found::Command(command)) => cx.emit(PaletteEvent::Run(*command)),
             Some(Found::File { path, .. }) => cx.emit(PaletteEvent::Open(path.clone())),
+            Some(Found::Chat(chat)) => cx.emit(PaletteEvent::Chat(chat.clone())),
             Some(Found::Symbol { hit, .. }) => cx.emit(PaletteEvent::Go(hit.clone())),
             None => {}
         }
@@ -263,6 +301,15 @@ impl Palette {
                 .child(muted(format!("{:?}", command.group())).w(ui(40.)))
                 .child(ellipsis(command.name()))
                 .children(command.shortcut(window).map(muted)),
+            Found::Chat(chat) => row
+                .child(ellipsis(chat.title.clone()))
+                .children(chat.open.then(|| muted("open elsewhere")))
+                .child(muted(chat.branch.clone()))
+                .child(
+                    muted(time_since(chat.changed, SystemTime::now()))
+                        .w(ui(96.))
+                        .text_right(),
+                ),
             Found::Symbol { name, hit } => row
                 .child(div().flex_none().child(name.clone()))
                 .child(ellipsis(hit.path.to_string()).text_color(rgb(theme::MUTED))),
@@ -309,6 +356,26 @@ impl Render for Palette {
                 .h(ui(ROW_HEIGHT * rows as f32)),
             )
             .children(nothing.then(|| muted(self.note.clone()).px_3().py_1()))
+    }
+}
+
+/// The latest come first, as they are most likely to be wanted.
+fn find_chats(chats: &[Chat], title: &str) -> Vec<Found> {
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = pattern(title);
+    let found = chats
+        .iter()
+        .filter(|chat| score(&pattern, &chat.title, &mut matcher).is_some());
+    found.take(MAX_RESULTS).cloned().map(Found::Chat).collect()
+}
+
+fn time_since(then: SystemTime, now: SystemTime) -> String {
+    let minutes = now.duration_since(then).unwrap_or_default().as_secs() / 60;
+    match minutes {
+        0 => "just now".into(),
+        1..60 => format!("{minutes} min ago"),
+        60..1440 => format!("{} ago", count(minutes as usize / 60, "hour")),
+        _ => format!("{} ago", count(minutes as usize / 1440, "day")),
     }
 }
 
@@ -452,5 +519,16 @@ mod tests {
         assert_eq!(found("go file")[0], Found::Command(Command::GoToFile));
         assert_eq!(found("").len(), Command::ALL.len());
         assert!(found("zzz").is_empty());
+    }
+
+    #[test]
+    fn times_are_told_roughly() {
+        let now = SystemTime::now();
+        let since = |seconds| time_since(now - Duration::from_secs(seconds), now);
+        assert_eq!(since(30), "just now");
+        assert_eq!(since(60 * 59), "59 min ago");
+        assert_eq!(since(60 * 60), "1 hour ago");
+        assert_eq!(since(60 * 60 * 50), "2 days ago");
+        assert_eq!(time_since(now + Duration::from_secs(90), now), "just now");
     }
 }

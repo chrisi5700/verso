@@ -1,6 +1,7 @@
 //! The Verso application window.
 
 mod agent;
+mod choices;
 mod code;
 mod command;
 mod document;
@@ -80,5 +81,6 @@ pub fn init(settings: Option<PathBuf>, cx: &mut App) {
     gpui_component::init(cx);
     settings::init(settings, cx);
     palette::bind_keys(cx);
+    choices::bind_keys(cx);
     edit::bind_keys(cx);
 }

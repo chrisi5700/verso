@@ -11,6 +11,7 @@ fn start(command: &str) -> (Session, Receiver<Event>) {
         arguments: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/session.jsonl").into()],
         root: env!("CARGO_MANIFEST_DIR").into(),
         resume: None,
+        picks: Default::default(),
     };
     // Fails once the test has seen enough.
     let session = Session::start(launch, move |event| drop(sender.send(event)));

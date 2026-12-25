@@ -1,11 +1,12 @@
 //! The window: its state, its frame and the panels around the code.
 
 use crate::agent::{AgentEvent, AgentPane};
+use crate::choices::Panel;
 use crate::code::{CodePane, Pane, check_mark};
 use crate::command::{Command, Group, Run};
 use crate::find::Find;
 use crate::language::Languages;
-use crate::palette::{Kind, Palette, PaletteEvent};
+use crate::palette::{Kind, Palette, PaletteEvent, Sources};
 use crate::project::{Base, ChangedFile, Snapshot};
 use crate::reviewed::{Fingerprint, Reviewed};
 use crate::search::{Search, repo_path};
@@ -460,6 +461,11 @@ impl VersoWindow {
             | Command::ChangesAsTree
             | Command::ShowGitStatus
             | Command::WriteToAgent
+            | Command::ChooseModel
+            | Command::ChoosePermissions
+            | Command::NextPermissions
+            | Command::UseSkill
+            | Command::OpenChat
             | Command::LayoutCode
             | Command::LayoutBoth
             | Command::LayoutAgent => true,
@@ -544,7 +550,22 @@ impl VersoWindow {
             }
             Command::AddToMessage => self.add_to_message(window, cx),
             Command::StopAgent => self.agent.update(cx, AgentPane::stop),
-            Command::NewConversation => self.start_over(window, cx),
+            Command::NewConversation => self.leave_chat(window, cx, AgentPane::start_over),
+            Command::OpenChat => self.open_palette(Kind::Chats, window, cx),
+            Command::ChooseModel
+            | Command::ChoosePermissions
+            | Command::NextPermissions
+            | Command::UseSkill => {
+                self.show_agent(cx);
+                self.agent.update(cx, |agent, cx| match command {
+                    Command::ChooseModel => agent.toggle_panel(Panel::Model, window, cx),
+                    Command::ChoosePermissions => {
+                        agent.toggle_panel(Panel::Permissions, window, cx);
+                    }
+                    Command::NextPermissions => agent.next_mode(window, cx),
+                    _ => agent.use_skill(window, cx),
+                });
+            }
             Command::ShowFiles => self.show_files(Files::All, cx),
             Command::ShowChanges => self.show_files(self.changes_panel, cx),
             Command::ToggleSidebar => {
@@ -633,18 +654,31 @@ impl VersoWindow {
         self.wants_focus = false;
     }
 
-    fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows the agent with another chat, after asking if that would stop
+    /// something.
+    fn leave_chat(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut AgentPane, &mut Window, &mut Context<AgentPane>) + 'static,
+    ) {
+        self.show_agent(cx);
+        let agent = self.agent.clone();
+        if !agent.read(cx).is_busy() {
+            agent.update(cx, |agent, cx| then(agent, window, cx));
+            return;
+        }
         let answer = window.prompt(
             PromptLevel::Warning,
-            "Start a new conversation?",
-            Some("This one will no longer be shown here."),
-            &["Start a new one", "Cancel"],
+            "Leave this chat?",
+            Some("The agent stops, and queued messages are dropped. You can return to the chat later."),
+            &["Leave it", "Cancel"],
             cx,
         );
-        let agent = self.agent.clone();
-        cx.spawn(async move |_, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             if answer.await == Ok(0) {
-                agent.update(cx, |agent, cx| agent.start_over(cx));
+                // Fails only if the window has closed.
+                let _ = agent.update_in(cx, then);
             }
         })
         .detach();
@@ -747,9 +781,14 @@ impl VersoWindow {
             .collect();
         let files = self.snapshot.as_ref().map(|s| s.full_tree.clone());
         let languages = self.languages.clone();
-        let root = self.repository.root().to_owned();
-        let palette =
-            cx.new(|cx| Palette::new(kind, available, files, languages, root, window, cx));
+        let sources = Sources {
+            commands: available,
+            files,
+            languages,
+            root: self.repository.root().to_owned(),
+            chat: self.agent.read(cx).chat().map(String::from),
+        };
+        let palette = cx.new(|cx| Palette::new(kind, sources, window, cx));
         let events = cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
             this.palette = None;
             this.focus.focus(window, cx);
@@ -758,6 +797,12 @@ impl VersoWindow {
                 PaletteEvent::Run(command) => this.run(*command, window, cx),
                 PaletteEvent::Open(path) => this.open_path(path, cx),
                 PaletteEvent::Go(hit) => this.go_to(Some(hit.clone()), cx),
+                PaletteEvent::Chat(chat) => {
+                    let chat = chat.clone();
+                    this.leave_chat(window, cx, |agent, window, cx| {
+                        agent.open_chat(chat, window, cx);
+                    });
+                }
                 PaletteEvent::Close => {}
             }
             cx.notify();

@@ -109,6 +109,11 @@ commands! {
         WriteToAgent "Write to the agent" "mod-i",
         AddToMessage "Add this code to the message" "mod-shift-i",
         StopAgent "Stop the agent" "mod-.",
+        ChooseModel "Choose the model and effort" "alt-p",
+        ChoosePermissions "Choose what the agent may do",
+        NextPermissions "Switch to the next permissions" "shift-tab",
+        UseSkill "Use a skill",
+        OpenChat "Go on with an earlier chat" "mod-r",
         NewConversation "Start a new conversation",
     }
     Go {
@@ -166,6 +171,8 @@ impl Command {
                 | Self::LayoutCode
                 | Self::ToggleOldCode
                 | Self::CompareWithLastCommit
+                | Self::ChooseModel
+                | Self::OpenChat
                 | Self::GoToDefinition
                 | Self::Back
                 | Self::NextTab
@@ -176,6 +183,10 @@ impl Command {
     /// Where the shortcut works. Text fields let keys through that they have no
     /// use for, and those must not reach the code from there.
     fn context(self) -> Option<&'static str> {
+        if self == Self::NextPermissions {
+            // Elsewhere it moves text to the left.
+            return Some("Agent > Input");
+        }
         let text = matches!(
             self,
             Self::Undo

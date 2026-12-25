@@ -61,11 +61,15 @@ Everything below hangs off this, so it comes first.
 
 ## 6. More with the agent
 
+- [x] Choose the model, effort and permissions while it runs. The lists come
+      from the agent.
+- [x] Installed skills: `/` at the start of a message.
+- [x] Return to earlier chats, including those from a terminal. One that is
+      still open elsewhere is continued as a copy.
 - [ ] Comments on changes, sent together (US15).
 - [ ] What changed since the last message or review.
 - [ ] Side questions that do not interrupt the agent (US04).
 - [ ] What helper agents are doing (US08). Their steps are left out for now.
-- [ ] Return to earlier conversations. Only the latest one is shown.
 - [ ] A second agent, such as Codex.
 
 ## Checks still to do

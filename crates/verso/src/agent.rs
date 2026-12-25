@@ -1,23 +1,25 @@
 //! The conversation with the agent, beside the code.
 
+use crate::choices::Choices;
 use crate::command::Command;
 use crate::settings;
 use crate::theme::{self, rgb, ui};
-use crate::window::{count, ellipsis, hint, muted, segment};
+use crate::window::{count, ellipsis, hint, muted, segment, warn};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FollowMode, FontWeight, ListAlignment, ListState,
     SharedString, StyleRefinement, Subscription, Task, Window, div, list, prelude::*, px,
 };
-use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::input::{Enter, InputEvent, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::text::TextView;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use verso_agent::{
-    Ask, Conversation, Event, Item, Launch, Question, Queued, Reply, Session, Tool, ToolState, Turn,
+    Ask, Chat, Conversation, Event, Item, Launch, Question, Queued, Reply, Session, Tool,
+    ToolState, Turn,
 };
 
 /// Reports that arrive together are shown together.
@@ -29,22 +31,25 @@ const OVERDRAW: f32 = 600.;
 
 pub(crate) struct AgentPane {
     root: PathBuf,
+    pub(crate) choices: Choices,
     /// Where the conversation is kept. `None` in tests.
     file: Option<PathBuf>,
-    talk: Conversation,
-    session: Option<Session>,
+    pub(crate) talk: Conversation,
+    pub(crate) session: Option<Session>,
     /// Receives what the agent reports. Replacing it drops late reports.
     reports: Task<()>,
     list: ListState,
     /// Steps whose details are shown.
     unfolded: HashSet<usize>,
-    message: Entity<TextareaState>,
+    pub(crate) message: Entity<TextareaState>,
     editing: Option<(u64, Entity<TextareaState>, Subscription)>,
     /// The options chosen so far for each question asked.
     chosen: Vec<Vec<String>>,
     since: Instant,
     clock: Task<()>,
     saving: Task<()>,
+    /// Reads an earlier conversation.
+    opening: Task<()>,
     _events: [Subscription; 2],
 }
 
@@ -84,18 +89,16 @@ impl AgentPane {
                 .default_value(talk.draft.clone())
         });
         let events = [
-            cx.subscribe_in(
-                &message,
-                window,
-                |this, message, event, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                    InputEvent::Change => {
-                        this.talk.draft = message.read(cx).value().to_string();
-                        this.save_soon(cx);
-                    }
-                    _ => {}
-                },
-            ),
+            cx.subscribe_in(&message, window, |this, message, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.talk.draft = message.read(cx).value().to_string();
+                    this.save_soon(cx);
+                }
+                let enter = matches!(event, InputEvent::PressEnter { shift: false, .. });
+                if this.follow_message(event, window, cx) && enter {
+                    this.send(window, cx);
+                }
+            }),
             cx.on_app_quit(|this, cx| {
                 this.save();
                 // This stops the turn, for which the program must be told.
@@ -107,6 +110,7 @@ impl AgentPane {
         list.set_follow_mode(FollowMode::Tail);
         Self {
             root,
+            choices: Choices::default(),
             file,
             talk,
             session: None,
@@ -119,6 +123,7 @@ impl AgentPane {
             since: Instant::now(),
             clock: Task::ready(()),
             saving: Task::ready(()),
+            opening: Task::ready(()),
             _events: events,
         }
     }
@@ -130,7 +135,7 @@ impl AgentPane {
         }
     }
 
-    fn save_soon(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_soon(&mut self, cx: &mut Context<Self>) {
         let Some(file) = self.file.clone() else {
             return;
         };
@@ -151,6 +156,16 @@ impl AgentPane {
 
     pub fn is_empty(&self) -> bool {
         self.talk.items().is_empty()
+    }
+
+    /// Whether leaving the conversation would lose something.
+    pub fn is_busy(&self) -> bool {
+        self.is_working() || !self.talk.queue().is_empty()
+    }
+
+    /// The conversation shown, as the agent knows it.
+    pub fn chat(&self) -> Option<&str> {
+        self.talk.session.as_deref()
     }
 
     /// What to tell a reader who is looking at something else.
@@ -179,7 +194,12 @@ impl AgentPane {
         self.focus(window, cx);
     }
 
-    fn set_message(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_message(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.talk.draft.clone_from(&text);
         self.message.update(cx, |message, cx| {
             message.set_value(text, window, cx);
@@ -227,17 +247,17 @@ impl AgentPane {
                 }
             }
         });
-        if self.session.is_none() {
-            self.start(cx);
-        }
+        self.prepare(cx);
         if let Some(session) = &self.session {
             session.send(text);
         }
     }
 
-    fn start(&mut self, cx: &mut Context<Self>) {
-        if cfg!(test) {
-            // Tests must not talk to a real agent.
+    /// Starts the agent if it is not running, without sending anything. It is
+    /// then ready sooner, and says what it offers.
+    pub(crate) fn prepare(&mut self, cx: &mut Context<Self>) {
+        // Tests must not talk to a real agent.
+        if self.session.is_some() || cfg!(test) {
             return;
         }
         let settings = settings::get(cx);
@@ -246,6 +266,7 @@ impl AgentPane {
             arguments: settings.agent_arguments.clone(),
             root: self.root.clone(),
             resume: self.talk.session.clone(),
+            picks: self.talk.picks.clone(),
         };
         let (sender, reports) = mpsc::unbounded();
         // Fails once nobody listens any more.
@@ -261,7 +282,7 @@ impl AgentPane {
         });
     }
 
-    fn apply(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
+    pub(crate) fn apply(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
         let old = self.list.item_count();
         let mut changed = old;
         for event in events {
@@ -273,8 +294,13 @@ impl AgentPane {
                     self.talk.session = None;
                 }
             }
+            self.note_offer(&event);
             let asked = self.talk.ask().map(|ask| ask.id.clone());
+            let using = matches!(event, Event::Offer(_) | Event::Using { .. });
             changed = changed.min(self.talk.apply(event));
+            if using {
+                self.select_current();
+            }
             self.note_question(asked);
         }
         let new = self.talk.items().len();
@@ -334,17 +360,43 @@ impl AgentPane {
         cx.notify();
     }
 
-    /// Forgets this conversation, but not the message being written.
-    pub fn start_over(&mut self, cx: &mut Context<Self>) {
+    /// Starts a new conversation with the same choices.
+    pub fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new = self.talk.with_same_choices();
+        self.show(new, window, cx);
+    }
+
+    /// Goes on with an earlier conversation once it has been read.
+    pub fn open_chat(&mut self, chat: Chat, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { verso_agent::open_chat(&chat, &root) });
+        self.opening = cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            // Fails only if the window has closed.
+            let _ = this.update_in(cx, |this, window, cx| match read {
+                Ok(talk) => this.show(talk, window, cx),
+                Err(error) => warn("The chat could not be read", &error.to_string(), window, cx),
+            });
+        });
+    }
+
+    /// Shows another conversation, but keeps the message being written.
+    fn show(&mut self, talk: Conversation, window: &mut Window, cx: &mut Context<Self>) {
         self.reports = Task::ready(());
         self.session = None;
+        self.opening = Task::ready(());
         let draft = std::mem::take(&mut self.talk.draft);
-        self.talk = Conversation::default();
+        self.talk = talk;
         self.talk.draft = draft;
         self.editing = None;
         self.chosen.clear();
         self.unfolded.clear();
-        self.list.reset(0);
+        self.list.reset(self.talk.items().len());
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.focus(window, cx);
+        self.prepare(cx);
         self.save_soon(cx);
         cx.notify();
     }
@@ -689,30 +741,19 @@ impl AgentPane {
         })
     }
 
-    /// The model, the mode, and what it has used, as far as that is known.
+    /// What it has used, as far as that is known.
     fn usage(&self) -> Vec<String> {
         let talk = &self.talk;
-        if talk.model.is_empty() {
-            return Vec::new();
-        }
-        let context = match (talk.context, talk.window) {
-            (Some(used), Some(window)) => {
-                format!("{} of {} tokens", thousands(used), thousands(window))
-            }
-            (Some(used), None) => format!("{} tokens", thousands(used)),
-            (None, _) => "tokens unknown".to_owned(),
-        };
-        let cost = match talk.cost {
-            Some(cost) if cost < 0.01 => "under $0.01 at API prices".to_owned(),
-            Some(cost) => format!("about ${cost:.2} at API prices"),
-            None => "cost unknown".to_owned(),
-        };
-        vec![
-            talk.model.clone(),
-            format!("{} mode", talk.mode),
-            context,
-            cost,
-        ]
+        let context = talk.context.map(|used| match talk.window {
+            Some(window) => format!("{} of {} tokens", thousands(used), thousands(window)),
+            None => format!("{} tokens", thousands(used)),
+        });
+        let cost = talk.cost.filter(|_| context.is_some());
+        let cost = cost.map(|cost| match cost {
+            ..0.01 => "under $0.01 at API prices".to_owned(),
+            _ => format!("about ${cost:.2} at API prices"),
+        });
+        context.into_iter().chain(cost).collect()
     }
 }
 
@@ -781,18 +822,50 @@ impl Render for AgentPane {
             let button = framed(segment(if again { "Force stop" } else { "Stop" }, false));
             hint(button, Command::StopAgent).on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         });
-        let new = (!empty).then(|| {
-            hint(segment("New conversation", false), Command::NewConversation).on_click(
-                |_, window, cx| {
-                    let command = Box::new(crate::command::Run(Command::NewConversation));
-                    window.dispatch_action(command, cx);
-                },
-            )
-        });
+        let new = (!empty).then(|| action_button("New chat", false, Command::NewConversation));
+        let title = match self.talk.title() {
+            Some(title) => title.to_owned(),
+            None => "New chat".into(),
+        };
         let ask = self.talk.ask().cloned();
         let ask = ask.map(|ask| self.question(&ask, cx).into_any_element());
         let usage = self.usage().join("  \u{b7}  ");
+        let state = self.progress().unwrap_or(usage);
+        let state = (!state.is_empty()).then(|| {
+            ellipsis(state)
+                .flex_none()
+                .text_size(ui(12.))
+                .text_color(rgb(theme::MUTED))
+        });
+        let message = div()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .children(state)
+            .child(Textarea::new(&self.message))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(ui(12.))
+                    .child(div().flex_1().min_w_0().child(self.choice_buttons()))
+                    .children(stop)
+                    .child(send),
+            );
+        let composer = div()
+            .flex_none()
+            // The message reports this key and passes it on. Unclaimed, it
+            // would come back as a new line.
+            .on_action(|_: &Enter, _, _| {})
+            .children(self.panel(cx))
+            .child(message);
+        let composer = self.with_choice_keys(composer, cx);
         div()
+            .key_context("Agent")
             .size_full()
             .flex()
             .flex_col()
@@ -809,42 +882,29 @@ impl Render for AgentPane {
                     .border_b_1()
                     .border_color(rgb(theme::BORDER))
                     .text_size(ui(13.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Agent"),
-                    )
+                    .gap_1()
+                    .child(ellipsis(title).font_weight(FontWeight::SEMIBOLD))
+                    .child(action_button("Chats", false, Command::OpenChat))
                     .children(new),
             )
             .child(div().flex_1().min_h_0().relative().child(conversation))
             .children(ask)
             .children(self.queue(cx))
-            .child(
-                div()
-                    .flex_none()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(rgb(theme::BORDER))
-                    .child(Textarea::new(&self.message))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(ui(12.))
-                            .child(
-                                ellipsis(self.progress().unwrap_or(usage))
-                                    .text_color(rgb(theme::MUTED)),
-                            )
-                            .children(stop)
-                            .child(send),
-                    ),
-            )
+            .child(composer)
     }
+}
+
+/// A button for a command that the window carries out.
+pub(crate) fn action_button(
+    label: impl Into<SharedString>,
+    on: bool,
+    command: Command,
+) -> gpui::Stateful<gpui::Div> {
+    hint(segment(label, on), command)
+        .flex_none()
+        .on_click(move |_, window, cx| {
+            window.dispatch_action(Box::new(crate::command::Run(command)), cx);
+        })
 }
 
 #[cfg(test)]

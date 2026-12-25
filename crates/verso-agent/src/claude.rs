@@ -3,7 +3,7 @@
 //! The control messages are described by the type definitions of the Agent
 //! SDK, not by its documentation, so they are read leniently.
 
-use crate::{Ask, Event, Question, Reply, Tool};
+use crate::{Ask, Event, Mode, Model, Offer, Pick, Picks, Question, Reply, Skill, Tool};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -11,7 +11,64 @@ use std::path::Path;
 const MAX_OUTPUT: usize = 20_000;
 const MAX_SUMMARY: usize = 200;
 
-pub fn arguments(resume: Option<&str>) -> Vec<String> {
+/// Requests that set something have an identifier starting with this.
+const SET: &str = "set-";
+const UNCHECKED: &str = "bypassPermissions";
+/// Commands that are of no use here: Verso has its own way to do it, or they
+/// are about the terminal, or not meant for people.
+const HIDDEN: [&str; 11] = [
+    "agents",
+    "clear",
+    "color",
+    "effort",
+    "extra-usage",
+    "focus",
+    "heapdump",
+    "model",
+    "output-style",
+    "rename",
+    "workflow-launch-exec",
+];
+const MODES: [Mode; 6] = [
+    Mode {
+        id: "default",
+        name: "Ask first",
+        about: "Asks before it changes files or runs commands",
+        unchecked: false,
+    },
+    Mode {
+        id: "acceptEdits",
+        name: "Edit freely",
+        about: "Changes files without asking, and asks before other steps",
+        unchecked: false,
+    },
+    Mode {
+        id: "plan",
+        name: "Plan only",
+        about: "Reads and makes a plan, and changes nothing until you agree",
+        unchecked: false,
+    },
+    Mode {
+        id: "auto",
+        name: "Automatic",
+        about: "A model judges each step instead of asking you",
+        unchecked: false,
+    },
+    Mode {
+        id: "dontAsk",
+        name: "Never ask",
+        about: "Skips every step that your Claude settings do not allow",
+        unchecked: false,
+    },
+    Mode {
+        id: UNCHECKED,
+        name: "Allow everything",
+        about: "Does anything without asking. Only for a machine you can lose",
+        unchecked: true,
+    },
+];
+
+pub fn arguments(resume: Option<&str>, copy: bool) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "--print",
         "--verbose",
@@ -23,7 +80,47 @@ pub fn arguments(resume: Option<&str>) -> Vec<String> {
     .map(String::from)
     .into();
     arguments.extend(resume.map(|session| format!("--resume={session}")));
+    if copy {
+        arguments.push("--fork-session".into());
+    }
     arguments
+}
+
+/// Added after the arguments of the user, so that these win.
+pub fn picked(picks: &Picks) -> Vec<String> {
+    let options = [
+        ("model", &picks.model),
+        ("effort", &picks.effort),
+        ("permission-mode", &picks.mode),
+    ];
+    let options = options
+        .iter()
+        .filter_map(|(name, value)| Some(format!("--{name}={}", value.as_ref()?)));
+    options.collect()
+}
+
+fn request(id: &str, request: Value) -> Value {
+    json!({ "type": "control_request", "request_id": id, "request": request })
+}
+
+/// Asks what there is to choose from. This does not involve a model.
+pub fn hello() -> Value {
+    request("hello", json!({ "subtype": "initialize" }))
+}
+
+pub fn pick(pick: Pick, value: &str) -> Value {
+    let (id, body) = match pick {
+        Pick::Model => ("model", json!({ "subtype": "set_model", "model": value })),
+        Pick::Effort => (
+            "effort",
+            json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": value } }),
+        ),
+        Pick::Mode => (
+            "mode",
+            json!({ "subtype": "set_permission_mode", "mode": value }),
+        ),
+    };
+    request(&format!("{SET}{id}"), body)
 }
 
 pub fn message(text: &str) -> Value {
@@ -35,11 +132,7 @@ pub fn message(text: &str) -> Value {
 }
 
 pub fn interrupt() -> Value {
-    json!({
-        "type": "control_request",
-        "request_id": "interrupt",
-        "request": { "subtype": "interrupt" },
-    })
+    request("interrupt", json!({ "subtype": "interrupt" }))
 }
 
 pub fn reply(ask: &Ask, reply: &Reply) -> Value {
@@ -72,8 +165,22 @@ pub fn reply(ask: &Ask, reply: &Reply) -> Value {
     })
 }
 
+/// What to write back at once, if anything.
+pub fn answer(message: &Value) -> Option<Value> {
+    let response = &message["response"];
+    let id = response["request_id"].as_str().unwrap_or_default();
+    if message["type"] == "control_response"
+        && response["subtype"] == "success"
+        && (id == "hello" || id.starts_with(SET))
+    {
+        // One choice can change another, such as the effort with the model.
+        return Some(request("settings", json!({ "subtype": "get_settings" })));
+    }
+    refusal(message)
+}
+
 /// Answers a request this program does not know, so that it is not waited for.
-pub fn refusal(message: &Value) -> Option<Value> {
+fn refusal(message: &Value) -> Option<Value> {
     let unknown =
         message["type"] == "control_request" && message["request"]["subtype"] != "can_use_tool";
     unknown.then(|| {
@@ -144,6 +251,7 @@ pub fn events(message: &Value, root: &Path) -> Vec<Event> {
             .collect(),
         "control_request" => ask(message, root).map(Event::Ask).into_iter().collect(),
         "control_cancel_request" => vec![Event::Withdrawn(text(&message["request_id"]))],
+        "control_response" => response(&message["response"]),
         "result" => vec![ended(message)],
         _ => Vec::new(),
     }
@@ -156,6 +264,12 @@ fn system(message: &Value) -> Option<Event> {
             model: text(&message["model"]),
             mode: text(&message["permissionMode"]),
         }),
+        "commands_changed" => Some(Event::Skills(skills(&message["commands"]))),
+        "status" => Some(Event::Using {
+            model: None,
+            effort: None,
+            mode: Some(message["permissionMode"].as_str()?.to_owned()),
+        }),
         "api_retry" => Some(Event::Note(format!(
             "The provider did not answer ({}). Trying again, {} of {}.",
             message["error"].as_str().unwrap_or("unknown reason"),
@@ -167,6 +281,104 @@ fn system(message: &Value) -> Option<Event> {
         )),
         _ => None,
     }
+}
+
+fn response(response: &Value) -> Vec<Event> {
+    let id = response["request_id"].as_str().unwrap_or_default();
+    if response["subtype"] == "error" {
+        let refused = id.starts_with(SET).then(|| {
+            let error = response["error"].as_str().unwrap_or("unknown reason");
+            Event::Note(format!("This could not be changed: {error}"))
+        });
+        return refused.into_iter().collect();
+    }
+    let body = &response["response"];
+    let known = |value: &Value| value.as_str().map(String::from);
+    let mut events = Vec::new();
+    let (mut model, mut effort, mut mode) = (None, None, None);
+    match id {
+        "hello" => {
+            events.push(Event::Offer(offer(body)));
+            mode = known(&body["current_permission_mode"]);
+        }
+        "settings" => {
+            let applied = &body["applied"];
+            model = known(&applied["model"]);
+            // A model may have none, which is different from not knowing.
+            effort = model.is_some().then(|| text(&applied["effort"]));
+        }
+        "set-mode" => mode = known(&body["mode"]),
+        _ => return events,
+    }
+    events.push(Event::Using {
+        model,
+        effort,
+        mode,
+    });
+    events
+}
+
+/// Leaves out what this program would not allow with these arguments.
+pub fn allowed(mut event: Event, arguments: &[String]) -> Event {
+    let unchecked = arguments
+        .iter()
+        .any(|argument| argument.ends_with("dangerously-skip-permissions"));
+    if let (Event::Offer(offer), false) = (&mut event, unchecked) {
+        offer.modes.retain(|mode| !mode.unchecked);
+    }
+    event
+}
+
+fn offer(body: &Value) -> Offer {
+    let models = body["models"].as_array().into_iter().flatten();
+    let models = models.map(|model| {
+        let efforts = model["supportedEffortLevels"].as_array();
+        let efforts = efforts.into_iter().flatten();
+        Model {
+            id: text(&model["value"]),
+            full_id: text(&model["resolvedModel"]),
+            name: text(&model["displayName"]),
+            about: text(&model["description"]),
+            older: model["overflow"] == true,
+            default: model["value"] == "default",
+            efforts: efforts.map(text).collect(),
+        }
+    });
+    Offer {
+        models: models.collect(),
+        modes: MODES.into(),
+        skills: skills(&body["commands"]),
+    }
+}
+
+/// Those that the user added come first.
+fn skills(commands: &Value) -> Vec<Skill> {
+    let commands = commands.as_array().map_or(&[][..], Vec::as_slice);
+    let taken = |name: &str| commands.iter().any(|command| command["name"] == name);
+    let mut skills: Vec<_> = commands
+        .iter()
+        .filter_map(|command| {
+            let name = command["name"].as_str()?;
+            let builtin = command["builtin"] == true;
+            if builtin && (HIDDEN.contains(&name) || name.starts_with("__")) {
+                return None;
+            }
+            // "docs" is easier to read and write than "some-plugin:docs".
+            let short = name.rsplit(':').next().unwrap_or(name);
+            let aliases = command["aliases"].as_array();
+            let known = aliases.is_some_and(|aliases| aliases.iter().any(|a| a == short));
+            let name = if known && !taken(short) { short } else { name };
+            let about = command["menuDescription"].as_str();
+            Some(Skill {
+                name: name.to_owned(),
+                hint: text(&command["argumentHint"]),
+                about: about.map_or_else(|| text(&command["description"]), String::from),
+                builtin,
+            })
+        })
+        .collect();
+    skills.sort_by(|a, b| (a.builtin, &a.name).cmp(&(b.builtin, &b.name)));
+    skills
 }
 
 fn blocks(message: &Value) -> &[Value] {
@@ -397,6 +609,67 @@ mod tests {
         assert_eq!(events(&json!(3), Path::new("/")), []);
         let unknown = json!({ "type": "control_request", "request": { "subtype": "new" } });
         assert!(refusal(&unknown).is_some());
+    }
+
+    #[test]
+    fn what_can_be_chosen_is_read_from_the_agent() {
+        let body = json!({
+            "models": [
+                { "value": "default", "resolvedModel": "big-2", "displayName": "Default" },
+                { "value": "big", "resolvedModel": "big-2", "displayName": "Big 2",
+                  "supportedEffortLevels": ["low", "high"] },
+                { "value": "big-1", "resolvedModel": "big-1", "displayName": "Big 1", "overflow": true },
+            ],
+            "commands": [
+                { "name": "review", "builtin": true, "description": "long", "menuDescription": "short" },
+                { "name": "clear", "builtin": true },
+                { "name": "tools:deploy", "aliases": ["deploy"] },
+                { "name": "tools:review", "aliases": ["review"] },
+            ],
+            "current_permission_mode": "plan",
+        });
+        let message = json!({ "type": "control_response", "response": {
+            "subtype": "success", "request_id": "hello", "response": body,
+        }});
+        assert_eq!(
+            answer(&message).unwrap()["request"]["subtype"],
+            "get_settings"
+        );
+        let mut events = events(&message, Path::new("/")).into_iter();
+        let offered = events.next().unwrap();
+        let Event::Offer(all) =
+            allowed(offered.clone(), &["--dangerously-skip-permissions".into()])
+        else {
+            panic!()
+        };
+        assert!(all.mode(UNCHECKED).is_some());
+        let Event::Offer(offer) = allowed(offered, &[]) else {
+            panic!()
+        };
+        assert!(offer.mode(UNCHECKED).is_none() && offer.mode("plan").is_some());
+        assert_eq!(offer.model("big-2[1m]").unwrap().name, "Big 2");
+        assert!(offer.model("big-1").unwrap().older && offer.model("other").is_none());
+        let names: Vec<_> = offer.skills.iter().map(|skill| &skill.name[..]).collect();
+        assert_eq!(names, ["deploy", "tools:review", "review"]);
+        assert_eq!(offer.skills[2].about, "short");
+        let using = Event::Using {
+            model: None,
+            effort: None,
+            mode: Some("plan".into()),
+        };
+        assert_eq!(events.next(), Some(using));
+    }
+
+    #[test]
+    fn a_refused_choice_is_explained() {
+        let message = json!({ "type": "control_response", "response": {
+            "subtype": "error", "request_id": "set-model", "error": "Model 'x' not found",
+        }});
+        assert_eq!(answer(&message), None);
+        let [Event::Note(note)] = &events(&message, Path::new("/"))[..] else {
+            panic!()
+        };
+        assert!(note.contains("Model 'x' not found"));
     }
 
     #[test]
