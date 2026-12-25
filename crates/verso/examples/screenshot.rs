@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use gpui::{AppContext, HeadlessAppContext, px, size};
     use std::path::PathBuf;
     use std::sync::Arc;
-    use verso::{Files, Layout, Mode, Tab, VersoWindow};
+    use verso::{Command, VersoWindow};
 
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let (repository, output) = match args.as_slice() {
@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let repository = verso_git::Repository::discover(repository)?;
 
     let text = Arc::new(gpui_renderer_wgpu::CosmicTextSystem::new("Inter"));
-    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(()), || {
+    let mut cx = HeadlessAppContext::with_platform(text, Arc::new(verso::assets()), || {
         gpui_platform::current_headless_renderer()
     });
     cx.update(verso::init);
@@ -35,23 +35,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     }
 
-    type Step = fn(&mut VersoWindow, &mut gpui::Context<VersoWindow>);
-    let steps: [(&str, Step); 9] = [
-        ("1-below", |_, _| {}),
-        ("2-next", |view, cx| view.move_change(true, cx)),
-        ("3-in-place", |view, cx| view.set_mode(Mode::InPlace, cx)),
-        ("4-swapped", |view, cx| view.toggle_old_code(cx)),
-        ("5-unfolded", |view, cx| view.set_mode(Mode::Unfolded, cx)),
-        ("6-status", |view, cx| view.set_tab(Tab::Status, cx)),
-        ("7-both", |view, cx| {
-            view.set_tab(Tab::Code, cx);
-            view.set_layout(Layout::Both, cx);
-        }),
-        ("8-tree", |view, cx| view.show_files(Files::Tree, cx)),
-        ("9-all-files", |view, cx| view.show_files(Files::All, cx)),
+    let steps: [(&str, Command); 10] = [
+        ("1-start", Command::LayoutCode),
+        ("2-next", Command::NextChange),
+        ("3-in-place", Command::OldCodeInPlace),
+        ("4-swapped", Command::ToggleOldCode),
+        ("5-unfolded", Command::OldCodeUnfolded),
+        ("6-tree", Command::ChangesAsTree),
+        ("7-all-files", Command::ShowFiles),
+        ("8-status", Command::ShowGitStatus),
+        ("9-go-to-file", Command::GoToFile),
+        ("10-commands", Command::SearchCommands),
     ];
-    for (name, step) in steps {
-        window.update(&mut cx, |view, _, cx| step(view, cx))?;
+    for (name, command) in steps {
+        window.update(&mut cx, |view, window, cx| view.run(command, window, cx))?;
         // Scrolling to a row takes effect while drawing, so draw twice.
         for _ in 0..2 {
             cx.run_until_parked();

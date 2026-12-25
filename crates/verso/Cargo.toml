@@ -10,6 +10,9 @@ workspace = true
 
 [dependencies]
 gpui = "0.3"
+gpui-component = "1.1"
+gpui-kit-assets = "1.1"
+nucleo-matcher = "0.3"
 verso-core.workspace = true
 verso-git.workspace = true
 verso-review.workspace = true

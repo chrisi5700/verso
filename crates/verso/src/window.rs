@@ -1,15 +1,21 @@
 //! The window: its state, its frame and the panels around the code.
 
 use crate::code::CodePane;
+use crate::command::{Command, Group, Run};
 use crate::document::Document;
+use crate::palette::{Palette, PaletteEvent};
 use crate::project::{Base, ChangedFile, Snapshot};
 use crate::theme;
 use crate::tree::TreeRow;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, ElementId, FocusHandle, FontWeight, IntoElement,
-    ParentElement, Render, SharedString, Stateful, Styled, Task, Window, actions, div, prelude::*,
-    px, rgb, uniform_list,
+    AnyElement, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle, FontWeight,
+    IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, PromptLevel, Render,
+    SharedString, Stateful, Styled, Subscription, Task, Window, deferred, div, prelude::*, px, rgb,
+    svg, uniform_list,
 };
+use gpui_component::GlobalState;
+use gpui_component::menu::AppMenuBar;
+use gpui_component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -23,8 +29,6 @@ const REFRESH: Duration = Duration::from_secs(2);
 
 /// How long opening a file may take before the reader is told.
 const PATIENCE: Duration = Duration::from_millis(200);
-
-actions!(verso, [NextChange, PreviousChange, ToggleOldCode, Quit]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -67,6 +71,13 @@ pub struct VersoWindow {
     pub(crate) file: Option<ChangedFile>,
     pub(crate) code: CodePane,
     panel: Files,
+    /// How changes were last shown: as a list or a tree.
+    changes_panel: Files,
+    sidebar: bool,
+    menu_bar: Entity<AppMenuBar>,
+    /// Which commands can run and which are on, as the menus show them.
+    menu_state: Vec<(bool, bool)>,
+    palette: Option<(Entity<Palette>, Subscription)>,
     /// Folders the reader closed among the changes, where they start open.
     closed: HashSet<SharedString>,
     /// Folders the reader opened among all files, where they start closed.
@@ -91,6 +102,11 @@ impl VersoWindow {
             file: None,
             code: CodePane::default(),
             panel: Files::List,
+            changes_panel: Files::List,
+            sidebar: true,
+            menu_bar: AppMenuBar::new(cx),
+            menu_state: Vec::new(),
+            palette: None,
             closed: HashSet::new(),
             opened: HashSet::new(),
             tree: Rc::default(),
@@ -100,6 +116,7 @@ impl VersoWindow {
             watching: Task::ready(()),
             opening: [Task::ready(()), Task::ready(())],
         };
+        cx.observe_self(Self::update_menus).detach();
         this.watch(cx);
         this
     }
@@ -202,6 +219,10 @@ impl VersoWindow {
 
     pub fn show_files(&mut self, panel: Files, cx: &mut Context<Self>) {
         self.panel = panel;
+        self.sidebar = true;
+        if panel != Files::All {
+            self.changes_panel = panel;
+        }
         self.arrange();
         cx.notify();
     }
@@ -263,48 +284,262 @@ impl VersoWindow {
         self.watch(cx);
     }
 
+    /// Whether a command would do anything now.
+    pub fn can_run(&self, command: Command) -> bool {
+        match command {
+            Command::NextChange | Command::PreviousChange => self.code.has_changes(),
+            Command::ToggleOldCode
+            | Command::OldCodeBelow
+            | Command::OldCodeInPlace
+            | Command::OldCodeUnfolded => self.code.can_compare(),
+            Command::CopyPath | Command::CopyFullPath => self.file.is_some(),
+            Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
+            Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
+            Command::OpenFolder
+            | Command::Quit
+            | Command::SearchCommands
+            | Command::ShowFiles
+            | Command::ShowChanges
+            | Command::ToggleSidebar
+            | Command::ChangesAsList
+            | Command::ChangesAsTree
+            | Command::ShowGitStatus
+            | Command::LayoutCode
+            | Command::LayoutBoth
+            | Command::LayoutAgent => true,
+        }
+    }
+
+    /// Whether a command chooses what is already chosen.
+    fn is_on(&self, command: Command) -> bool {
+        let base = self.snapshot.as_ref().map(|s| s.base);
+        match command {
+            Command::LayoutCode => self.layout == Layout::Code,
+            Command::LayoutBoth => self.layout == Layout::Both,
+            Command::LayoutAgent => self.layout == Layout::Agent,
+            Command::ChangesAsList => self.changes_panel == Files::List,
+            Command::ChangesAsTree => self.changes_panel == Files::Tree,
+            Command::OldCodeBelow => self.code.mode() == Mode::Below,
+            Command::OldCodeInPlace => self.code.mode() == Mode::InPlace,
+            Command::OldCodeUnfolded => self.code.mode() == Mode::Unfolded,
+            Command::CompareWithLastCommit => base == Some(Base::LastCommit),
+            Command::CompareWithMain => base == Some(Base::MainBranch),
+            _ => false,
+        }
+    }
+
+    pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_run(command) {
+            return;
+        }
+        match command {
+            Command::OpenFolder => self.choose_folder(window, cx),
+            Command::Quit => cx.quit(),
+            Command::CopyPath => self.copy_path(false, cx),
+            Command::CopyFullPath => self.copy_path(true, cx),
+            Command::SearchCommands => self.open_palette(true, window, cx),
+            Command::GoToFile => self.open_palette(false, window, cx),
+            Command::ShowFiles => self.show_files(Files::All, cx),
+            Command::ShowChanges => self.show_files(self.changes_panel, cx),
+            Command::ToggleSidebar => {
+                self.sidebar = !self.sidebar;
+                cx.notify();
+            }
+            Command::ChangesAsList => self.show_files(Files::List, cx),
+            Command::ChangesAsTree => self.show_files(Files::Tree, cx),
+            Command::ShowGitStatus => self.set_tab(Tab::Status, cx),
+            Command::LayoutCode => self.set_layout(Layout::Code, cx),
+            Command::LayoutBoth => self.set_layout(Layout::Both, cx),
+            Command::LayoutAgent => self.set_layout(Layout::Agent, cx),
+            Command::ToggleOldCode => self.toggle_old_code(cx),
+            Command::OldCodeBelow => self.set_mode(Mode::Below, cx),
+            Command::OldCodeInPlace => self.set_mode(Mode::InPlace, cx),
+            Command::OldCodeUnfolded => self.set_mode(Mode::Unfolded, cx),
+            Command::CompareWithLastCommit => self.set_base(Base::LastCommit, cx),
+            Command::CompareWithMain => self.set_base(Base::MainBranch, cx),
+            Command::NextChange => self.move_change(true, cx),
+            Command::PreviousChange => self.move_change(false, cx),
+        }
+    }
+
+    /// Rebuilds the menus if a command became available, unavailable, on or off.
+    fn update_menus(&mut self, cx: &mut Context<Self>) {
+        let state = Command::ALL
+            .iter()
+            .map(|&c| (self.can_run(c), self.is_on(c)));
+        let state: Vec<_> = state.collect();
+        if state == self.menu_state {
+            return;
+        }
+        let menus = || {
+            [Group::File, Group::Edit, Group::View, Group::Go].map(|group| {
+                let commands = Command::ALL.iter().zip(&state);
+                let items = commands.filter(|(command, _)| command.group() == group);
+                let items = items.map(|(&command, &(available, on))| {
+                    MenuItem::action(command.name(), Run(command))
+                        .disabled(!available)
+                        .checked(on)
+                });
+                Menu::new(format!("{group:?}")).items(items)
+            })
+        };
+        cx.set_menus(menus());
+        let owned = menus().map(Menu::owned).into();
+        GlobalState::global_mut(cx).set_app_menus(owned);
+        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
+        self.menu_state = state;
+    }
+
+    fn open_palette(&mut self, commands: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((palette, _)) = &self.palette {
+            palette.update(cx, |palette, cx| palette.start(commands, window, cx));
+            return;
+        }
+        let available = Command::ALL.iter().copied();
+        let available = available.filter(|&command| self.can_run(command)).collect();
+        let files = self.snapshot.as_ref().map(|s| s.full_tree.clone());
+        let palette = cx.new(|cx| Palette::new(commands, available, files, window, cx));
+        let events = cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
+            this.palette = None;
+            this.focus.focus(window, cx);
+            match event {
+                PaletteEvent::Run(command) => this.run(*command, window, cx),
+                PaletteEvent::Open(path) => this.open_path(path, cx),
+                PaletteEvent::Close => {}
+            }
+            cx.notify();
+        });
+        self.palette = Some((palette, events));
+        cx.notify();
+    }
+
+    fn copy_path(&self, full: bool, cx: &mut Context<Self>) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        let text = match file.path.to_path() {
+            Some(path) if full => self.repository.root().join(path).display().to_string(),
+            _ => file.path.to_string(),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    fn choose_folder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let repository = match chosen.await {
+                Ok(Ok(Some(paths))) => {
+                    let discover = move || Some(Repository::discover(paths.first()?));
+                    let found = cx.background_executor().spawn(async move { discover() });
+                    match found.await {
+                        Some(found) => found.map_err(|error| error.to_string()),
+                        None => return,
+                    }
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                // Nothing was chosen.
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            // Fails only if the window has closed.
+            let _ = this.update_in(cx, |this, window, cx| match repository {
+                Ok(repository) => this.switch_to(repository, window, cx),
+                Err(error) => {
+                    let title = "This folder could not be opened";
+                    let answers = ["OK"];
+                    drop(window.prompt(PromptLevel::Warning, title, Some(&error), &answers, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows another repository in this window.
+    fn switch_to(&mut self, repository: Repository, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_window_title(&title(&repository));
+        self.repository = Arc::new(repository);
+        self.snapshot = None;
+        self.problem = None;
+        self.preferred_base = None;
+        self.file = None;
+        self.opening = [Task::ready(()), Task::ready(())];
+        self.code.clear();
+        self.panel = self.changes_panel;
+        self.closed.clear();
+        self.opened.clear();
+        self.tab = Tab::Code;
+        self.arrange();
+        self.watch(cx);
+        cx.notify();
+    }
+
     pub(crate) fn files(&self) -> &[ChangedFile] {
         self.snapshot.as_ref().map_or(&[], |s| &s.files)
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let branch = match &self.snapshot {
-            Some(snapshot) => snapshot.branch.clone().unwrap_or("Detached HEAD".into()),
-            None => String::new(),
+        let button = |label, command, cx: &mut Context<Self>| {
+            command_button(label, command, self.is_on(command), cx)
         };
-        let base = self.snapshot.as_ref().map(|s| s.base);
-        let main = self.snapshot.as_ref().and_then(|s| s.main);
-        let base_button = |label: &str, value: Base, cx: &mut Context<Self>| {
-            segment(label.to_owned(), base == Some(value))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_base(value, cx)))
-        };
-        let layout_button = |label: &'static str, value: Layout, cx: &mut Context<Self>| {
-            segment(label, self.layout == value)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_layout(value, cx)))
-        };
+        let menus = div().flex_1().min_w_0().h_full();
         div()
             .h(px(36.))
             .flex_none()
             .flex()
             .items_center()
-            .gap_2()
-            .px_3()
+            .px_2()
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(branch))
-            .child(muted("Compare with").ml_2())
+            // macOS has its own menu bar at the top of the screen.
+            .child(if cfg!(target_os = "macos") {
+                menus
+            } else {
+                menus.child(self.menu_bar.clone())
+            })
             .child(
                 segments()
-                    .child(base_button("Last commit", Base::LastCommit, cx))
-                    .children(main.map(|main| base_button(main, Base::MainBranch, cx))),
+                    .child(button("Code", Command::LayoutCode, cx))
+                    .child(button("Both", Command::LayoutBoth, cx))
+                    .child(button("Agent", Command::LayoutAgent, cx)),
             )
-            .child(div().flex_1())
-            .child(
-                segments()
-                    .child(layout_button("Code", Layout::Code, cx))
-                    .child(layout_button("Both", Layout::Both, cx))
-                    .child(layout_button("Agent", Layout::Agent, cx)),
-            )
+    }
+
+    /// The strip of icons that chooses what the panel beside it shows.
+    fn icon_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let all = self.panel == Files::All;
+        let icon = |path: &'static str, command: Command, on: bool, cx: &mut Context<Self>| {
+            let on = on && self.sidebar;
+            let colour = if on { theme::TEXT } else { theme::LINE_NUMBER };
+            let edge = if on { theme::TEXT } else { theme::PANEL };
+            let button = div()
+                .id(path)
+                .h(px(44.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .border_l_2()
+                .border_color(rgb(edge))
+                .hover(|style| style.bg(rgb(theme::HOVERED)))
+                .child(svg().path(path).size(px(22.)).text_color(rgb(colour)));
+            // Choosing what is already shown puts it away.
+            let action = if on { Command::ToggleSidebar } else { command };
+            hint(button, command)
+                .on_click(cx.listener(move |this, _, window, cx| this.run(action, window, cx)))
+        };
+        div()
+            .w(px(44.))
+            .flex_none()
+            .h_full()
+            .bg(rgb(theme::PANEL))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(icon("icons/files.svg", Command::ShowFiles, all, cx))
+            .child(icon("icons/git-branch.svg", Command::ShowChanges, !all, cx))
     }
 
     fn file_row(
@@ -386,29 +621,33 @@ impl VersoWindow {
         }
     }
 
-    fn panel_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = |label: &'static str, panel: Files, cx: &mut Context<Self>| {
-            segment(label, self.panel == panel)
-                .on_click(cx.listener(move |this, _, _, cx| this.show_files(panel, cx)))
+    fn panel_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let title = match self.panel {
+            Files::All => "Files",
+            Files::List | Files::Tree => "Changes",
         };
+        let button = |label, command, cx: &mut Context<Self>| {
+            command_button(label, command, self.is_on(command), cx)
+        };
+        let views = (self.panel != Files::All).then(|| {
+            segments()
+                .child(button("List", Command::ChangesAsList, cx))
+                .child(button("Tree", Command::ChangesAsTree, cx))
+        });
         div()
             .h(px(34.))
             .flex_none()
-            .px_2()
+            .px_3()
             .flex()
             .items_center()
-            .justify_between()
+            .gap_2()
             .bg(rgb(theme::CHROME))
-            .child(
-                segments()
-                    .child(button("List", Files::List, cx))
-                    .child(button("Tree", Files::Tree, cx))
-                    .child(button("All files", Files::All, cx)),
-            )
-            .child(muted(format!("{} changed", self.files().len())))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(muted(format!("{} changed", self.files().len())).flex_1())
+            .children(views)
     }
 
-    fn changes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn changes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let list = self.panel == Files::List;
         let rows = if list {
             self.files().len()
@@ -428,7 +667,7 @@ impl VersoWindow {
             .bg(rgb(theme::PANEL))
             .border_r_1()
             .border_color(rgb(theme::BORDER))
-            .child(self.panel_switch(cx))
+            .child(self.panel_header(cx))
             .child(
                 uniform_list(
                     // Each view keeps its own place.
@@ -521,9 +760,17 @@ impl VersoWindow {
             .border_color(rgb(theme::BORDER))
             .text_size(px(12.))
             .text_color(rgb(theme::MUTED))
-            .child(path.unwrap_or_default())
+            .gap_3()
+            .children(self.snapshot.as_ref().map(|snapshot| {
+                let branch = snapshot.branch.clone().unwrap_or("Detached HEAD".into());
+                let base = match (snapshot.base, snapshot.main) {
+                    (Base::MainBranch, Some(main)) => main,
+                    _ => "last commit",
+                };
+                format!("{branch}, compared with {base}")
+            }))
             .child(div().flex_1())
-            .child("F7 next change, Shift+F7 previous, Alt+O old code")
+            .child(path.unwrap_or_default())
     }
 }
 
@@ -533,6 +780,7 @@ impl Render for VersoWindow {
         let agent = self.layout != Layout::Code;
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(theme::CHROME))
@@ -541,10 +789,9 @@ impl Render for VersoWindow {
             .text_size(px(13.))
             .line_height(px(18.))
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &NextChange, _, cx| this.move_change(true, cx)))
-            .on_action(cx.listener(|this, _: &PreviousChange, _, cx| this.move_change(false, cx)))
-            .on_action(cx.listener(|this, _: &ToggleOldCode, _, cx| this.toggle_old_code(cx)))
-            .on_action(|_: &Quit, _, cx: &mut App| cx.quit())
+            .on_action(cx.listener(|this, Run(command): &Run, window, cx| {
+                this.run(*command, window, cx);
+            }))
             .child(self.toolbar(cx))
             .child(
                 div()
@@ -552,7 +799,8 @@ impl Render for VersoWindow {
                     .min_h_0()
                     .flex()
                     .when(code, |row| {
-                        row.child(self.changes_panel(cx)).child(
+                        let panel = self.sidebar.then(|| self.changes_panel(cx));
+                        row.child(self.icon_bar(cx)).children(panel).child(
                             div()
                                 .flex_1()
                                 .min_w_0()
@@ -579,7 +827,41 @@ impl Render for VersoWindow {
                     }),
             )
             .child(self.status_bar())
+            .children(self.palette.as_ref().map(|(palette, _)| {
+                let place = div()
+                    .absolute()
+                    .top(px(44.))
+                    .left_0()
+                    .w_full()
+                    .flex()
+                    .justify_center();
+                deferred(place.child(palette.clone())).with_priority(1)
+            }))
     }
+}
+
+pub(crate) fn title(repository: &Repository) -> String {
+    let name = repository.root().file_name().unwrap_or_default();
+    format!("{} - Verso", name.to_string_lossy())
+}
+
+/// Names a button's command and its shortcut when the mouse rests on it.
+fn hint(button: Stateful<gpui::Div>, command: Command) -> Stateful<gpui::Div> {
+    button.tooltip(move |window, cx| {
+        Tooltip::new(command.name())
+            .action(&Run(command), None)
+            .build(window, cx)
+    })
+}
+
+pub(crate) fn command_button(
+    label: &'static str,
+    command: Command,
+    on: bool,
+    cx: &mut Context<VersoWindow>,
+) -> Stateful<gpui::Div> {
+    hint(segment(label, on), command)
+        .on_click(cx.listener(move |this, _, window, cx| this.run(command, window, cx)))
 }
 
 /// A frame around buttons of which one is on.
@@ -593,7 +875,7 @@ pub(crate) fn segments() -> gpui::Div {
         .border_color(rgb(theme::CONTROL_LINE))
 }
 
-pub(crate) fn segment(label: impl Into<SharedString>, on: bool) -> Stateful<gpui::Div> {
+fn segment(label: impl Into<SharedString>, on: bool) -> Stateful<gpui::Div> {
     let label = label.into();
     div()
         .id(ElementId::Name(label.clone()))
@@ -742,5 +1024,49 @@ mod tests {
         });
         settle(cx);
         view.read_with(cx, |view, _| assert!(view.file.is_some()));
+    }
+
+    #[gpui::test]
+    fn shortcuts_open_the_popup_and_run_what_is_chosen(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("other.rs"), "").unwrap();
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        cx.simulate_keystrokes("ctrl-p");
+        settle(cx);
+        // Enter arrives before the search for the text has finished.
+        cx.simulate_input("other");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.palette.is_none());
+            assert_eq!(view.file.as_ref().unwrap().path.to_string(), "other.rs");
+        });
+
+        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.simulate_input("code and agent");
+        settle(cx);
+        cx.simulate_keystrokes("down up enter");
+        settle(cx);
+        view.read_with(cx, |view, _| assert_eq!(view.layout, Layout::Both));
+
+        cx.simulate_keystrokes("ctrl-p");
+        settle(cx);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.palette.is_none()));
+        cx.simulate_keystrokes("ctrl-b");
+        view.read_with(cx, |view, _| assert!(!view.sidebar));
+    }
+
+    #[gpui::test]
+    fn commands_that_would_do_nothing_are_unavailable(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["same\n", "same\n"], cx);
+        view.read_with(cx, |view, _| {
+            assert!(!view.can_run(Command::NextChange));
+            assert!(!view.can_run(Command::ToggleOldCode));
+            assert!(!view.can_run(Command::CopyPath));
+            assert!(view.can_run(Command::GoToFile));
+        });
     }
 }

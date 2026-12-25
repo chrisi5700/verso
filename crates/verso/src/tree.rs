@@ -103,6 +103,16 @@ impl Folder {
         }
     }
 
+    /// Visits every file, and whether it has changed.
+    pub fn for_each<'a>(&'a self, visit: &mut impl FnMut(&'a RepoPath, bool)) {
+        for folder in &self.folders {
+            folder.for_each(visit);
+        }
+        for file in &self.files {
+            visit(&file.path, file.change.is_some());
+        }
+    }
+
     /// The visible lines, given which folders are open.
     pub fn rows(&self, is_open: &impl Fn(&str) -> bool) -> Vec<TreeRow> {
         let mut rows = Vec::new();

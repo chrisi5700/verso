@@ -3,6 +3,7 @@
 
 use crate::tree::Folder;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::SystemTime;
 use verso_core::{LineRange, RepoPath};
 use verso_git::{
@@ -34,7 +35,7 @@ pub struct Snapshot {
     /// The files above, arranged in folders.
     pub changed_tree: Folder,
     /// Every file in the repository.
-    pub full_tree: Folder,
+    pub full_tree: Arc<Folder>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +104,7 @@ impl Snapshot {
             base,
             files,
             changed_tree,
-            full_tree,
+            full_tree: Arc::new(full_tree),
         })
     }
 

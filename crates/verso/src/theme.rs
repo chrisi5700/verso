@@ -1,6 +1,6 @@
 //! Colours and sizes from the mockups.
 
-use gpui::{Pixels, Rgba, px, rgb};
+use gpui::{App, Hsla, Pixels, Rgba, px, rgb};
 use verso_review::BlockKind;
 use verso_syntax::Token;
 
@@ -50,4 +50,25 @@ pub fn token(token: Token) -> Rgba {
         Token::Type => 0x79c0cf,
         Token::Literal => 0xc7b07a,
     })
+}
+
+/// Gives ready-made components such as menus the same look.
+pub fn apply(cx: &mut App) {
+    use gpui_component::{Theme, ThemeMode};
+    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::update(cx, |theme| {
+        let color = |hex| Hsla::from(rgb(hex));
+        theme.font_family = UI_FONT.into();
+        theme.mono_font_family = CODE_FONT.into();
+        theme.background = color(EDITOR);
+        theme.foreground = color(TEXT);
+        theme.border = color(CONTROL_LINE);
+        theme.popover = color(HOVERED);
+        theme.popover_foreground = color(TEXT);
+        theme.accent = color(SELECTED);
+        theme.accent_foreground = color(TEXT);
+        theme.muted_foreground = color(MUTED);
+        theme.caret = color(TEXT);
+        theme.selection = color(SELECTED);
+    });
 }

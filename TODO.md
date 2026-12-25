@@ -7,18 +7,22 @@ behave; the stories are given in brackets.
 
 Everything below hangs off this, so it comes first.
 
-- [ ] One list of every action, with its name, group, shortcut and whether it
-      is available now. Buttons, menus, search and settings all read from it.
-- [ ] Ctrl+Shift+P: search all actions and run one.
-- [ ] Ctrl+P: open a file by typing part of its name, in the same popup.
-- [ ] Menu bar: File, Edit, Selection, View, Go, Run.
-- [ ] Hints over buttons that name the action and its current shortcut.
+- [x] One list of every action, with its name, group, shortcut and whether it
+      is available now. Buttons, menus and search all read from it. It is in
+      `crates/verso/src/command.rs`.
+- [x] Ctrl+Shift+P: search all actions and run one.
+- [x] Ctrl+P: open a file by typing part of its name, in the same popup.
+- [x] Menu bar: File, Edit, View, Go.
+- [ ] Selection and Run menus, once there is something to put in them.
+- [ ] Dividers between related items in the View menu.
+- [x] Hints over buttons that name the action and its current shortcut.
 
 ## 2. Window
 
-- [ ] Sidebar of icons for files, search and Git changes.
+- [x] Sidebar of icons for files and Git changes.
+- [ ] Search icon, together with searching text (part 5).
 - [ ] File icons in the lists, trees and tabs.
-- [ ] Take "Compare with" out of the toolbar.
+- [x] Take "Compare with" out of the toolbar.
 - [ ] Horizontal scroll bar for long lines.
 - [ ] Vertical scroll bars.
 

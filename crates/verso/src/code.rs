@@ -1,9 +1,11 @@
 //! The code pane: a complete file with its changes marked, and the old code.
 
+use crate::command::Command;
 use crate::document::Document;
 use crate::theme::{self, LINE_HEIGHT};
 use crate::window::{
-    Mode, VersoWindow, count, ellipsis, list_row, muted, notice, panel_heading, segment, segments,
+    Mode, VersoWindow, command_button, count, ellipsis, list_row, muted, notice, panel_heading,
+    segments,
 };
 use gpui::{
     AnyElement, App, Context, FontWeight, IntoElement, ListHorizontalSizingBehavior,
@@ -180,6 +182,19 @@ impl CodePane {
         }
     }
 
+    pub fn has_changes(&self) -> bool {
+        self.document().is_some_and(|d| !d.blocks.is_empty())
+    }
+
+    /// Whether there is old code to show beside the new.
+    pub fn can_compare(&self) -> bool {
+        self.document().is_some_and(|d| Self::has_both(d))
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
     fn document(&self) -> Option<&Rc<Document>> {
         match &self.content {
             Content::Ready(document) => Some(document),
@@ -227,7 +242,7 @@ impl CodePane {
     /// Shows or hides the old code of the current mode, keeping the reader's
     /// place in the file.
     pub fn toggle_old_code(&mut self) {
-        if !self.document().is_some_and(|d| Self::has_both(d)) {
+        if !self.can_compare() {
             return;
         }
         match self.mode {
@@ -401,30 +416,31 @@ impl CodePane {
         both: bool,
         cx: &mut Context<VersoWindow>,
     ) -> impl IntoElement + use<> {
-        let mode = |label: &'static str, mode: Mode, cx: &mut Context<VersoWindow>| {
-            segment(label, self.mode == mode)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
-        };
-        let step = |label: &'static str, forward: bool, cx: &mut Context<VersoWindow>| {
-            segment(label, false)
-                .rounded(px(3.))
-                .on_click(cx.listener(move |this, _, _, cx| this.move_change(forward, cx)))
+        let mode = |label, command, mode, cx: &mut Context<VersoWindow>| {
+            command_button(label, command, self.mode == mode, cx)
         };
         let modes = both.then(|| {
             segments()
-                .child(mode("Below", Mode::Below, cx))
-                .child(mode("In place", Mode::InPlace, cx))
-                .child(mode("Unfolded", Mode::Unfolded, cx))
+                .child(mode("Below", Command::OldCodeBelow, Mode::Below, cx))
+                .child(mode("In place", Command::OldCodeInPlace, Mode::InPlace, cx))
+                .child(mode(
+                    "Unfolded",
+                    Command::OldCodeUnfolded,
+                    Mode::Unfolded,
+                    cx,
+                ))
         });
         let swap = (both && self.mode == Mode::InPlace).then(|| {
             let label = match self.swapped {
                 true => "Switch to after",
                 false => "Switch to before",
             };
-            segments().child(
-                segment(label, self.swapped)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_old_code(cx))),
-            )
+            segments().child(command_button(
+                label,
+                Command::ToggleOldCode,
+                self.swapped,
+                cx,
+            ))
         });
         let only = match (document.before.lines.is_empty(), document.blocks.is_empty()) {
             (_, true) => "No lines changed",
@@ -446,8 +462,13 @@ impl CodePane {
             .children(swap)
             .child(div().flex_1())
             .when(!document.blocks.is_empty(), |bar| {
-                bar.child(step("Previous", false, cx))
-                    .child(step("Next", true, cx))
+                bar.child(command_button(
+                    "Previous",
+                    Command::PreviousChange,
+                    false,
+                    cx,
+                ))
+                .child(command_button("Next", Command::NextChange, false, cx))
             })
     }
 
