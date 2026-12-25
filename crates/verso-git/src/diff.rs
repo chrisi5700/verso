@@ -35,7 +35,7 @@ pub enum ChangeKind {
     TypeChanged,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileChange {
     pub kind: ChangeKind,
     pub before: Option<FileVersion>,

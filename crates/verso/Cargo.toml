@@ -9,5 +9,23 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+gpui = "0.3"
 verso-core.workspace = true
 verso-git.workspace = true
+verso-review.workspace = true
+verso-syntax.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui_platform = { version = "0.3", features = ["font-kit"] }
+
+[dev-dependencies]
+gpui = { version = "0.3", features = ["test-support"] }
+gpui_platform = { version = "0.3", features = ["test-support"] }
+image = "0.25"
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_renderer_wgpu = "0.3"

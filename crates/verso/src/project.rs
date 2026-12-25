@@ -1,0 +1,197 @@
+//! What changed in the repository. Everything here may block on Git, so it
+//! runs on background threads.
+
+use std::time::SystemTime;
+use verso_core::{LineRange, RepoPath};
+use verso_git::{
+    Body, ChangeKind, Comparison, Content, Endpoint, FileChange, FileVersion, LineOrigin, Oid,
+    Repository, Result, Status,
+};
+use verso_review::Block;
+
+/// Branches that work is usually based on, in order of preference.
+const MAIN_BRANCHES: [&str; 4] = ["main", "master", "origin/main", "origin/master"];
+
+/// What the working tree is compared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Base {
+    LastCommit,
+    /// The point where the current branch left the main one.
+    MainBranch,
+}
+
+/// The state of the repository at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub branch: Option<String>,
+    /// The main branch, if there is one to compare with.
+    pub main: Option<&'static str>,
+    pub base: Base,
+    pub files: Vec<ChangedFile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitState {
+    Committed,
+    Staged,
+    PartlyStaged,
+    Unstaged,
+    Untracked,
+    Conflicted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: RepoPath,
+    pub kind: ChangeKind,
+    pub before: Option<FileVersion>,
+    pub after: Option<FileVersion>,
+    pub binary: bool,
+    pub git: GitState,
+    /// `None` for untracked files, whose lines have not been read.
+    pub lines: Option<LineCount>,
+    pub blocks: Vec<Block>,
+    /// Detects edits to untracked files, for which Git reports no hash.
+    modified: Option<(SystemTime, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineCount {
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl Snapshot {
+    /// Reads the repository. Without a preference, compares with the main
+    /// branch when the current one has commits of its own.
+    pub fn read(repository: &Repository, preferred: Option<Base>) -> Result<Self> {
+        let status = repository.status()?;
+        let head = repository.head()?;
+        let fork = status.head.as_ref().and_then(|head| {
+            MAIN_BRANCHES.into_iter().find_map(|name| {
+                let main = repository.resolve(name).ok()?;
+                Some((name, repository.merge_base(&main, head).ok()?))
+            })
+        });
+        let (base, start) = choose_base(preferred, head, fork.as_ref().map(|(_, oid)| oid));
+        let comparison = Comparison::new(Endpoint::Revision(start), Endpoint::WorkTree)?;
+        let changes = repository.diff(&comparison)?;
+
+        let mut files: Vec<_> = changes
+            .files
+            .into_iter()
+            .filter_map(|change| ChangedFile::tracked(change, &status))
+            .collect();
+        files.extend(
+            status
+                .untracked
+                .iter()
+                .map(|path| ChangedFile::untracked(repository, path)),
+        );
+        Ok(Self {
+            branch: status.branch,
+            main: fork.map(|(name, _)| name),
+            base,
+            files,
+        })
+    }
+}
+
+fn choose_base(preferred: Option<Base>, head: Oid, fork: Option<&Oid>) -> (Base, Oid) {
+    match (preferred, fork) {
+        (Some(Base::MainBranch), Some(fork)) => (Base::MainBranch, fork.clone()),
+        (None, Some(fork)) if *fork != head => (Base::MainBranch, fork.clone()),
+        _ => (Base::LastCommit, head),
+    }
+}
+
+impl ChangedFile {
+    fn tracked(change: FileChange, status: &Status) -> Option<Self> {
+        let path = change
+            .after
+            .as_ref()
+            .or(change.before.as_ref())?
+            .path
+            .clone();
+        let entry = status
+            .tracked
+            .iter()
+            .find(|entry| entry.path == path || entry.original.as_ref() == Some(&path));
+        let git = match entry {
+            _ if status.conflicted.contains(&path) => GitState::Conflicted,
+            Some(entry) if entry.staged && entry.unstaged => GitState::PartlyStaged,
+            Some(entry) if entry.staged => GitState::Staged,
+            Some(_) => GitState::Unstaged,
+            None => GitState::Committed,
+        };
+        let (binary, hunks) = match change.body {
+            Body::Binary => (true, Vec::new()),
+            Body::Text(hunks) => (false, hunks),
+        };
+        let mut lines = LineCount {
+            added: 0,
+            removed: 0,
+        };
+        for line in hunks.iter().flat_map(|hunk| &hunk.lines) {
+            match line.origin {
+                LineOrigin::Added { .. } => lines.added += 1,
+                LineOrigin::Removed { .. } => lines.removed += 1,
+                LineOrigin::Context { .. } => {}
+            }
+        }
+        Some(Self {
+            path,
+            kind: change.kind,
+            before: change.before,
+            after: change.after,
+            binary,
+            git,
+            lines: Some(lines),
+            blocks: verso_review::blocks(&hunks),
+            modified: None,
+        })
+    }
+
+    fn untracked(repository: &Repository, path: &RepoPath) -> Self {
+        let modified = path.to_path().and_then(|path| {
+            let metadata = repository.root().join(path).symlink_metadata().ok()?;
+            Some((metadata.modified().ok()?, metadata.len()))
+        });
+        Self {
+            path: path.clone(),
+            kind: ChangeKind::Added,
+            before: None,
+            after: Some(FileVersion {
+                path: path.clone(),
+                mode: 0o100644,
+                content: Content::WorkTree { compared: None },
+            }),
+            binary: false,
+            git: GitState::Untracked,
+            lines: None,
+            blocks: Vec::new(),
+            modified,
+        }
+    }
+
+    /// The changes, given the number of lines in the new version.
+    pub fn blocks(&self, after: usize) -> Vec<Block> {
+        if self.git == GitState::Untracked && after > 0 {
+            let range = |len| LineRange { start: 0, len };
+            return vec![Block {
+                before: range(0),
+                after: range(after),
+            }];
+        }
+        self.blocks.clone()
+    }
+
+    /// The file's name and the directory containing it.
+    pub fn name_and_directory(&self) -> (String, String) {
+        let path = self.path.to_string();
+        match path.rsplit_once('/') {
+            Some((directory, name)) => (name.to_owned(), directory.to_owned()),
+            None => (path, String::new()),
+        }
+    }
+}
