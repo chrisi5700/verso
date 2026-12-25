@@ -1,19 +1,22 @@
 //! The code pane: a complete file with its changes marked, and the old code.
 
 use crate::command::Command;
-use crate::document::Document;
+use crate::document::{Derived, Document};
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
     Mode, VersoWindow, command_button, count, ellipsis, list_row, muted, notice, panel_heading,
-    segments,
+    segment, segments,
 };
 use gpui::{
-    AnyElement, App, Context, FontWeight, IntoElement, ListHorizontalSizingBehavior,
+    AnyElement, App, Context, FocusHandle, FontWeight, IntoElement, ListHorizontalSizingBehavior,
     ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window, div, font, point,
     prelude::*, px, uniform_list,
 };
+use gpui_component::scroll::{ScrollableElement, ScrollbarAxis};
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
+use verso_edit::{Buffer, Edited};
 use verso_review::{Block, BlockKind, Row, Side, View, map_line, row_of_block, rows};
 
 /// Rows kept visible above a change after jumping to it.
@@ -28,9 +31,32 @@ pub(crate) struct CodePane {
     /// In [`Mode::Below`], whether the old version is put away.
     hidden: bool,
     unfolded: BTreeSet<usize>,
-    current: usize,
+    pub current: usize,
     main: Listing,
     old: Listing,
+    /// The version the caret is in.
+    pub active: Side,
+    /// The text on disk when it was last read or written. `None` if there is
+    /// no file.
+    pub disk: Option<Arc<String>>,
+    pub conflict: Option<Conflict>,
+    /// Text that an input method is still composing.
+    pub marked: Option<std::ops::Range<usize>>,
+    /// What the search bar found in the version being read.
+    pub matches: Vec<std::ops::Range<usize>>,
+}
+
+/// The file was changed by something else while it had unsaved edits.
+pub(crate) struct Conflict {
+    /// The version in Git, to go back to after comparing.
+    base: Arc<String>,
+    pub comparing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pane {
+    Main,
+    Old,
 }
 
 enum Content {
@@ -40,22 +66,22 @@ enum Content {
         slow: bool,
     },
     Problem(SharedString),
-    Ready(Rc<Document>),
+    Ready(Box<Document>),
 }
 
 /// A scrollable list of rows.
 #[derive(Default)]
-struct Listing {
-    rows: Rc<Vec<Row>>,
+pub(crate) struct Listing {
+    pub rows: Rc<Vec<Row>>,
     /// The row that sets how far the list scrolls sideways.
     widest: usize,
-    scroll: UniformListScrollHandle,
+    pub scroll: UniformListScrollHandle,
 }
 
-struct Columns {
-    visible: std::ops::Range<usize>,
+pub(crate) struct Columns {
+    pub visible: std::ops::Range<usize>,
     /// The width of one column.
-    width: gpui::Pixels,
+    pub width: gpui::Pixels,
 }
 
 impl Default for CodePane {
@@ -69,13 +95,19 @@ impl Default for CodePane {
             current: 0,
             main: Listing::default(),
             old: Listing::default(),
+            active: Side::After,
+            disk: None,
+            conflict: None,
+            marked: None,
+            matches: Vec::new(),
         }
     }
 }
 
 impl Listing {
     fn set(&mut self, document: &Document, view: View<'_>) {
-        let (before, after) = (document.before.lines.len(), document.after.lines.len());
+        let before = document.before.shown(Side::Before);
+        let after = document.after.shown(Side::After);
         self.rows = Rc::new(rows(&document.blocks, before, after, view));
         let width = |row: &Row| match *row {
             Row::Line { side, line, .. } => document.side(side).lines[line].columns,
@@ -86,7 +118,7 @@ impl Listing {
     }
 
     /// The columns that may be on screen, with some to spare.
-    fn visible_columns(&self, window: &Window, cx: &App) -> Columns {
+    pub fn visible_columns(&self, window: &Window, cx: &App) -> Columns {
         let text = cx.text_system();
         let font = text.resolve_font(&font(theme::code_font()));
         let width = text
@@ -151,13 +183,17 @@ impl Listing {
 }
 
 impl CodePane {
-    /// Forgets the file but keeps how the reader likes to see old code.
-    pub fn clear(&mut self) {
-        *self = Self {
-            mode: self.mode,
-            hidden: self.hidden,
+    /// A pane for a file that is still being read.
+    pub fn new(mode: Mode, hidden: bool) -> Self {
+        Self {
+            mode,
+            hidden,
             ..Self::default()
-        };
+        }
+    }
+
+    pub fn hides_old_code(&self) -> bool {
+        self.hidden
     }
 
     pub fn loading_is_slow(&mut self) {
@@ -166,24 +202,179 @@ impl CodePane {
         }
     }
 
-    /// Shows a file. `same` means it is a newer version of the one on screen.
-    pub fn load(&mut self, loaded: Result<Document, String>, same: bool) {
-        match loaded {
-            Ok(document) => {
-                let last = document.blocks.len().saturating_sub(1);
-                self.current = self.current.min(last);
-                if same {
-                    // Block numbers may mean something else now.
-                    self.unfolded.clear();
-                }
-                self.content = Content::Ready(Rc::new(document));
-                self.lay_out();
-                if !same {
-                    self.reveal();
-                }
+    /// Shows a file. If one is on screen, this is a newer version of it, and
+    /// edits that are not saved survive. Returns whether the lines have to be
+    /// prepared again.
+    pub fn load(&mut self, loaded: Result<Document, String>) -> bool {
+        let mut document = match loaded {
+            Ok(document) => document,
+            // Never at the cost of what the reader wrote.
+            Err(_) if self.is_unsaved() => {
+                self.note_conflict(None);
+                return false;
             }
-            Err(problem) => self.content = Content::Problem(problem.into()),
+            Err(problem) => {
+                self.content = Content::Problem(problem.into());
+                return false;
+            }
+        };
+        let after = &document.after;
+        let disk = after.exists.then(|| after.buffer.text().clone());
+        let earlier = std::mem::replace(&mut self.disk, disk.clone());
+        let Some(open) = self.document_mut() else {
+            self.content = Content::Ready(Box::new(document));
+            if self.document().is_some_and(|d| !d.after.exists) {
+                self.active = Side::Before;
+            }
+            self.current = 0;
+            let first = self.document().and_then(|d| d.blocks.first()).copied();
+            if let Some(block) = first {
+                self.select_line_start(self.active, block.side(self.active).start);
+            }
+            self.lay_out();
+            self.reveal();
+            return false;
+        };
+        let text = open.after.buffer.text().clone();
+        let unsaved = !open.after.buffer.is_saved();
+        if disk.as_deref() == Some(&*text) {
+            // Undo still works after saving.
+            std::mem::swap(&mut document.after.buffer, &mut open.after.buffer);
+            document.after.buffer.mark_saved();
+            *open = document;
+            self.conflict = None;
+        } else if !unsaved {
+            // Someone else changed the file, and there is nothing to lose.
+            let [before, after] = [&open.before, &open.after].map(|text| text.buffer.selection());
+            document.before.buffer.select(before.anchor, before.head);
+            document.after.buffer.select(after.anchor, after.head);
+            *open = document;
+            self.marked = None;
+        } else {
+            let base = document.before.buffer.text().clone();
+            if disk != earlier {
+                self.note_conflict(Some(base));
+            } else if let Some(conflict) = &mut self.conflict {
+                conflict.base = base;
+            } else if let Some(open) = self.document_mut() {
+                open.compare_with(base);
+                open.before.exists = document.before.exists;
+            }
+            self.lay_out();
+            return true;
         }
+        self.blocks_changed();
+        false
+    }
+
+    pub fn note_conflict(&mut self, base: Option<Arc<String>>) {
+        let comparing = self.conflict.as_ref().is_some_and(|c| c.comparing);
+        let earlier = self.conflict.take().map(|conflict| conflict.base);
+        let open = self.document().map(|d| d.before.buffer.text().clone());
+        self.conflict = Some(Conflict {
+            base: base.or(earlier).or(open).unwrap_or_default(),
+            comparing: false,
+        });
+        if comparing {
+            self.compare_with_disk(true);
+        }
+    }
+
+    /// Compares unsaved edits with the file on disk instead of with Git.
+    pub fn compare_with_disk(&mut self, on: bool) {
+        let disk = self.disk.clone().unwrap_or_default();
+        let Some(conflict) = &mut self.conflict else {
+            return;
+        };
+        conflict.comparing = on;
+        let text = if on { disk } else { conflict.base.clone() };
+        if let Some(document) = self.document_mut() {
+            document.compare_with(text);
+        }
+        self.lay_out();
+    }
+
+    /// Ends a conflict in favour of the edits. Saving will overwrite the file.
+    pub fn keep_edits(&mut self) {
+        self.compare_with_disk(false);
+        self.conflict = None;
+    }
+
+    /// Ends a conflict in favour of the file on disk. Undo brings the edits
+    /// back.
+    pub fn take_disk(&mut self) {
+        let Some(disk) = self.disk.clone() else {
+            return;
+        };
+        self.compare_with_disk(false);
+        self.conflict = None;
+        self.active = Side::After;
+        self.edit(|buffer| {
+            let all = 0..buffer.text().len();
+            let caret = buffer.selection();
+            let edited = buffer.replace_range(all, &disk, false);
+            buffer.select(caret.anchor, caret.head);
+            Some(edited)
+        });
+        if let Some(document) = self.document_mut() {
+            document.after.buffer.mark_saved();
+        }
+    }
+
+    /// Takes in lines that were prepared again. Returns whether they fit the
+    /// text as it is now.
+    pub fn accept(&mut self, derived: Derived) -> bool {
+        let Some(document) = self.document_mut() else {
+            return true;
+        };
+        let accepted = document.accept(derived);
+        if accepted {
+            self.blocks_changed();
+        }
+        accepted
+    }
+
+    /// Lays the file out after its changes were found again. Block numbers
+    /// may mean something else now.
+    fn blocks_changed(&mut self) {
+        self.unfolded.clear();
+        if let Some(document) = self.document() {
+            let last = document.blocks.len().saturating_sub(1);
+            self.current = self.current.min(last);
+        }
+        self.lay_out();
+    }
+
+    /// Changes the new version.
+    pub fn edit(&mut self, change: impl FnOnce(&mut Buffer) -> Option<Edited>) -> bool {
+        let editable = self.can_edit();
+        let Some(document) = self.document_mut().filter(|_| editable) else {
+            return false;
+        };
+        let Some(edited) = change(&mut document.after.buffer) else {
+            return false;
+        };
+        let (index, replaced) = document.edited(edited);
+        let unfolded = std::mem::take(&mut self.unfolded).into_iter();
+        let moved = unfolded.map(|block| match block {
+            _ if block < index => block,
+            _ if block < index + replaced => index,
+            _ => block - replaced + 1,
+        });
+        self.unfolded = moved.collect();
+        self.current = index;
+        self.matches.clear();
+        self.lay_out();
+        true
+    }
+
+    /// Whether typing would change the text.
+    pub fn can_edit(&self) -> bool {
+        self.active == Side::After && self.document().is_some_and(|d| d.editable)
+    }
+
+    pub fn is_unsaved(&self) -> bool {
+        self.document().is_some_and(|d| !d.after.buffer.is_saved())
     }
 
     pub fn has_changes(&self) -> bool {
@@ -192,14 +383,22 @@ impl CodePane {
 
     /// Whether there is old code to show beside the new.
     pub fn can_compare(&self) -> bool {
-        self.document().is_some_and(|d| Self::has_both(d))
+        self.document()
+            .is_some_and(|d| Self::has_both(d) && !d.blocks.is_empty())
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
-    fn document(&self) -> Option<&Rc<Document>> {
+    pub fn document_mut(&mut self) -> Option<&mut Document> {
+        match &mut self.content {
+            Content::Ready(document) => Some(document),
+            _ => None,
+        }
+    }
+
+    pub fn document(&self) -> Option<&Document> {
         match &self.content {
             Content::Ready(document) => Some(document),
             _ => None,
@@ -208,22 +407,22 @@ impl CodePane {
 
     /// Whether the file exists on both sides, so that old code can be shown.
     fn has_both(document: &Document) -> bool {
-        !document.before.lines.is_empty() && !document.after.lines.is_empty()
+        document.before.exists && document.after.exists
     }
 
     fn lay_out(&mut self) {
-        let Some(document) = self.document().cloned() else {
+        let Content::Ready(document) = &self.content else {
             return;
         };
         let view = match self.mode {
             // A deleted file has only an old side to read.
-            _ if document.after.lines.is_empty() => View::Whole(Side::Before),
+            _ if !document.after.exists => View::Whole(Side::Before),
             Mode::InPlace if self.swapped => View::Whole(Side::Before),
             Mode::Unfolded => View::Unfolded(&self.unfolded),
             _ => View::Whole(Side::After),
         };
-        self.main.set(&document, view);
-        self.old.set(&document, View::Whole(Side::Before));
+        self.main.set(document, view);
+        self.old.set(document, View::Whole(Side::Before));
     }
 
     fn reveal(&self) {
@@ -235,6 +434,9 @@ impl CodePane {
 
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+        if self.document().is_some_and(|d| d.after.exists) {
+            self.active = Side::After;
+        }
         self.swapped = false;
         self.hidden = false;
         if mode == Mode::Unfolded {
@@ -251,23 +453,29 @@ impl CodePane {
             return;
         }
         match self.mode {
-            Mode::Below => self.hidden = !self.hidden,
+            Mode::Below => {
+                self.hidden = !self.hidden;
+                self.active = Side::After;
+            }
             Mode::InPlace => self.swap(),
             Mode::Unfolded => self.toggle_fold(self.current),
         }
     }
 
     fn swap(&mut self) {
-        let Some(document) = self.document().cloned() else {
+        let Some(document) = self.document() else {
             return;
         };
-        if !Self::has_both(&document) {
-            return;
-        }
         let change = self.main.visible_block(&document.blocks, self.current);
         let place = self.main.line_near_top(LEAD);
+        let caret = map_line(&document.blocks, self.caret_line(self.active), self.active);
+        self.active = self.active.other();
+        self.select_line_start(self.active, caret);
         self.swapped = !self.swapped;
         self.lay_out();
+        let Content::Ready(document) = &self.content else {
+            return;
+        };
         if let Some(down) = change {
             let row = row_of_block(&self.main.rows, &document.blocks, self.current);
             self.main.place(row, down);
@@ -297,6 +505,10 @@ impl CodePane {
 
     fn select(&mut self, block: usize) {
         self.current = block;
+        let start = self.document().and_then(|d| d.blocks.get(block)).copied();
+        if let Some(block) = start {
+            self.select_line_start(self.active, block.side(self.active).start);
+        }
         if self.mode == Mode::Unfolded {
             self.unfolded.insert(block);
             self.lay_out();
@@ -304,7 +516,23 @@ impl CodePane {
         self.reveal();
     }
 
-    /// Handles a click on a changed line.
+    /// Makes a change the current one without moving in the text.
+    pub fn focus_change(&mut self, block: usize) {
+        self.current = block;
+        if let Some(document) = self.document().filter(|_| self.active == Side::After) {
+            self.old.reveal(&document.blocks, block, OLD_LEAD);
+        }
+    }
+
+    /// Makes sure a version is on screen and puts the caret in it.
+    pub fn show_side(&mut self, side: Side) {
+        if self.pane_with(side).is_none() && self.mode == Mode::InPlace {
+            self.swap();
+        }
+        self.active = side;
+    }
+
+    /// Handles a click beside a changed line.
     fn click(&mut self, block: usize) {
         self.current = block;
         match (self.mode, self.document()) {
@@ -318,7 +546,7 @@ impl CodePane {
 
     /// The list of changes in the open file, grouped by function.
     pub fn change_list(&self, cx: &mut Context<VersoWindow>) -> Option<impl IntoElement + use<>> {
-        let document = self.document()?.clone();
+        let document = self.document()?;
         if document.changes.is_empty() {
             return None;
         }
@@ -348,7 +576,7 @@ impl CodePane {
                         rows.len(),
                         cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                             let row = |row: &Result<usize, SharedString>| match row {
-                                Ok(index) => this.code.change_row(&document, *index, cx),
+                                Ok(index) => this.code().change_row(*index, cx),
                                 Err(function) => function_heading(function.clone()),
                             };
                             rows[range].iter().map(row).collect()
@@ -360,12 +588,10 @@ impl CodePane {
         )
     }
 
-    fn change_row(
-        &self,
-        document: &Document,
-        index: usize,
-        cx: &mut Context<VersoWindow>,
-    ) -> AnyElement {
+    fn change_row(&self, index: usize, cx: &mut Context<VersoWindow>) -> AnyElement {
+        let Some(document) = self.document() else {
+            return div().into_any_element();
+        };
         let kind = document.blocks[index].kind();
         list_row(("change", index), index == self.current)
             .child(bar(Some(kind)).h(ui(14.)))
@@ -375,13 +601,20 @@ impl CodePane {
                     .text_size(ui(12.)),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.code.select(index);
+                this.code_mut().select(index);
+                this.focus_code();
                 cx.notify();
             }))
             .into_any_element()
     }
 
-    pub fn render(&self, window: &Window, cx: &mut Context<VersoWindow>) -> AnyElement {
+    pub fn render(
+        &self,
+        focus: &FocusHandle,
+        find: Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<VersoWindow>,
+    ) -> AnyElement {
         let document = match &self.content {
             Content::Loading { slow } => {
                 let message = if *slow { "Opening the file" } else { "" };
@@ -390,26 +623,77 @@ impl CodePane {
             Content::Problem(problem) => return notice(problem.clone()).into_any_element(),
             Content::Ready(document) => document,
         };
-        let both = Self::has_both(document);
+        let focused = focus.is_focused(window);
+        let both = self.can_compare();
+        let old = both && self.mode == Mode::Below && !self.hidden;
+        let old = old.then(|| {
+            self.listing(Pane::Old, focused, window, cx)
+                .flex_none()
+                .h(gpui::relative(0.3))
+        });
+        // The search field is outside, so that its keys do not reach the code.
+        let text = div()
+            .id("code-text")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .relative()
+            .track_focus(focus)
+            .key_context("Code")
+            .map(|text| crate::edit::handle_keys(text, cx))
+            .child(crate::edit::input_area(focus.clone(), cx))
+            .child(self.listing(Pane::Main, focused, window, cx).flex_1())
+            .children(self.summary(document))
+            .children(old);
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .children(self.conflict_bar(cx))
             .child(self.controls(document, both, cx))
-            .child(
-                self.listing("code", &self.main, document, window, cx)
-                    .flex_1(),
-            )
-            .children(self.summary(document))
-            .when(both && self.mode == Mode::Below && !self.hidden, |pane| {
-                pane.child(
-                    self.listing("old-code", &self.old, document, window, cx)
-                        .flex_none()
-                        .h(gpui::relative(0.3)),
-                )
-            })
+            .children(find)
+            .child(text)
             .into_any_element()
+    }
+
+    fn conflict_bar(&self, cx: &mut Context<VersoWindow>) -> Option<impl IntoElement + use<>> {
+        let conflict = self.conflict.as_ref()?;
+        let on_disk = self.disk.is_some();
+        let text = match (on_disk, conflict.comparing) {
+            (false, _) => "This file was deleted on disk. Your edits are not saved.",
+            (_, true) => "Old code shows the file on disk, and new code your unsaved edits.",
+            _ => "This file also changed on disk. Your edits are not saved.",
+        };
+        let button = |label: &'static str, on: bool, act: fn(&mut Self), cx: &mut Context<_>| {
+            let click = move |this: &mut VersoWindow, _: &_, _: &mut _, cx: &mut Context<_>| {
+                act(this.code_mut());
+                this.refresh_code(cx);
+            };
+            segments().child(segment(label, on).on_click(cx.listener(click)))
+        };
+        let comparing = conflict.comparing;
+        let compare = |pane: &mut Self| {
+            let on = pane.conflict.as_ref().is_some_and(|c| c.comparing);
+            pane.compare_with_disk(!on);
+        };
+        Some(
+            div()
+                .flex_none()
+                .min_h(ui(36.))
+                .px(ui(10.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(rgb(theme::OLD_HEADING))
+                .child(ellipsis(text))
+                .when(on_disk, |bar| {
+                    bar.child(button("Compare", comparing, compare, cx))
+                        .child(button("Use the file on disk", false, Self::take_disk, cx))
+                })
+                .child(button("Keep my edits", false, Self::keep_edits, cx)),
+        )
     }
 
     fn controls(
@@ -428,7 +712,7 @@ impl CodePane {
         };
         let toggle =
             both.then(|| segments().child(command_button(label, Command::ToggleOldCode, on, cx)));
-        let only = match (document.before.lines.is_empty(), document.blocks.is_empty()) {
+        let only = match (!document.before.exists, document.blocks.is_empty()) {
             (_, true) => "No lines changed",
             (true, _) => "New file",
             (false, _) => "Deleted file",
@@ -444,6 +728,7 @@ impl CodePane {
             .border_b_1()
             .border_color(rgb(theme::BORDER))
             .children((!both).then(|| muted(only)))
+            .children((!document.editable && document.after.exists).then(|| muted("Read only")))
             .children(toggle)
             .child(div().flex_1())
             .when(!document.blocks.is_empty(), |bar| {
@@ -501,31 +786,49 @@ impl CodePane {
         )
     }
 
+    pub fn pane(&self, pane: Pane) -> &Listing {
+        match pane {
+            Pane::Main => &self.main,
+            Pane::Old => &self.old,
+        }
+    }
+
+    /// The list that shows a version, or `None` if neither does.
+    pub fn pane_with(&self, side: Side) -> Option<Pane> {
+        let shows = |listing: &Listing| {
+            let mut rows = listing.rows.iter();
+            rows.any(|row| matches!(row, Row::Line { side: s, .. } if *s == side))
+        };
+        let old = side == Side::Before && self.mode == Mode::Below && !self.hidden;
+        if shows(&self.main) {
+            Some(Pane::Main)
+        } else {
+            (old && self.can_compare()).then_some(Pane::Old)
+        }
+    }
+
     fn listing(
         &self,
-        id: &'static str,
-        listing: &Listing,
-        document: &Rc<Document>,
+        pane: Pane,
+        focused: bool,
         window: &Window,
         cx: &mut Context<VersoWindow>,
     ) -> gpui::Div {
-        let document = document.clone();
-        let rows = listing.rows.clone();
-        let current = self.current;
+        let listing = self.pane(pane);
         let columns = listing.visible_columns(window, cx);
-        let old = matches!(
-            listing.rows.first(),
-            Some(Row::Line {
-                side: Side::Before,
-                ..
-            })
-        );
+        let first = listing.rows.first();
+        let old = matches!(first, Some(Row::Line { side, .. }) if *side == Side::Before);
+        let id = match pane {
+            Pane::Main => "code",
+            Pane::Old => "old-code",
+        };
         let list = uniform_list(
             id,
-            rows.len(),
-            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+            listing.rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                let code = this.code();
                 range
-                    .map(|index| code_row(&document, rows[index], index, current, &columns, cx))
+                    .filter_map(|index| code.row(pane, index, &columns, focused, window, cx))
                     .collect()
             }),
         )
@@ -533,7 +836,13 @@ impl CodePane {
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .track_scroll(&listing.scroll)
         .size_full();
+        let list = crate::edit::handle_mouse(div().id(("lines", pane as usize)), pane, cx)
+            .size_full()
+            .cursor_text()
+            .child(list);
+        let list = crate::edit::code_menu(list, cx);
         div()
+            .relative()
             .min_h_0()
             .w_full()
             .bg(rgb(if old { theme::OLD_CODE } else { theme::EDITOR }))
@@ -541,6 +850,33 @@ impl CodePane {
             .text_size(theme::code_size())
             .line_height(line_height())
             .child(list)
+            .scrollbar(&listing.scroll, ScrollbarAxis::Both)
+    }
+
+    fn row(
+        &self,
+        pane: Pane,
+        index: usize,
+        columns: &Columns,
+        focused: bool,
+        window: &Window,
+        cx: &mut Context<VersoWindow>,
+    ) -> Option<AnyElement> {
+        let row = *self.pane(pane).rows.get(index)?;
+        let overlays = match row {
+            Row::Line { side, line, .. } => self.overlays(side, line, focused, window),
+            _ => Vec::new(),
+        };
+        let document = self.document()?;
+        Some(code_row(
+            document,
+            row,
+            index,
+            self.current,
+            columns,
+            overlays,
+            cx,
+        ))
     }
 }
 
@@ -550,6 +886,7 @@ fn code_row(
     index: usize,
     current: usize,
     columns: &Columns,
+    overlays: Vec<gpui::Div>,
     cx: &mut Context<VersoWindow>,
 ) -> AnyElement {
     let block = match row {
@@ -566,16 +903,17 @@ fn code_row(
         .when(block == Some(current), |row| {
             row.bg(rgb(theme::CURRENT_CHANGE))
         })
-        .when_some(block, |row, block| {
-            row.cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.code.click(block);
-                    cx.notify();
-                }))
-        });
+        .relative();
+    // Beside the text, and on rows without any, a click is about the change.
+    let act = cx.listener(move |this, _, _, cx| {
+        if let Some(block) = block {
+            this.code_mut().click(block);
+            cx.notify();
+        }
+    });
     let label = |text: String, colour: theme::Color| {
         div()
-            .pl(ui(68.))
+            .pl(text_left())
             .font_family(theme::ui_font())
             .text_size(ui(13.))
             .text_color(rgb(colour))
@@ -592,14 +930,23 @@ fn code_row(
             })
             .child(
                 div()
-                    .w(ui(52.))
+                    .id("gutter")
+                    .flex()
                     .flex_none()
-                    .pr(ui(10.))
-                    .text_right()
-                    .text_color(rgb(theme::LINE_NUMBER))
-                    .child(number.to_string()),
+                    .cursor_default()
+                    .when(block.is_some(), |gutter| {
+                        gutter.cursor_pointer().on_click(act)
+                    })
+                    .child(
+                        div()
+                            .w(ui(52.))
+                            .pr(ui(10.))
+                            .text_right()
+                            .text_color(rgb(theme::LINE_NUMBER))
+                            .child(number.to_string()),
+                    )
+                    .child(bar(kind).h_full().mr(ui(12.))),
             )
-            .child(bar(kind).h_full().mr_3())
             .child(
                 div()
                     .flex_none()
@@ -612,11 +959,14 @@ fn code_row(
                     .flex_none()
                     .w(columns.width * (line.columns - content.columns.end) as f32),
             )
+            .children(overlays)
             .into_any_element()
         }
         Row::Removed { block } => {
             let lines = count(document.blocks[block].before.len, "line");
-            base.border_t_1()
+            base.cursor_pointer()
+                .on_click(act)
+                .border_t_1()
                 .border_color(theme::block(BlockKind::Removed))
                 .child(label(format!("{lines} removed here"), theme::REMOVED))
                 .into_any_element()
@@ -627,7 +977,9 @@ fn code_row(
                 1 => format!("Before, line {}", range.end()),
                 _ => format!("Before, lines {} to {}", range.start + 1, range.end()),
             };
-            base.bg(rgb(theme::OLD_HEADING))
+            base.cursor_pointer()
+                .on_click(act)
+                .bg(rgb(theme::OLD_HEADING))
                 .child(label(text, theme::OLD_TEXT))
                 .child(
                     div()
@@ -652,6 +1004,11 @@ fn function_heading(name: SharedString) -> AnyElement {
         .text_color(rgb(theme::MUTED))
         .child(name)
         .into_any_element()
+}
+
+/// Where text starts beside the line numbers and the edge.
+pub(crate) fn text_left() -> gpui::Pixels {
+    ui(52.) + px(4.) + ui(12.)
 }
 
 /// The coloured edge that marks a change.
@@ -687,11 +1044,11 @@ pub(crate) mod tests {
 
     /// The row at the top of the main listing, and the text of line `down`.
     fn visible(view: &VersoWindow, down: usize) -> String {
-        let offset = view.code.main.scroll.0.borrow().base_handle.offset().y;
+        let offset = view.code().main.scroll.0.borrow().base_handle.offset().y;
         let top = (-offset / line_height()).round() as usize;
-        match view.code.main.rows[top + down] {
+        match view.code().main.rows[top + down] {
             Row::Line { side, line, .. } => {
-                let document = view.code.document().unwrap();
+                let document = view.code().document().unwrap();
                 let line = &document.side(side).lines[line];
                 line.visible(&(0..100)).text.to_string()
             }
@@ -784,7 +1141,7 @@ pub(crate) mod tests {
         view.update(cx, |view, cx| view.set_mode(Mode::InPlace, cx));
         settle(cx);
         view.update(cx, |view, _| {
-            view.code.main.place_line(Side::After, 301, px(0.));
+            view.code().main.place_line(Side::After, 301, px(0.));
         });
         settle(cx);
         view.read_with(cx, |view, _| assert_eq!(visible(view, 0), "line 300"));

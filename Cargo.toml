@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 verso-core = { path = "crates/verso-core" }
+verso-edit = { path = "crates/verso-edit" }
 verso-git = { path = "crates/verso-git" }
 verso-review = { path = "crates/verso-review" }
 verso-syntax = { path = "crates/verso-syntax" }
@@ -29,6 +30,9 @@ opt-level = 1
 
 # These handle whole files, so they matter as much as the dependencies do.
 [profile.dev.package.verso-core]
+opt-level = 1
+
+[profile.dev.package.verso-edit]
 opt-level = 1
 
 [profile.dev.package.verso-git]

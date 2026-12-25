@@ -2,7 +2,9 @@
 //! all read from here.
 
 use crate::settings::Settings;
-use gpui::{Action, App, Global, KeyBinding, OperatingSystem, Unbind, Window};
+use gpui::{
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, OperatingSystem, Unbind, Window,
+};
 use gpui_component::kbd::Kbd;
 use std::sync::LazyLock;
 
@@ -16,6 +18,7 @@ pub struct Run(pub Command);
 pub enum Group {
     File,
     Edit,
+    Selection,
     View,
     Go,
 }
@@ -57,14 +60,30 @@ macro_rules! commands {
 commands! {
     File {
         OpenFolder "Open folder" "mod-o",
+        Save "Save" "mod-s",
+        SaveAll "Save all" "mod-alt-s",
         OpenSettings "Settings" "mod-,",
         OpenSettingsFile "Open settings file",
         CloseTab "Close tab" "mod-w",
         Quit "Quit" "mod-q",
     }
     Edit {
+        Undo "Undo" "mod-z",
+        Redo "Redo" "mod-shift-z",
+        Cut "Cut" "mod-x",
+        Copy "Copy" "mod-c",
+        Paste "Paste" "mod-v",
+        Find "Find" "mod-f",
+        Replace "Replace" "mod-h",
+        FindNext "Find next" "f3",
+        FindPrevious "Find previous" "shift-f3",
         CopyPath "Copy path",
         CopyFullPath "Copy full path",
+    }
+    Selection {
+        SelectAll "Select all" "mod-a",
+        SelectLine "Select line" "mod-l",
+        SelectWord "Select word" "mod-d",
     }
     View {
         SearchCommands "Search commands" "mod-shift-p",
@@ -86,6 +105,8 @@ commands! {
     }
     Go {
         GoToFile "Go to file" "mod-p",
+        NextTab "Next tab" "ctrl-tab",
+        PreviousTab "Previous tab" "ctrl-shift-tab",
         NextChange "Next change" "f7",
         PreviousChange "Previous change" "shift-f7",
     }
@@ -114,6 +135,23 @@ impl Command {
     pub fn from_id(id: &str) -> Option<Self> {
         let index = IDS.iter().position(|known| known == id)?;
         Some(Self::ALL[index])
+    }
+
+    /// Where the shortcut works. Text fields let keys through that they have no
+    /// use for, and those must not reach the code from there.
+    fn context(self) -> Option<&'static str> {
+        let text = matches!(
+            self,
+            Self::Undo
+                | Self::Redo
+                | Self::Cut
+                | Self::Copy
+                | Self::Paste
+                | Self::SelectAll
+                | Self::SelectLine
+                | Self::SelectWord
+        );
+        text.then_some("Code")
     }
 
     /// The current shortcut, as shown to the user.
@@ -146,17 +184,23 @@ pub fn expand(keys: &str) -> String {
 }
 
 /// The shortcuts put in force last time.
-struct Bound(Vec<String>);
+struct Bound(Vec<(String, Option<&'static str>)>);
 
 impl Global for Bound {}
 
 /// Puts the shortcuts from the settings in force instead of earlier ones.
 pub fn bind(settings: &Settings, cx: &mut App) {
     let earlier = cx.try_global::<Bound>().map_or(&[][..], |bound| &bound.0);
-    let unbind = |keys: &String| {
+    let load = |keys: &str, context: Option<&str>, action: Box<dyn Action>| {
+        let context = context.map(|context| {
+            let parsed = KeyBindingContextPredicate::parse(context);
+            parsed.expect("the names of contexts are valid").into()
+        });
+        KeyBinding::load(keys, action, context, false, None, cx).ok()
+    };
+    let unbind = |(keys, context): &(String, Option<&str>)| {
         // Only our commands: the keys may also mean something in a text field.
-        let action = Box::new(Unbind("verso::Run".into()));
-        KeyBinding::load(keys, action, None, false, None, cx).ok()
+        load(keys, *context, Box::new(Unbind("verso::Run".into())))
     };
     let mut bindings: Vec<_> = earlier.iter().filter_map(unbind).collect();
     let mut bound = Vec::new();
@@ -164,10 +208,9 @@ pub fn bind(settings: &Settings, cx: &mut App) {
         let Some(keys) = settings.shortcut(command) else {
             continue;
         };
-        let action = Box::new(Run(command));
-        if let Ok(binding) = KeyBinding::load(&keys, action, None, false, None, cx) {
+        if let Some(binding) = load(&keys, command.context(), Box::new(Run(command))) {
             bindings.push(binding);
-            bound.push(keys);
+            bound.push((keys, command.context()));
         }
     }
     cx.bind_keys(bindings);

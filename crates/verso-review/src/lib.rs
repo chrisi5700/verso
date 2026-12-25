@@ -7,7 +7,7 @@ mod blocks;
 mod inline;
 mod rows;
 
-pub use blocks::{Block, BlockKind, blocks, map_line};
+pub use blocks::{Block, BlockKind, blocks, compare, map_line, note_edit};
 pub use inline::{InlineChanges, inline_changes};
 pub use rows::{Row, View, row_of_block, rows};
 

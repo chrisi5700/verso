@@ -1,12 +1,13 @@
 //! The window: its state, its frame and the panels around the code.
 
-use crate::code::CodePane;
+use crate::code::{CodePane, Pane};
 use crate::command::{Command, Group, Run};
-use crate::document::Document;
+use crate::find::Find;
 use crate::palette::{Palette, PaletteEvent};
 use crate::project::{Base, ChangedFile, Snapshot};
 use crate::settings::{self, ThemeChoice};
 use crate::settings_page::SettingsPage;
+use crate::tabs::FileTab;
 use crate::theme::{self, rgb, ui};
 use crate::tree::TreeRow;
 use gpui::{
@@ -28,9 +29,6 @@ use verso_git::Repository;
 
 /// How often the repository is checked for changes made elsewhere.
 const REFRESH: Duration = Duration::from_secs(2);
-
-/// How long opening a file may take before the reader is told.
-const PATIENCE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -67,12 +65,22 @@ pub enum Mode {
 }
 
 pub struct VersoWindow {
-    repository: Arc<Repository>,
-    snapshot: Option<Snapshot>,
+    pub(crate) repository: Arc<Repository>,
+    pub(crate) snapshot: Option<Snapshot>,
     problem: Option<SharedString>,
     preferred_base: Option<Base>,
-    pub(crate) file: Option<ChangedFile>,
-    pub(crate) code: CodePane,
+    pub(crate) tabs: Vec<FileTab>,
+    pub(crate) current: usize,
+    /// The number given to the last tab.
+    pub(crate) last_id: usize,
+    /// Stands in while no file is open.
+    pub(crate) no_code: CodePane,
+    pub(crate) find: Option<Find>,
+    /// The pane in which the mouse is selecting text.
+    pub(crate) drag: Option<Pane>,
+    pub(crate) code_focus: FocusHandle,
+    /// Whether the code should have the focus when it is drawn next.
+    pub(crate) wants_focus: bool,
     panel: Files,
     /// How changes were last shown: as a list or a tree.
     changes_panel: Files,
@@ -89,11 +97,10 @@ pub struct VersoWindow {
     /// Folders the reader opened among all files, where they start closed.
     opened: HashSet<SharedString>,
     tree: Rc<Vec<TreeRow>>,
-    tab: Tab,
+    pub(crate) tab: Tab,
     layout: Layout,
     focus: FocusHandle,
     watching: Task<()>,
-    opening: [Task<()>; 2],
 }
 
 impl VersoWindow {
@@ -105,8 +112,14 @@ impl VersoWindow {
             snapshot: None,
             problem: None,
             preferred_base: None,
-            file: None,
-            code: CodePane::default(),
+            tabs: Vec::new(),
+            current: 0,
+            last_id: 0,
+            no_code: CodePane::default(),
+            find: None,
+            drag: None,
+            code_focus: cx.focus_handle(),
+            wants_focus: false,
             panel: Files::List,
             changes_panel: Files::List,
             sidebar: true,
@@ -122,13 +135,13 @@ impl VersoWindow {
             layout: Layout::Code,
             focus,
             watching: Task::ready(()),
-            opening: [Task::ready(()), Task::ready(())],
         };
+        Self::guard_closing(window, cx);
         cx.observe_self(Self::update_menus).detach();
         settings::observe(cx, window, |this, _, cx| this.use_settings(cx));
         cx.observe_window_appearance(window, |this, _, cx| {
             settings::apply(cx);
-            this.reopen(cx);
+            this.refresh_all(cx);
         })
         .detach();
         this.use_settings(cx);
@@ -138,8 +151,11 @@ impl VersoWindow {
 
     fn use_settings(&mut self, cx: &mut Context<Self>) {
         let settings = settings::get(cx).clone();
-        if self.code.mode() != settings.old_code {
-            self.code.set_mode(settings.old_code);
+        let panes = self.tabs.iter_mut().map(|tab| &mut tab.code);
+        for pane in panes.chain([&mut self.no_code]) {
+            if pane.mode() != settings.old_code {
+                pane.set_mode(settings.old_code);
+            }
         }
         if self.changes_panel != settings.changes {
             self.changes_panel = settings.changes;
@@ -151,20 +167,13 @@ impl VersoWindow {
         let colors = (settings.theme, settings.colors);
         if self.colors != colors {
             self.colors = colors;
-            self.reopen(cx);
+            self.refresh_all(cx);
         }
         cx.notify();
     }
 
-    /// Prepares the open file again, for example in new colours.
-    fn reopen(&mut self, cx: &mut Context<Self>) {
-        if let Some(file) = self.file.clone() {
-            self.open(file, cx);
-        }
-    }
-
     /// Reads the repository now and then regularly.
-    fn watch(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn watch(&mut self, cx: &mut Context<Self>) {
         let repository = self.repository.clone();
         let base = self.preferred_base;
         self.watching = cx.spawn(async move |this, cx| {
@@ -197,67 +206,26 @@ impl VersoWindow {
             return;
         }
         self.problem = None;
-        if self.snapshot.is_none() && snapshot.files.is_empty() {
+        let first = self.snapshot.is_none();
+        if first && snapshot.files.is_empty() {
             self.panel = Files::All;
         }
-        let open = self.file.as_ref();
-        let current = open
-            .and_then(|open| snapshot.file(&open.path))
-            .or_else(|| snapshot.files.first().cloned());
         // Files that match the commit change with it, for example when another
         // branch is checked out.
         let moved = self.snapshot.as_ref().map(|s| &s.head) != Some(&snapshot.head);
+        let start = snapshot.files.first().filter(|_| first).cloned();
         self.snapshot = Some(snapshot);
         self.arrange();
-        if moved || current != self.file {
-            match current {
-                Some(file) => self.open(file, cx),
-                None => {
-                    self.file = None;
-                    self.code.clear();
-                }
-            }
+        self.update_tabs(moved, cx);
+        if let Some(file) = start {
+            self.open(file, cx);
         }
-        cx.notify();
-    }
-
-    /// Shows a file. Reopening the same path keeps the reader's place.
-    pub(crate) fn open(&mut self, file: ChangedFile, cx: &mut Context<Self>) {
-        let same = self
-            .file
-            .as_ref()
-            .is_some_and(|open| open.path == file.path);
-        if !same {
-            self.code.clear();
-        }
-        self.file = Some(file.clone());
-        let repository = self.repository.clone();
-        let load = cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move { Document::load(&repository, &file) })
-                .await;
-            // Fails only if the window has closed.
-            let _ = this.update(cx, |this, cx| {
-                this.code.load(loaded, same);
-                cx.notify();
-            });
-        });
-        let patience = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PATIENCE).await;
-            let _ = this.update(cx, |this, cx| {
-                this.code.loading_is_slow();
-                cx.notify();
-            });
-        });
-        self.opening = [load, patience];
         cx.notify();
     }
 
     pub fn open_path(&mut self, path: &RepoPath, cx: &mut Context<Self>) {
         let file = self.snapshot.as_ref().and_then(|s| s.file(path));
         if let Some(file) = file {
-            self.tab = Tab::Code;
             self.open(file, cx);
         }
     }
@@ -306,18 +274,18 @@ impl VersoWindow {
     }
 
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        self.code.set_mode(mode);
+        self.code_mut().set_mode(mode);
         cx.notify();
     }
 
     pub fn toggle_old_code(&mut self, cx: &mut Context<Self>) {
-        self.code.toggle_old_code();
+        self.code_mut().toggle_old_code();
         cx.notify();
     }
 
     pub fn move_change(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.tab = Tab::Code;
-        self.code.move_change(forward);
+        self.code_mut().move_change(forward);
         cx.notify();
     }
 
@@ -326,18 +294,47 @@ impl VersoWindow {
         self.watch(cx);
     }
 
+    /// Whether the text of a file is on screen.
+    fn reads_code(&self) -> bool {
+        self.tab == Tab::Code && self.code().document().is_some()
+    }
+
     /// Whether a command would do anything now.
     pub fn can_run(&self, command: Command, cx: &App) -> bool {
         match command {
-            Command::NextChange | Command::PreviousChange => self.code.has_changes(),
+            Command::NextChange | Command::PreviousChange => self.code().has_changes(),
             Command::ToggleOldCode
             | Command::OldCodeBelow
             | Command::OldCodeInPlace
-            | Command::OldCodeUnfolded => self.code.can_compare(),
-            Command::CopyPath | Command::CopyFullPath => self.file.is_some(),
+            | Command::OldCodeUnfolded => self.code().can_compare(),
+            Command::CopyPath | Command::CopyFullPath => self.file().is_some(),
+            Command::Save => self.code().is_unsaved(),
+            Command::SaveAll => !self.unsaved().is_empty(),
+            Command::Undo | Command::Redo => {
+                self.reads_code() && {
+                    let buffer = self.code().document().map(|d| &d.after.buffer);
+                    buffer.is_some_and(|buffer| match command {
+                        Command::Undo => buffer.can_undo(),
+                        _ => buffer.can_redo(),
+                    })
+                }
+            }
+            Command::Cut | Command::Paste => self.reads_code() && self.code().can_edit(),
+            Command::Copy
+            | Command::Find
+            | Command::SelectAll
+            | Command::SelectLine
+            | Command::SelectWord => self.reads_code(),
+            Command::Replace => self.reads_code() && self.code().can_edit(),
+            Command::FindNext | Command::FindPrevious => !self.code().matches.is_empty(),
+            Command::NextTab | Command::PreviousTab => self.tabs.len() > 1,
             Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
             Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
-            Command::CloseTab => self.tab == Tab::Settings,
+            Command::CloseTab => match self.tab {
+                Tab::Code => !self.tabs.is_empty(),
+                Tab::Status => false,
+                Tab::Settings => true,
+            },
             Command::OpenSettingsFile => settings::path(cx).is_some(),
             Command::OpenFolder
             | Command::OpenSettings
@@ -364,9 +361,9 @@ impl VersoWindow {
             Command::LayoutAgent => self.layout == Layout::Agent,
             Command::ChangesAsList => self.changes_panel == Files::List,
             Command::ChangesAsTree => self.changes_panel == Files::Tree,
-            Command::OldCodeBelow => self.code.mode() == Mode::Below,
-            Command::OldCodeInPlace => self.code.mode() == Mode::InPlace,
-            Command::OldCodeUnfolded => self.code.mode() == Mode::Unfolded,
+            Command::OldCodeBelow => self.code().mode() == Mode::Below,
+            Command::OldCodeInPlace => self.code().mode() == Mode::InPlace,
+            Command::OldCodeUnfolded => self.code().mode() == Mode::Unfolded,
             Command::CompareWithLastCommit => base == Some(Base::LastCommit),
             Command::CompareWithMain => base == Some(Base::MainBranch),
             _ => false,
@@ -379,7 +376,32 @@ impl VersoWindow {
         }
         match command {
             Command::OpenFolder => self.choose_folder(window, cx),
-            Command::Quit => cx.quit(),
+            Command::Quit => {
+                let unsaved = self.unsaved();
+                self.after_saving(unsaved, window, cx, |_, _, cx| cx.quit());
+            }
+            Command::Save => self.save_current(window, cx),
+            Command::SaveAll => {
+                let unsaved = self.unsaved();
+                self.save(&unsaved, window, cx);
+            }
+            Command::Undo
+            | Command::Redo
+            | Command::Cut
+            | Command::Copy
+            | Command::Paste
+            | Command::SelectAll
+            | Command::SelectLine
+            | Command::SelectWord => self.run_on_text(command, window, cx),
+            Command::Find => self.open_find(false, window, cx),
+            Command::Replace => self.open_find(true, window, cx),
+            Command::FindNext => self.find_next(true, window, cx),
+            Command::FindPrevious => self.find_next(false, window, cx),
+            Command::NextTab => self.turn_tab(1, cx),
+            Command::PreviousTab => self.turn_tab(self.tabs.len() - 1, cx),
+            Command::CloseTab if self.tab == Tab::Code => {
+                self.close_tab(self.current, window, cx);
+            }
             Command::OpenSettings => {
                 self.settings
                     .get_or_insert_with(|| cx.new(|cx| SettingsPage::new(window, cx)));
@@ -388,7 +410,7 @@ impl VersoWindow {
             Command::OpenSettingsFile => self.open_settings_file(window, cx),
             Command::CloseTab => {
                 self.settings = None;
-                self.focus.focus(window, cx);
+                self.focus_code();
                 self.set_tab(Tab::Code, cx);
             }
             Command::CopyPath => self.copy_path(false, cx),
@@ -426,6 +448,14 @@ impl VersoWindow {
         }
     }
 
+    fn turn_tab(&mut self, by: usize, cx: &mut Context<Self>) {
+        self.current = (self.current + by) % self.tabs.len();
+        self.tab = Tab::Code;
+        self.focus_code();
+        self.search_again(cx);
+        cx.notify();
+    }
+
     /// Rebuilds the menus if a command became available, unavailable, on or off.
     fn update_menus(&mut self, cx: &mut Context<Self>) {
         let state = Command::ALL
@@ -436,7 +466,14 @@ impl VersoWindow {
             return;
         }
         let menus = || {
-            [Group::File, Group::Edit, Group::View, Group::Go].map(|group| {
+            [
+                Group::File,
+                Group::Edit,
+                Group::Selection,
+                Group::View,
+                Group::Go,
+            ]
+            .map(|group| {
                 let commands = Command::ALL.iter().zip(&state);
                 let items = commands.filter(|(command, _)| command.group() == group);
                 let items = items.map(|(&command, &(available, on))| {
@@ -468,6 +505,7 @@ impl VersoWindow {
         let events = cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
             this.palette = None;
             this.focus.focus(window, cx);
+            this.focus_code();
             match event {
                 PaletteEvent::Run(command) => this.run(*command, window, cx),
                 PaletteEvent::Open(path) => this.open_path(path, cx),
@@ -476,6 +514,7 @@ impl VersoWindow {
             cx.notify();
         });
         self.palette = Some((palette, events));
+        self.wants_focus = false;
         cx.notify();
     }
 
@@ -500,7 +539,7 @@ impl VersoWindow {
     }
 
     fn copy_path(&self, full: bool, cx: &mut Context<Self>) {
-        let Some(file) = &self.file else {
+        let Some(file) = self.file() else {
             return;
         };
         let text = match file.path.to_path() {
@@ -533,7 +572,12 @@ impl VersoWindow {
             };
             // Fails only if the window has closed.
             let _ = this.update_in(cx, |this, window, cx| match repository {
-                Ok(repository) => this.switch_to(repository, window, cx),
+                Ok(repository) => {
+                    let unsaved = this.unsaved();
+                    this.after_saving(unsaved, window, cx, |this, window, cx| {
+                        this.switch_to(repository, window, cx);
+                    });
+                }
                 Err(error) => {
                     warn("This folder could not be opened", &error, window, cx);
                 }
@@ -549,9 +593,9 @@ impl VersoWindow {
         self.snapshot = None;
         self.problem = None;
         self.preferred_base = None;
-        self.file = None;
-        self.opening = [Task::ready(()), Task::ready(())];
-        self.code.clear();
+        self.tabs.clear();
+        self.current = 0;
+        self.find = None;
         self.panel = self.changes_panel;
         self.closed.clear();
         self.opened.clear();
@@ -633,7 +677,7 @@ impl VersoWindow {
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
         let file = &self.files()[index];
-        let open = self.file.as_ref().is_some_and(|f| f.path == file.path);
+        let open = self.file().is_some_and(|f| f.path == file.path);
         let (name, directory) = file.name_and_directory();
         let ambiguous = names[&name] > 1 && !directory.is_empty();
         let target = file.clone();
@@ -658,9 +702,11 @@ impl VersoWindow {
                     })),
             )
             .child(line_count(file))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.tab = Tab::Code;
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.open(target.clone(), cx);
+                if event.click_count() > 1 {
+                    this.keep_tab();
+                }
             }))
     }
 
@@ -693,14 +739,19 @@ impl VersoWindow {
                 path,
                 change,
             } => {
-                let open = self.file.as_ref().is_some_and(|file| file.path == *path);
+                let open = self.file().is_some_and(|file| file.path == *path);
                 let target = path.clone();
                 let change = change.and_then(|index| self.files().get(index));
                 list_row(("tree", index), open)
                     .pl(indent(*depth) + ui(18.))
                     .child(ellipsis(name.clone()))
                     .children(change.map(line_count))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_path(&target, cx)))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        this.open_path(&target, cx);
+                        if event.click_count() > 1 {
+                            this.keep_tab();
+                        }
+                    }))
             }
         }
     }
@@ -770,69 +821,72 @@ impl VersoWindow {
                 .min_h_0()
                 .py_1(),
             )
-            .children(self.code.change_list(cx))
+            .children(self.code().change_list(cx))
     }
 
-    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = match &self.file {
-            Some(file) => file.name_and_directory().0,
-            None => "No file".into(),
-        };
-        let tab = |label: SharedString, value: Tab, cx: &mut Context<Self>| {
-            let on = self.tab == value;
-            div()
-                .id(ElementId::Name(label.clone()))
-                .h_full()
-                .px(ui(14.))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .border_r_1()
-                .border_color(rgb(theme::BORDER))
-                .text_color(rgb(if on { theme::TEXT } else { theme::MUTED }))
-                .when(on, |tab| {
-                    tab.bg(rgb(theme::EDITOR)).child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .w_full()
-                            .h(ui(2.))
-                            .bg(rgb(theme::ACCENT)),
-                    )
-                })
-                .relative()
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_tab(value, cx)))
-        };
-        let settings = self.settings.is_some().then(|| {
-            let close = div()
-                .id("close")
-                .ml_2()
-                .px_1()
-                .rounded(px(3.))
-                .hover(|style| style.bg(rgb(theme::PRESSED)))
-                .child("\u{d7}");
-            let close = hint(close, Command::CloseTab).on_click(cx.listener(|this, _, w, cx| {
+    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut tabs = Vec::new();
+        for (index, open) in self.tabs.iter().enumerate() {
+            let on = self.tab == Tab::Code && self.current == index;
+            let id = ElementId::NamedInteger("file".into(), index as u64);
+            let mark = if open.code.is_unsaved() {
+                "\u{25cf}"
+            } else {
+                "\u{d7}"
+            };
+            let close = cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.close_tab(index, window, cx);
+            });
+            let tab = tab(id, open.file.name_and_directory().0.into(), on)
+                .when(!open.kept, |tab| tab.italic())
+                .child(close_button(mark).on_click(close))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.current = index;
+                    if event.click_count() > 1 {
+                        this.keep_tab();
+                    }
+                    this.focus_code();
+                    this.search_again(cx);
+                    this.set_tab(Tab::Code, cx);
+                }));
+            tabs.push(tab);
+        }
+        let status = tab(
+            "status".into(),
+            "Git status".into(),
+            self.tab == Tab::Status,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Status, cx)));
+        tabs.push(status);
+        if self.settings.is_some() {
+            let close = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.tab = Tab::Settings;
-                this.run(Command::CloseTab, w, cx);
-            }));
-            tab("Settings".into(), Tab::Settings, cx).child(close)
-        });
+                this.run(Command::CloseTab, window, cx);
+            });
+            let settings = tab(
+                "settings".into(),
+                "Settings".into(),
+                self.tab == Tab::Settings,
+            )
+            .child(close_button("\u{d7}").on_click(close))
+            .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Settings, cx)));
+            tabs.push(settings);
+        }
         div()
+            .id("tabs")
             .h(ui(32.))
             .flex_none()
             .flex()
+            .overflow_x_scroll()
             .bg(rgb(theme::PANEL))
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .child(tab(name.into(), Tab::Code, cx))
-            .child(tab("Git status".into(), Tab::Status, cx))
-            .children(settings)
+            .children(tabs)
     }
 
-    fn main_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn main_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let (Tab::Settings, Some(settings)) = (self.tab, &self.settings) {
             return settings.clone().into_any_element();
         }
@@ -842,17 +896,24 @@ impl VersoWindow {
         match (&self.snapshot, self.tab) {
             (None, _) => notice("Reading the repository").into_any_element(),
             (Some(snapshot), tab)
-                if snapshot.files.is_empty() && (tab == Tab::Status || self.file.is_none()) =>
+                if snapshot.files.is_empty() && (tab == Tab::Status || self.tabs.is_empty()) =>
             {
                 notice("Nothing has changed").into_any_element()
             }
             (_, Tab::Status) => self.status_table(cx).into_any_element(),
-            (_, Tab::Code | Tab::Settings) => self.code.render(window, cx),
+            _ if self.tabs.is_empty() => notice("No file is open").into_any_element(),
+            (_, Tab::Code | Tab::Settings) => {
+                if std::mem::take(&mut self.wants_focus) {
+                    self.code_focus.focus(window, cx);
+                }
+                let find = self.find_bar(cx);
+                self.code().render(&self.code_focus, find, window, cx)
+            }
         }
     }
 
     fn status_bar(&self) -> impl IntoElement {
-        let path = self.file.as_ref().map(|file| file.path.to_string());
+        let path = self.file().map(|file| file.path.to_string());
         div()
             .h(ui(24.))
             .flex_none()
@@ -912,7 +973,7 @@ impl Render for VersoWindow {
                                 .flex()
                                 .flex_col()
                                 .bg(rgb(theme::EDITOR))
-                                .child(self.tabs(cx))
+                                .child(self.tab_strip(cx))
                                 .child(self.main_pane(window, cx)),
                         )
                     })
@@ -944,7 +1005,7 @@ impl Render for VersoWindow {
     }
 }
 
-fn warn(title: &str, detail: &str, window: &mut Window, cx: &mut App) {
+pub(crate) fn warn(title: &str, detail: &str, window: &mut Window, cx: &mut App) {
     // There is only one answer, so it does not need to be waited for.
     drop(window.prompt(PromptLevel::Warning, title, Some(detail), &["OK"], cx));
 }
@@ -952,6 +1013,44 @@ fn warn(title: &str, detail: &str, window: &mut Window, cx: &mut App) {
 pub(crate) fn title(repository: &Repository) -> String {
     let name = repository.root().file_name().unwrap_or_default();
     format!("{} - Verso", name.to_string_lossy())
+}
+
+fn tab(id: ElementId, label: SharedString, on: bool) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h_full()
+        .flex_none()
+        .px(ui(14.))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .border_r_1()
+        .border_color(rgb(theme::BORDER))
+        .text_color(rgb(if on { theme::TEXT } else { theme::MUTED }))
+        .when(on, |tab| {
+            tab.bg(rgb(theme::EDITOR)).child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w_full()
+                    .h(ui(2.))
+                    .bg(rgb(theme::ACCENT)),
+            )
+        })
+        .relative()
+        .child(label)
+}
+
+fn close_button(mark: &'static str) -> Stateful<gpui::Div> {
+    let button = div()
+        .id("close")
+        .ml_2()
+        .px_1()
+        .rounded(px(3.))
+        .hover(|style| style.bg(rgb(theme::PRESSED)))
+        .child(mark);
+    hint(button, Command::CloseTab)
 }
 
 /// Names a button's command and its shortcut when the mouse rests on it.
@@ -1087,7 +1186,7 @@ mod tests {
         std::fs::create_dir(directory.path().join("src")).unwrap();
         std::fs::write(directory.path().join("src/other.rs"), "fn other() {}\n").unwrap();
         let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
-        let opened = |view: &VersoWindow| view.file.as_ref().unwrap().path.to_string();
+        let opened = |view: &VersoWindow| view.file().unwrap().path.to_string();
         let refresh = |cx: &mut VisualTestContext| {
             cx.executor().advance_clock(REFRESH);
             settle(cx);
@@ -1121,7 +1220,7 @@ mod tests {
         let (view, cx) = open(directory.path(), ["same\n", "same\n"], cx);
         view.update(cx, |view, cx| {
             assert_eq!(view.panel, Files::All);
-            assert!(view.file.is_none());
+            assert!(view.file().is_none());
             view.open_path(&RepoPath::new("a.txt"), cx);
         });
         settle(cx);
@@ -1132,7 +1231,7 @@ mod tests {
             view.set_mode(Mode::Unfolded, cx);
         });
         settle(cx);
-        view.read_with(cx, |view, _| assert!(view.file.is_some()));
+        view.read_with(cx, |view, _| assert!(view.file().is_some()));
     }
 
     #[gpui::test]
@@ -1148,7 +1247,7 @@ mod tests {
         settle(cx);
         view.read_with(cx, |view, _| {
             assert!(view.palette.is_none());
-            assert_eq!(view.file.as_ref().unwrap().path.to_string(), "other.rs");
+            assert_eq!(view.file().unwrap().path.to_string(), "other.rs");
         });
 
         cx.simulate_keystrokes("ctrl-shift-p");
@@ -1191,7 +1290,7 @@ mod tests {
             settings::set(None, "old-code", Some("unfolded".into()), cx);
         });
         settle(cx);
-        view.read_with(cx, |view, _| assert_eq!(view.code.mode(), Mode::Unfolded));
+        view.read_with(cx, |view, _| assert_eq!(view.code().mode(), Mode::Unfolded));
 
         // The old shortcut stops working, and the new one starts.
         assert_eq!(go_to_file(cx).as_deref(), Some("Ctrl+J"));

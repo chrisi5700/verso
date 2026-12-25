@@ -6978,10 +6978,12 @@ dependencies = [
  "gpui_renderer_wgpu",
  "image",
  "nucleo-matcher",
+ "regex",
  "tempfile",
  "toml_edit 0.25.22+spec-1.1.0",
  "unicode-width",
  "verso-core",
+ "verso-edit",
  "verso-git",
  "verso-review",
  "verso-syntax",
@@ -6990,6 +6992,13 @@ dependencies = [
 [[package]]
 name = "verso-core"
 version = "0.1.0"
+
+[[package]]
+name = "verso-edit"
+version = "0.1.0"
+dependencies = [
+ "unicode-segmentation",
+]
 
 [[package]]
 name = "verso-git"

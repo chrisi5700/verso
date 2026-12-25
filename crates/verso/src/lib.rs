@@ -3,11 +3,14 @@
 mod code;
 mod command;
 mod document;
+mod edit;
+mod find;
 mod palette;
 mod project;
 mod settings;
 mod settings_page;
 mod status;
+mod tabs;
 mod theme;
 mod tree;
 mod window;
@@ -72,4 +75,5 @@ pub fn init(settings: Option<PathBuf>, cx: &mut App) {
     gpui_component::init(cx);
     settings::init(settings, cx);
     palette::bind_keys(cx);
+    edit::bind_keys(cx);
 }
