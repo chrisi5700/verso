@@ -6,6 +6,7 @@ use verso_syntax::Token;
 
 pub const UI_FONT: &str = "Inter";
 pub const CODE_FONT: &str = "JetBrains Mono";
+pub const CODE_SIZE: Pixels = px(14.);
 pub const LINE_HEIGHT: Pixels = px(21.);
 
 pub const CHROME: u32 = 0x2a2c31;

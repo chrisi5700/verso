@@ -5740,6 +5740,7 @@ dependencies = [
  "gpui_renderer_wgpu",
  "image",
  "tempfile",
+ "unicode-width",
  "verso-core",
  "verso-git",
  "verso-review",

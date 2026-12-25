@@ -14,8 +14,9 @@ pub struct InlineChanges {
 /// Finds the tokens that changed, or `None` if the texts have too little in
 /// common for that to help a reader.
 pub fn inline_changes(before: &str, after: &str) -> Option<InlineChanges> {
-    let (old, new) = (tokens(before), tokens(after));
-    if old.is_empty() || new.is_empty() || old.len() + new.len() > MAX_TOKENS {
+    let old = tokens(before, MAX_TOKENS)?;
+    let new = tokens(after, MAX_TOKENS - old.len())?;
+    if old.is_empty() || new.is_empty() {
         return None;
     }
     let old_text: Vec<&str> = old.iter().map(|range| &before[range.clone()]).collect();
@@ -52,21 +53,24 @@ fn is_blank(text: &str, range: Range<usize>) -> bool {
     text[range].bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
-/// Splits text into words and single symbols, leaving out white space.
-fn tokens(text: &str) -> Vec<Range<usize>> {
+/// Splits text into words and single symbols, leaving out white space. Gives
+/// up as soon as there are more than `limit`, as the text may be huge.
+fn tokens(text: &str, limit: usize) -> Option<Vec<Range<usize>>> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut tokens: Vec<Range<usize>> = Vec::new();
     let mut in_word = false;
     for (at, c) in text.char_indices() {
         let end = at + c.len_utf8();
+        let full = tokens.len() == limit;
         match tokens.last_mut() {
             Some(last) if in_word && is_word(c) => last.end = end,
             _ if c.is_whitespace() => {}
+            _ if full => return None,
             _ => tokens.push(at..end),
         }
         in_word = is_word(c);
     }
-    tokens
+    Some(tokens)
 }
 
 #[cfg(test)]
@@ -98,6 +102,16 @@ mod tests {
     fn reindenting_changes_no_tokens() {
         let changes = inline_changes("a();\nb();", "  a();\n  b();");
         assert_eq!(changes, Some(InlineChanges::default()));
+    }
+
+    #[test]
+    fn huge_changes_are_left_unmarked() {
+        let text = |count| "a ".repeat(count);
+        assert!(inline_changes(&text(MAX_TOKENS / 2), &text(MAX_TOKENS / 2)).is_some());
+        assert_eq!(
+            inline_changes(&text(MAX_TOKENS / 2), &text(MAX_TOKENS / 2 + 1)),
+            None
+        );
     }
 
     #[test]

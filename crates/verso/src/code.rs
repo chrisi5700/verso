@@ -6,9 +6,9 @@ use crate::window::{
     Mode, VersoWindow, count, ellipsis, list_row, muted, notice, panel_heading, segment, segments,
 };
 use gpui::{
-    AnyElement, Context, FontWeight, IntoElement, ListHorizontalSizingBehavior, ScrollStrategy,
-    SharedString, StyledText, UniformListScrollHandle, div, point, prelude::*, px, rgb,
-    uniform_list,
+    AnyElement, App, Context, FontWeight, IntoElement, ListHorizontalSizingBehavior,
+    ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window, div, font, point,
+    prelude::*, px, rgb, uniform_list,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -30,7 +30,11 @@ pub(crate) struct CodePane {
 }
 
 enum Content {
-    Loading,
+    /// Opening a file. The reader is told only if it takes a while, because a
+    /// message that flashes past is a distraction.
+    Loading {
+        slow: bool,
+    },
     Problem(SharedString),
     Ready(Rc<Document>),
 }
@@ -44,10 +48,16 @@ struct Listing {
     scroll: UniformListScrollHandle,
 }
 
+struct Columns {
+    visible: std::ops::Range<usize>,
+    /// The width of one column.
+    width: gpui::Pixels,
+}
+
 impl Default for CodePane {
     fn default() -> Self {
         Self {
-            content: Content::Loading,
+            content: Content::Loading { slow: false },
             mode: Mode::Below,
             swapped: false,
             unfolded: BTreeSet::new(),
@@ -63,11 +73,27 @@ impl Listing {
         let (before, after) = (document.before.lines.len(), document.after.lines.len());
         self.rows = Rc::new(rows(&document.blocks, before, after, view));
         let width = |row: &Row| match *row {
-            Row::Line { side, line, .. } => document.side(side).lines[line].text.len(),
+            Row::Line { side, line, .. } => document.side(side).lines[line].columns,
             Row::Removed { .. } | Row::Heading { .. } => 0,
         };
         let widest = self.rows.iter().enumerate().max_by_key(|(_, r)| width(r));
         self.widest = widest.map_or(0, |(index, _)| index);
+    }
+
+    /// The columns that may be on screen, with some to spare.
+    fn visible_columns(&self, window: &Window, cx: &App) -> Columns {
+        let text = cx.text_system();
+        let font = text.resolve_font(&font(theme::CODE_FONT));
+        let width = text
+            .ch_advance(font, theme::CODE_SIZE)
+            .unwrap_or(theme::CODE_SIZE);
+        let left = -self.scroll.0.borrow().base_handle.offset().x;
+        let right = left + window.viewport_size().width;
+        let column = |x: gpui::Pixels| (x / width).max(0.) as usize;
+        Columns {
+            visible: column(left).saturating_sub(20)..column(right),
+            width,
+        }
     }
 
     fn reveal(&self, blocks: &[Block], block: usize, lead: usize) {
@@ -126,6 +152,12 @@ impl CodePane {
             mode: self.mode,
             ..Self::default()
         };
+    }
+
+    pub fn loading_is_slow(&mut self) {
+        if let Content::Loading { slow } = &mut self.content {
+            *slow = true;
+        }
     }
 
     /// Shows a file. `same` means it is a newer version of the one on screen.
@@ -326,9 +358,12 @@ impl CodePane {
             .into_any_element()
     }
 
-    pub fn render(&self, cx: &mut Context<VersoWindow>) -> AnyElement {
+    pub fn render(&self, window: &Window, cx: &mut Context<VersoWindow>) -> AnyElement {
         let document = match &self.content {
-            Content::Loading => return notice("Opening the file").into_any_element(),
+            Content::Loading { slow } => {
+                let message = if *slow { "Opening the file" } else { "" };
+                return notice(message).into_any_element();
+            }
             Content::Problem(problem) => return notice(problem.clone()).into_any_element(),
             Content::Ready(document) => document,
         };
@@ -339,11 +374,14 @@ impl CodePane {
             .flex()
             .flex_col()
             .child(self.controls(document, both, cx))
-            .child(self.listing("code", &self.main, document, cx).flex_1())
+            .child(
+                self.listing("code", &self.main, document, window, cx)
+                    .flex_1(),
+            )
             .children(self.summary(document))
             .when(both && self.mode == Mode::Below, |pane| {
                 pane.child(
-                    self.listing("old-code", &self.old, document, cx)
+                    self.listing("old-code", &self.old, document, window, cx)
                         .flex_none()
                         .h(gpui::relative(0.3)),
                 )
@@ -454,11 +492,13 @@ impl CodePane {
         id: &'static str,
         listing: &Listing,
         document: &Rc<Document>,
+        window: &Window,
         cx: &mut Context<VersoWindow>,
     ) -> gpui::Div {
         let document = document.clone();
         let rows = listing.rows.clone();
         let current = self.current;
+        let columns = listing.visible_columns(window, cx);
         let old = matches!(
             listing.rows.first(),
             Some(Row::Line {
@@ -471,7 +511,7 @@ impl CodePane {
             rows.len(),
             cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
                 range
-                    .map(|index| code_row(&document, rows[index], index, current, cx))
+                    .map(|index| code_row(&document, rows[index], index, current, &columns, cx))
                     .collect()
             }),
         )
@@ -484,7 +524,7 @@ impl CodePane {
             .w_full()
             .bg(rgb(if old { theme::OLD_CODE } else { theme::EDITOR }))
             .font_family(theme::CODE_FONT)
-            .text_size(px(14.))
+            .text_size(theme::CODE_SIZE)
             .line_height(LINE_HEIGHT)
             .child(list)
     }
@@ -495,6 +535,7 @@ fn code_row(
     row: Row,
     index: usize,
     current: usize,
+    columns: &Columns,
     cx: &mut Context<VersoWindow>,
 ) -> AnyElement {
     let block = match row {
@@ -528,7 +569,9 @@ fn code_row(
     };
     match row {
         Row::Line { side, line, .. } => {
-            let content = &document.side(side).lines[line];
+            let number = line + 1;
+            let line = &document.side(side).lines[line];
+            let content = line.visible(&columns.visible);
             let unfolded = side == Side::Before && block.is_some();
             base.when(unfolded && block != Some(current), |row| {
                 row.bg(rgb(theme::OLD_CODE))
@@ -540,14 +583,20 @@ fn code_row(
                     .pr(px(10.))
                     .text_right()
                     .text_color(rgb(theme::LINE_NUMBER))
-                    .child((line + 1).to_string()),
+                    .child(number.to_string()),
             )
             .child(bar(kind).h_full().mr_3())
             .child(
-                div().flex_none().pr_4().child(
-                    StyledText::new(content.text.clone())
-                        .with_highlights(content.styles.iter().cloned()),
-                ),
+                div()
+                    .flex_none()
+                    .pr_4()
+                    .pl(columns.width * content.columns.start as f32)
+                    .child(StyledText::new(content.text).with_highlights(content.styles)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(columns.width * (line.columns - content.columns.end) as f32),
             )
             .into_any_element()
         }
@@ -629,7 +678,8 @@ mod tests {
         match view.code.main.rows[top + down] {
             Row::Line { side, line, .. } => {
                 let document = view.code.document().unwrap();
-                document.side(side).lines[line].text.to_string()
+                let line = &document.side(side).lines[line];
+                line.visible(&(0..100)).text.to_string()
             }
             row => format!("{row:?}"),
         }

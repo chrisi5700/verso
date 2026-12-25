@@ -15,6 +15,7 @@ verso-review = { path = "crates/verso-review" }
 verso-syntax = { path = "crates/verso-syntax" }
 tempfile = "3"
 thiserror = "2"
+unicode-width = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -24,4 +25,17 @@ all = { level = "warn", priority = -1 }
 
 # Text shaping and layout are too slow to use without optimization.
 [profile.dev.package."*"]
+opt-level = 1
+
+# These handle whole files, so they matter as much as the dependencies do.
+[profile.dev.package.verso-core]
+opt-level = 1
+
+[profile.dev.package.verso-git]
+opt-level = 1
+
+[profile.dev.package.verso-review]
+opt-level = 1
+
+[profile.dev.package.verso-syntax]
 opt-level = 1

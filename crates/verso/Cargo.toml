@@ -14,6 +14,7 @@ verso-core.workspace = true
 verso-git.workspace = true
 verso-review.workspace = true
 verso-syntax.workspace = true
+unicode-width.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }

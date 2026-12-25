@@ -4,6 +4,7 @@
 use crate::project::ChangedFile;
 use gpui::{HighlightStyle, SharedString, rgb};
 use std::ops::Range;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use verso_core::LineIndex;
 use verso_git::{FileVersion, Repository};
 use verso_review::{Block, BlockKind, Side, inline_changes};
@@ -14,6 +15,11 @@ use crate::theme;
 /// Larger files are not shown, because preparing them takes too long.
 const MAX_BYTES: usize = 16 << 20;
 const TAB: &str = "    ";
+/// Longer lines are drawn in pieces of this many characters. Generated files
+/// can have megabytes on one line, which would take seconds to draw whole.
+const PIECE: usize = 256;
+/// Longer than any list is wide.
+const MAX_SUMMARY: usize = 200;
 
 pub struct Document {
     pub before: Text,
@@ -35,9 +41,24 @@ pub struct Text {
     pub lines: Vec<Line>,
 }
 
+type Styles = Vec<(Range<usize>, HighlightStyle)>;
+
 pub struct Line {
+    text: SharedString,
+    styles: Styles,
+    /// Where each piece of a long line starts, as a byte and a column. Empty
+    /// for other lines.
+    pieces: Vec<(usize, usize)>,
+    /// The width of the line.
+    pub columns: usize,
+}
+
+/// The part of a line that is on screen.
+pub struct Visible {
     pub text: SharedString,
-    pub styles: Vec<(Range<usize>, HighlightStyle)>,
+    pub styles: Styles,
+    /// The columns the text covers. It may reach beyond those asked for.
+    pub columns: Range<usize>,
 }
 
 impl Document {
@@ -129,7 +150,10 @@ impl Source {
         let function = self.syntax.function_at(bytes.start + indent);
         Change {
             function: function.map(|function| function.name.clone().into()),
-            summary: summary.unwrap_or("Blank lines").to_owned().into(),
+            summary: match summary {
+                Some(line) => line.chars().take(MAX_SUMMARY).collect::<String>().into(),
+                None => "Blank lines".into(),
+            },
         }
     }
 
@@ -181,12 +205,9 @@ impl Source {
 
 impl Line {
     /// Replaces tabs with spaces, moving the styles to match.
-    fn new(text: &str, mut styles: Vec<(Range<usize>, HighlightStyle)>) -> Self {
+    fn new(text: &str, mut styles: Styles) -> Self {
         if !text.contains('\t') {
-            return Self {
-                text: text.to_owned().into(),
-                styles,
-            };
+            return Self::without_tabs(text.to_owned(), styles);
         }
         let moved = |at: usize| {
             let tabs = text.as_bytes()[..at].iter().filter(|&&b| b == b'\t');
@@ -195,9 +216,61 @@ impl Line {
         for (range, _) in &mut styles {
             *range = moved(range.start)..moved(range.end);
         }
+        Self::without_tabs(text.replace('\t', TAB), styles)
+    }
+
+    fn without_tabs(text: String, styles: Styles) -> Self {
+        let mut pieces = Vec::new();
+        let mut columns = 0;
+        if text.len() <= PIECE {
+            columns = text.width();
+        } else if text.is_ascii() {
+            // Much faster than looking at every character.
+            columns = text.len();
+            pieces.extend((0..columns).step_by(PIECE).map(|at| (at, at)));
+        } else {
+            for (index, (at, c)) in text.char_indices().enumerate() {
+                if index % PIECE == 0 {
+                    pieces.push((at, columns));
+                }
+                columns += c.width().unwrap_or(0);
+            }
+        }
         Self {
-            text: text.replace('\t', TAB).into(),
+            text: text.into(),
             styles,
+            pieces,
+            columns,
+        }
+    }
+
+    /// The part of the line that covers `columns`.
+    pub fn visible(&self, columns: &Range<usize>) -> Visible {
+        let after = |column| self.pieces.partition_point(|piece| piece.1 <= column);
+        let first = after(columns.start).saturating_sub(1);
+        let (start, left) = self.pieces.get(first).copied().unwrap_or_default();
+        let whole = (self.text.len(), self.columns);
+        let next = self.pieces.get(after(columns.end).max(first + 1));
+        let (end, right) = next.copied().unwrap_or(whole);
+        if start == 0 && end == self.text.len() {
+            return Visible {
+                text: self.text.clone(),
+                styles: self.styles.clone(),
+                columns: 0..self.columns,
+            };
+        }
+        let skipped = self.styles.partition_point(|(range, _)| range.end <= start);
+        let styles = self.styles[skipped..]
+            .iter()
+            .take_while(|(range, _)| range.start < end)
+            .map(|(range, style)| {
+                let range = range.start.max(start) - start..range.end.min(end) - start;
+                (range, *style)
+            });
+        Visible {
+            text: self.text[start..end].to_owned().into(),
+            styles: styles.collect(),
+            columns: left..right,
         }
     }
 }
@@ -241,6 +314,31 @@ mod tests {
             pieces(&styled),
             [vec!["*let", "* ñ"], vec!["/* a"], vec![" b */"]]
         );
+    }
+
+    #[test]
+    fn long_lines_are_cut_to_what_is_visible() {
+        let text = "é世".repeat(2000);
+        let style = HighlightStyle::default();
+        let marked = text.find('世').unwrap()..text.len();
+        let line = Line::new(&text, vec![(marked, style)]);
+        assert_eq!(line.columns, 6000);
+
+        for (asked, covered) in [
+            (0..100, 0..384),
+            (383..384, 0..768),
+            (1000..1200, 768..1536),
+            (5900..9000, 5760..6000),
+            (9000..9100, 5760..6000),
+        ] {
+            let part = line.visible(&asked);
+            assert_eq!(part.columns, covered);
+            assert_eq!(part.text.width(), covered.len());
+            let start = if covered.start == 0 { "é".len() } else { 0 };
+            assert_eq!(part.styles, [(start..part.text.len(), style)]);
+        }
+        let short = Line::new("ab", Vec::new()).visible(&(500..600));
+        assert_eq!((short.text.as_ref(), short.columns), ("ab", 0..2));
     }
 
     #[test]

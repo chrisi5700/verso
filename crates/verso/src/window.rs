@@ -18,6 +18,9 @@ use verso_git::Repository;
 /// How often the repository is checked for changes made elsewhere.
 const REFRESH: Duration = Duration::from_secs(2);
 
+/// How long opening a file may take before the reader is told.
+const PATIENCE: Duration = Duration::from_millis(200);
+
 actions!(verso, [NextChange, PreviousChange, ToggleOldCode, Quit]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +56,7 @@ pub struct VersoWindow {
     layout: Layout,
     focus: FocusHandle,
     watching: Task<()>,
-    opening: Task<()>,
+    opening: [Task<()>; 2],
 }
 
 impl VersoWindow {
@@ -71,7 +74,7 @@ impl VersoWindow {
             layout: Layout::Code,
             focus,
             watching: Task::ready(()),
-            opening: Task::ready(()),
+            opening: [Task::ready(()), Task::ready(())],
         };
         this.watch(cx);
         this
@@ -139,7 +142,7 @@ impl VersoWindow {
         }
         self.file = Some(file.clone());
         let repository = self.repository.clone();
-        self.opening = cx.spawn(async move |this, cx| {
+        let load = cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move { Document::load(&repository, &file) })
@@ -150,6 +153,14 @@ impl VersoWindow {
                 cx.notify();
             });
         });
+        let patience = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.code.loading_is_slow();
+                cx.notify();
+            });
+        });
+        self.opening = [load, patience];
         cx.notify();
     }
 
@@ -352,7 +363,7 @@ impl VersoWindow {
             .child(tab("Git status".into(), Tab::Status, cx))
     }
 
-    fn main_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn main_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(problem) = &self.problem {
             return notice(problem.clone()).into_any_element();
         }
@@ -362,7 +373,7 @@ impl VersoWindow {
                 notice("Nothing has changed").into_any_element()
             }
             (_, Tab::Status) => self.status_table(cx).into_any_element(),
-            (_, Tab::Code) => self.code.render(cx),
+            (_, Tab::Code) => self.code.render(window, cx),
         }
     }
 
@@ -385,7 +396,7 @@ impl VersoWindow {
 }
 
 impl Render for VersoWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let code = self.layout != Layout::Agent;
         let agent = self.layout != Layout::Code;
         div()
@@ -418,7 +429,7 @@ impl Render for VersoWindow {
                                 .flex_col()
                                 .bg(rgb(theme::EDITOR))
                                 .child(self.tabs(cx))
-                                .child(self.main_pane(cx)),
+                                .child(self.main_pane(window, cx)),
                         )
                     })
                     .when(agent, |row| {
