@@ -1,0 +1,33 @@
+# Language servers Verso knows about without any user configuration.
+#
+# Nothing in the code refers to a server by name. Supporting another language
+# means adding an entry here or in the user's own file.
+
+[[server]]
+name = "rust-analyzer"
+command = "rust-analyzer"
+root_markers = ["Cargo.toml"]
+
+[server.languages]
+rust = ["rs"]
+
+[server.initialization_options.cargo]
+# Use a separate target directory, so checks never hold Cargo's lock while the
+# user or an agent is building.
+targetDir = true
+
+[server.initialization_options.workspace.symbol.search]
+# The default finds only types.
+kind = "all_symbols"
+
+[[server]]
+name = "clice"
+command = "clice"
+args = ["serve"]
+# Background indexing starts three seconds after the last request.
+settle_ms = 3500
+root_markers = ["clice.toml", "compile_commands.json", "CMakeLists.txt"]
+
+[server.languages]
+c = ["c"]
+cpp = ["cc", "cpp", "cppm", "cxx", "h", "hh", "hpp", "hxx", "inl", "ipp", "ixx"]
