@@ -1,0 +1,243 @@
+# Agentic IDE · Product and implementation specification
+
+Draft 0.1 · 24 December 2026 · C++ review workflow
+
+## 1. Product goal
+
+Help a developer who reads the code understand and steer a change from the first working-tree diff to the final PR. Optimize the common case of one main agent, occasional delegated review and an occasional second branch. Give the code the most space. Keep the main conversation accessible while builds, searches and tangents run.
+
+**First usable release.** Open a local Git repository, run one agent, read whole changed functions at a comfortable font size, leave several comments, submit them together, review what changed since submission and edit the PR draft. The reviewer should be able to do this without opening an external terminal.
+
+**Scope decisions.** Keep Git responsible for version history, rollback and selective staging. Keep operating instructions in skills and AGENTS.md. Respect the user's existing agent mode, including automatic execution. Exclude automatic restorable snapshots, selective implementation acceptance, edit collision warnings, scoped permission management, decision logs, semantic breakpoints, compiler error deduplication and automatic base-branch test comparisons. Never offer a zoom level that extracts changed statements from their surrounding code.
+
+The twelve stories below define behavior. Milestone order, layout, internal types and provider choices are implementation proposals. Examples describe review fixtures derived from the developer's account. They are not measurements or claims about a checked-out repository.
+
+## 2. First implementation pass
+
+Start with a small C++ fixture containing a declaration, definition, caller, test and translation file. Keep two patches, one for the feature and one for the follow-up correction. Use a replayable agent event stream so the review loop can run without a paid account.
+
+| Step | Build | Exit test |
+|---|---|---|
+| 1 | Git reader, explicit comparison endpoints, raw diff and source locations | Display staged and unstaged edits to the same file correctly, including a deletion. Opening the diff leaves the Git index untouched. |
+| 2 | Function ranges, full-context viewer, review marks and comment anchors | Inserting lines above a reviewed function preserves its mark. Changing its body reopens it. |
+| 3 | One agent adapter, persistent side panel, batch feedback and editable PR draft | Submit three comments in one turn, inspect the correction and copy the exact edited draft. |
+| 4 | Run the same scenario with one real provider | Verify event ordering, interruption, reconnect behavior and the provider's actual capabilities. |
+| 5 | Add symbol navigation, richer classification and background jobs | Pass the fixtures in section 5 before enabling automatic folding or concurrent builds. |
+
+Start testing process control separately during step 1. A provider that reports shell commands only after launch cannot guarantee queueing. Discover this before committing to an adapter.
+
+## 3. User stories and acceptance criteria
+
+### US01 · Review a feature spread across files
+
+As a reviewer, I want to find the core implementation and follow its consequences across files.
+
+- Provide logical and file-tree views over the same change set. Show the total file count and counts for collapsed groups. Every original hunk remains reachable in raw view.
+- Group translations, tests and generated files using editable path rules. Match Qt translations by project path, e.g. `languages/df_*.ts`. Never classify all `.ts` files as translations.
+- Classify individual changes within files. Pair matching C++ declarations and definitions. Show repeated signature edits once with both locations accessible. Surface header-only differences such as default arguments, qualifiers, access changes, member layout and inline logic.
+- Offer an ordered path from a changed signature to updated calls, new member uses, declarations and initialization. Label compiler-resolved relationships separately from inferred reasons. Support cycles, multiple parents and unlinked changes. Count each change once.
+- Allow users to suppress one change, equivalent transformations, associated declaration updates or a symbol until it changes again. Preview the affected count, allow undo and provide Show all. Suppression never marks code reviewed.
+
+**Acceptance.** In the mesh fixture, reach both core functions without opening any of the seven translation files. Expanding everything accounts for all 24 files. A new member in a header remains visible when a redundant declaration is folded.
+
+### US02 · Read a diff at normal font size
+
+As a reviewer, I want a readable comparison that preserves the surrounding implementation.
+
+- Default to the full new function with inline token changes for small edits. For larger replacements use stacked before/after sections, or synchronized side-by-side panes when both fit. Offer press-and-hold or toggle to inspect the full prior implementation. Deleted functions open on the old side.
+- Choose layout per function using measured text width and available editor space. Preserve the user's font size, selection, comments and logical scroll anchor when resizing or switching layouts. Let the reviewer override the choice locally.
+- Semantic zoom moves from full source to signatures with short summaries, class/member relationships, then architectural dependencies. Selecting an overview item returns to complete source. A missing summary leaves a navigable symbol.
+- Keep the enclosing signature visible while scrolling. Support keyboard navigation between changes, hover definitions, pinned snippets and full-file expansion. Preserve surrounding control flow, including unchanged branches, when jumping to a change.
+
+**Acceptance.** Open the agent panel beside a long templated function. The comparison reflows without shrinking the font. Switching to the old version and back retains the active expression and its enclosing function.
+
+### US03 · Identify preserved logic and changes in behavior
+
+As a reviewer, I want to recognize existing code after moves, wrapping and extraction, while seeing where its behavior could change.
+
+- Track edit kind, role in the feature and visibility separately. A moved block can also have a changed guard. A caller adaptation can contain a new engineering decision.
+- For a matched move, show the origin and destination, any internal edits and changes to surrounding guards, iteration domain, captures or lifetime. Offer a single expandable representation for verified duplicates. Keep uncertain matches expanded.
+- Distinguish formatting, documentation, declarations, moves, extractions and behavior changes. Preserve tooling directives and preprocessor changes. Treat added braces cautiously when scope or object lifetime may change.
+- Use small-model suggestions for ranking and explanations. Only hide changes through explicit user rules or a deterministic match. A failed parse falls back to the full textual diff.
+
+**Acceptance.** In the mass fixture, the reviewer sees the new combined calculation, the guard around the old individual path and the change in where parts come from. Extracting a row-building lambda exposes changed captures and arguments even when its body matches.
+
+### US04 · Ask questions about the code in view
+
+As a reviewer, I want to ask “Why are we passing parts directly now?” without assembling context or interrupting the main agent.
+
+- Capture the active side, revision, selection, symbol, surrounding function and before/after change at send time. Retrieve relevant callers, callees, issue text and recent review context within a budget. Keep this question separate from the implementation conversation.
+- Provide an inspector for attached inputs, source locations, revision freshness and estimated usage. Distinguish IDE-provided inputs from provider-reported information. Label unavailable context.
+- Test short prose, linked excerpts, a relationship view and direct navigation using the same questions. Ground factual answers in clickable source ranges. State when the reason is inferred or evidence is missing.
+
+**Acceptance.** The answer links to the caller collecting parts across bodies. Navigating away while it streams does not silently change the question's target.
+
+### US05 · Find and reference symbols
+
+As a developer, I want a search for `selection` to surface the class and file immediately.
+
+- Search paths, basenames, indexed symbols and source text together. For a bare identifier, prioritize exact case-insensitive type definitions and exact filename stems, then declarations, function names, parameters, variables, uses and comments. A filename with extension favors the matching file. Provide literal search and optional natural-language retrieval.
+- Group results by role, show path and line, persist multiple searches and support keyboard preview. File lookup must work while symbol indexing is incomplete.
+- Copy qualified symbol with path and lines, copy a diff as Markdown, or attach a symbol, selection or diagnostic to an agent. Resolve historical references against their own revision, including deleted code. If an old index is unavailable, show historical source and indicate the limitation.
+
+**Acceptance.** With hundreds of references and comments, the class definition and Selection.cpp are both visible without scrolling. A comment-only match remains accessible.
+
+### US06 · Work with one main agent inside the IDE
+
+As a developer, I want the agent, code and running work accessible together.
+
+- Proposed layout uses a collapsible change/search pane, central editor, dockable agent conversation and bottom drawer for processes, terminal, diagnostics and artifacts. Restore layout and per-task navigation history across sessions. Switching agents preserves unsent drafts, selection and scroll position.
+- Stream the main conversation. Allow interruption and a separate queue of follow-up messages that can be reordered, edited or removed until dispatched. Send the next message when the current turn finishes. Pause after interruption or error.
+- Support scratch buffers for pseudocode, direct attachments and per-agent usage/cost statistics where available. Mark estimates and missing data explicitly.
+
+**Acceptance.** Monitor a running command and queue a follow-up without losing the main reply. Return to the same code and draft after switching tasks.
+
+### US07 · Edit a PR draft directly
+
+As a developer, I want to remove embellishment and add information for a coworker before sending.
+
+- Render title, body, base and head in one editable dialog with Markdown preview. Preserve manual edits across task switches. Regeneration requires an explicit action and must preserve access to the user's draft.
+- Copy or submit the exact edited content. Submission is a separate explicit user action. Show the resulting PR link on success and retain edits on failure. If publishing is unavailable, offer copy/export. Do not retry an uncertain submission blindly.
+- Reuse the editor for commit messages, issue descriptions, plans, release notes and review replies.
+
+**Acceptance.** Remove a sentence and add a reviewer note. The outbound payload matches the edited text exactly, with no additional generation step.
+
+### US08 · Inspect delegated work without losing the conversation
+
+As a developer, I want to see whether a reviewer is still working and let the main agent report the result.
+
+- Nest child activities under the initiating turn. Show purpose, elapsed time, state and available results. Keep detailed activity collapsed until requested. Preserve parent scroll position while inspecting a child.
+- Distinguish a completed review from fixes implemented by the parent. Show resolution only when supported by evidence. If the provider exposes no child activity, leave that information unavailable.
+
+**Acceptance.** Opening reviewer output does not displace the main agent's latest response or mix both transcripts.
+
+### US09 · Understand compound commands and follow live output
+
+As a developer, I want to know whether an opaque shell invocation edits code, builds, tests or does all three.
+
+- Start with a process entry immediately. Show the predicted stages, sequence, conditions, possible side effects, output destinations and workload as soon as available. Handle embedded Python, nested shells and redirection. Preserve the entire raw command on demand.
+- Keep predicted actions separate from observed subprocesses, file changes, logs, exit status and elapsed time. Mark stages unknown when evidence is insufficient. A successful shell exit alone does not establish that tests ran.
+- Follow stdout, stderr and identified log files, including temporary paths. Allow pausing auto-scroll, opening the file, searching logs and returning to live output. Handle delayed creation, truncation and rotation. Use reported build counters for progress, comparable runs for estimates and indeterminate progress otherwise.
+- Associate logs, scripts, screenshots, benchmark results, CSVs and reports with the run. Support preview, comparison, export, retention and explicit cleanup of owned artifacts. Include optional completion notifications.
+
+**Acceptance.** Run a wrapper that writes a file, builds and conditionally runs tests with redirected output. The developer can inspect live progress without parsing Bash. On build failure, skipped tests never appear as passed.
+
+### US10 · Explore a tangent with the same model
+
+As a developer, I want a temporary conversation with the parent context up to a chosen message.
+
+- Default to discussion in the existing workspace without creating a branch. Preserve model and inherited context where supported. Explicitly label a context reconstructed from visible messages and disclose any truncation or model change.
+- Keep later turns independent. Let the user send selected findings back, return to the parent in one action, dismiss the tangent or retain it. Keep dismissed tangents out of the active list.
+- A discussion fork must not silently edit the parent workspace. Offer a conversation-only mode where supported, or require an isolated workspace before enabling experimental execution.
+
+**Acceptance.** A lengthy tangent adds no messages to the parent unless the user transfers them. Closing it restores the prior scroll position.
+
+### US11 · Promote a tangent to a disposable experiment
+
+As a developer, I want to test an idea independently while the main agent continues.
+
+- Create a temporary Git worktree on demand. Show the starting commit and explicitly state whether uncommitted changes are included. Proposed default uses the selected commit only. Offer an explicit patch transfer if current edits are needed.
+- Isolate build directories and generated outputs. Support keeping the workspace, promoting it to an ordinary branch, opening Git cherry-pick for selected commits or discarding it. Closing a conversation must not delete work.
+- Preview uncommitted and unmerged work before destructive cleanup. Remove only the selected experiment's resources.
+
+**Acceptance.** Editing and building in the experiment leaves the main working tree, branch and build directory unchanged. The conversation and workspace can be closed independently.
+
+### US12 · Prevent competing builds from exhausting RAM
+
+As a developer, I want two agents to continue editing while heavyweight jobs share a machine-wide queue.
+
+- Start with one heavy job at a time across all participating workspaces. Admit known lightweight operations concurrently. Treat unknown compound commands conservatively. Classify configure, compile and test workloads using tool arguments, project rules, execution history and optional Jev estimates.
+- Separate expected duration from peak RAM and parallelism. Display the queue owner, wait reason, elapsed wait, available estimates and cancellation. Keep queue time separate from execution time.
+- Prefer an IDE-owned build/test runner. For external tools, verify a blocking pre-execution integration before advertising coverage. Handle timeouts, retries, disconnected clients, cancelled waits and orphaned subprocesses. Track descendants until the heavy work exits. Reconcile live jobs after restart before releasing reservations.
+- Use measured resource limits and a configurable memory reserve where supported. A single build can exceed RAM. Cap build parallelism independently of queue depth. Unknown commands can spawn builds indirectly, so model predictions alone cannot enforce the limit.
+- Mark processes outside scheduler control as observed only. Expose coverage by provider. If interception cannot be guaranteed, offer an explicitly managed build tool and avoid claiming universal serialization.
+
+**Acceptance.** With two managed worktrees, queue a direct build and a Python-launched build. Their compiler intervals must not overlap. A lightweight status query completes during the first build. Cancelling a queued job does not launch it. Test with bounded synthetic workers before using real builds.
+
+## 4. Review loop and additional features
+
+### Review checkpoints and feedback
+
+Keep review state separate from Git staging and commit history. Support comparisons against branch base, parent commit, a chosen Git revision, last agent turn, last feedback batch and a user-defined review checkpoint.
+
+- Persist the comparison endpoints, symbol identity, reviewed content fingerprint and relevant surrounding context. Include changed callers or guards as a reason to flag context changes even when the function body matches.
+- A fingerprint can detect an edit but cannot reconstruct old text. For an exact incremental diff, retain only the necessary reviewed text or patch for the active comparison, or reference existing Git objects. This limited review data has no restore operation. If unavailable, show the full current diff and label the missing baseline.
+- Mark changes reviewed, unread or changed since review. Relocate anchors after line shifts using symbol and content matching. Ambiguous matches remain visible as outdated. Preserve original comment text and location.
+- Draft questions, suggestions, possible bugs, architectural concerns and requested edits inline. Send one ordered batch with source references. Track replies per comment. Allow the reviewer to reopen, resolve or dispute each item.
+- Distinguish a pending feedback batch from the agent's general instruction queue. On a send failure retain drafts. On uncertain delivery, reconcile by batch ID before retrying.
+
+**Acceptance.** Review a 500-line patch, submit three comments and receive a five-line adjustment. The next view highlights only the new delta inside full function context. Untouched reviews stay complete. The user can return to the whole branch diff at any time.
+
+### Additional tools to implement after the core loop
+
+| Feature | Observable result |
+|---|---|
+| Counterfactual review | Ask what depends on a change. Optionally test its absence in an isolated worktree. Report dependency evidence, patch conflicts and build results separately. Never alter the active checkout. |
+| Stacked PRs | Show branch parents, PRs and per-parent diffs. Assign a fixup to an ancestor and preview affected commits before invoking Git restacking. Surface conflicts and Git's recovery actions. |
+| Build impact | Estimate affected translation units and rebuild duration from dependency data and comparable local runs. Show uncertainty when a header's dependencies are incomplete. |
+| Performance diffs | Link benchmark results to code revisions, build settings, machine and workload. Show units, sample count, variability and change. Flag mismatched conditions. Suggest benchmarks connected to changed symbols. |
+| Session ergonomics | Restore layout, searches, pins, scratch buffers and per-task navigation. Provide keyboard actions for next unread change, previous location, comment, send batch, attach source and toggle old code. |
+
+## 5. Acceptance fixtures
+
+Use small synthetic fixtures first. The names below reproduce the reported workflows, not the original proprietary source.
+
+| ID | Fixture and pass condition |
+|---|---|
+| F1 | **Mesh import, 24 files.** Seven translations, two UI tests and fifteen production files. MotionScene.cpp applies relative transforms. MotionStudy.cpp handles multiple meshes and changes failure reporting from a Boolean to a count. Surface both, pair matching headers, preserve MeshImportOptions.h and any independent member changes. |
+| F2 | **Mass scope.** A body owns parts. Equipment owns multiple bodies. A caller now gathers parts across all bodies. Show that scope expansion separately from combined versus individual mass overrides, moved loops, added braces and extracted row construction. |
+| F3 | **Search.** Place the Selection definition after hundreds of textual references. Search for lowercase selection, Selection.cpp and a literal comment. Verify rank, paths and line anchors. |
+| F4 | **Review round trip.** Include a line shift, rename, deleted symbol and second agent edit. Check the incremental comparison, outdated anchors and exact PR payload. |
+| F5 | **Concurrent execution.** Use two worktrees, a nested script, a redirected log, one failed build and a detached child. Verify stage reporting, cancellation, recovery and peak concurrent heavy jobs. |
+| F6 | **No model or index.** Disconnect the auxiliary model, invalidate an index and introduce malformed C++. Source, search by filename, raw changes, review marks and Git navigation remain usable. |
+
+## 6. Implementation boundaries
+
+Keep the first version in one application with testable modules. Only the machine-wide scheduler needs coordination across instances. Pick a UI toolkit and implementation language independently of the C++ analysis backend.
+
+| Module | Owns | First fallback |
+|---|---|---|
+| Repository | Git endpoints, merge base, index, working tree, renames, raw hunks and worktrees | Show raw status for binary, untracked or unsupported content |
+| Source index | Revision-specific syntax, declarations, definitions, calls, references and member uses | Paths and text search while indexing |
+| Change analysis | Block matching, symbol pairing, classification, dependency edges and grouping | Every unmatched hunk in an explicit group |
+| Review | Comparison, marks, anchors, filters, feedback and navigation | Full current source on an ambiguous match |
+| Agent adapter | Session lifecycle, provider events, message queue, capabilities and attachments | Terminal with unavailable integrations clearly marked |
+| Execution | Admission, job state, process trees, output streams and artifacts | Observe only when launch control is unavailable |
+| Semantic services | Optional ranking, relevance, command interpretation and contextual questions | Deterministic results and explicit unknowns |
+
+For C++, begin with syntax ranges and add compiler-resolved references using the project's build configuration. Keep indexes separate by worktree, revision and compilation settings. Record unresolved macros, overloads and configurations. Do not equate name matching with a resolved call. Use known agent interfaces and provider-managed authentication. Test one adapter first, then evaluate Codex, Claude Code and Gemini CLI against the same capability suite. Provider terms and deployment eligibility need verification before distribution.
+
+### Minimal records
+
+These are illustrative types. Zero-based byte offsets are canonical within a specific document version. Display one-based lines and convert editor coordinates at the boundary.
+
+```text
+SourceRef    = repository, worktree, revisionOrContentId, path, byteRange, symbolHint?
+Change       = id, beforeRefs[], afterRefs[], rawHunkIds[], kinds[], role?, evidence[]
+Relation     = fromChange, toChange, kind, evidenceRefs[], inferred
+ReviewMark   = changeId, fingerprint, contextFingerprint, state, comparisonId
+Comment      = id, sourceRef, quotedText, kind, message, batchId?, state
+Session      = id, provider, model, parentTurn?, workspace?, capabilities[]
+Run          = id, sessionId, toolCallId, workspace, state, rawCommandRef, stages[]
+Stage        = id, predictedAction?, observedEvents[], status, outputRefs[]
+```
+
+A raw hunk may span several symbols. A symbol may span multiple files. Use many-to-many mappings and test that every raw change remains reachable. Reject stale asynchronous results when either endpoint changes. Persist drafts and review metadata outside tracked project files.
+
+### Auxiliary model integration
+
+Treat Jev as a candidate for bounded classification and ranking. Keep the model replaceable. Retrieve candidate relationships locally before asking about relevance. Use a generative model for explanations when text generation is needed.
+
+- Start with change relevance, context selection and shell classification. Evaluate optional continuous review against issue requirements later. Avoid an autonomous supervision or enforcement layer.
+- Key cached results by input content, relevant context, model and prompt/schema version. Debounce edits, cancel obsolete requests and validate returned IDs. A model may rank a source reference only if the IDE can resolve it.
+- Track latency, actual billed usage, unnecessary folds, missed significant changes and heavyweight jobs incorrectly labeled light. Compare against deterministic rules on F1–F6. Treat earlier cost estimates as hypotheses.
+- Permit local-only operation. Before enabling external analysis for company code, determine which source, command and log data may be transmitted. Exclude credentials and avoid forwarding raw environment dumps.
+
+## 7. Release sequence and open experiments
+
+1. **Review loop.** Ship the end-to-end pass in section 2 with US01–02 basics, US05 file and symbol search, US06–07, review checkpoints and batched feedback. Use one workspace and one provider.
+2. **Understanding and execution.** Add US03–04, US08–09 and US12. Validate old-revision navigation, logical ordering, hidden subprocess handling and resource controls.
+3. **Parallel work.** Add US10–11, stacked PR support and counterfactual review. Require working queue coverage for managed parallel build tests.
+4. **Refinement.** Complete semantic zoom, artifact browsing, build estimates, benchmark integration and additional providers.
+
+Test the unresolved UI choices on the same fixtures. Compare time to identify the two core mesh changes, time to recognize the mass scope expansion, navigation steps, missed behavior changes and interruptions to reading. Try inline answers, a side pane and direct jumps. Choose defaults from observed review quality and time. Keep font size fixed throughout the layout comparison.

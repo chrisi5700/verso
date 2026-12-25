@@ -1,0 +1,82 @@
+diff --git a/include/mesh_import.h b/include/mesh_import.h
+index a2df8cb..dc72b09 100644
+--- a/include/mesh_import.h
++++ b/include/mesh_import.h
+@@ -10,7 +10,7 @@ struct Mesh {
+ 
+ class Scene {
+ public:
+-    bool importMeshes(const std::vector<Mesh>& meshes);
++    std::size_t importMeshes(const std::vector<Mesh>& meshes, double scale = 1.0);
+     std::size_t size() const { return meshes_.size(); }
+ 
+ private:
+diff --git a/languages/df_de.ts b/languages/df_de.ts
+index 11fbfc6..78a057d 100644
+--- a/languages/df_de.ts
++++ b/languages/df_de.ts
+@@ -4,8 +4,8 @@
+ <context>
+     <name>Study</name>
+     <message>
+-        <source>Import failed</source>
+-        <translation>Import fehlgeschlagen</translation>
++        <source>%n meshes could not be imported</source>
++        <translation>%n Netze konnten nicht importiert werden</translation>
+     </message>
+ </context>
+ </TS>
+diff --git a/src/mesh_import.cpp b/src/mesh_import.cpp
+index 898c27f..fed881d 100644
+--- a/src/mesh_import.cpp
++++ b/src/mesh_import.cpp
+@@ -1,12 +1,15 @@
+ #include "mesh_import.h"
+ 
+-bool Scene::importMeshes(const std::vector<Mesh>& meshes)
++std::size_t Scene::importMeshes(const std::vector<Mesh>& meshes, double scale)
+ {
++    std::size_t failures = 0;
+     for (const Mesh& mesh : meshes) {
+         if (mesh.name.empty()) {
+-            return false;
++            ++failures;
+         }
+-        meshes_.push_back(mesh);
++        Mesh scaled = mesh;
++        scaled.scale *= scale;
++        meshes_.push_back(scaled);
+     }
+-    return true;
++    return failures;
+ }
+diff --git a/src/study.cpp b/src/study.cpp
+index 1d7d590..fb3ec7a 100644
+--- a/src/study.cpp
++++ b/src/study.cpp
+@@ -4,8 +4,9 @@
+ 
+ int runStudy(Scene& scene, const std::vector<Mesh>& meshes)
+ {
+-    if (!scene.importMeshes(meshes)) {
+-        std::cerr << "Import failed\n";
++    const std::size_t failures = scene.importMeshes(meshes);
++    if (failures > 0) {
++        std::cerr << failures << " meshes could not be imported\n";
+         return 1;
+     }
+     return 0;
+diff --git a/tests/mesh_import_test.cpp b/tests/mesh_import_test.cpp
+index d83d974..57cb2ba 100644
+--- a/tests/mesh_import_test.cpp
++++ b/tests/mesh_import_test.cpp
+@@ -5,7 +5,7 @@
+ int main()
+ {
+     Scene scene;
+-    assert(scene.importMeshes({{"wheel"}, {"axle"}}));
++    assert(scene.importMeshes({{"wheel"}, {"axle"}}) == 0);
+     assert(scene.size() == 2);
+-    assert(!scene.importMeshes({{""}}));
++    assert(scene.importMeshes({{""}}) == 1);
+ }

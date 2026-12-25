@@ -1,0 +1,22 @@
+diff --git a/src/mesh_import.cpp b/src/mesh_import.cpp
+index fed881d..d8d9a49 100644
+--- a/src/mesh_import.cpp
++++ b/src/mesh_import.cpp
+@@ -6,6 +6,7 @@ std::size_t Scene::importMeshes(const std::vector<Mesh>& meshes, double scale)
+     for (const Mesh& mesh : meshes) {
+         if (mesh.name.empty()) {
+             ++failures;
++            continue;
+         }
+         Mesh scaled = mesh;
+         scaled.scale *= scale;
+diff --git a/tests/mesh_import_test.cpp b/tests/mesh_import_test.cpp
+index 57cb2ba..334f2c8 100644
+--- a/tests/mesh_import_test.cpp
++++ b/tests/mesh_import_test.cpp
+@@ -8,4 +8,5 @@ int main()
+     assert(scene.importMeshes({{"wheel"}, {"axle"}}) == 0);
+     assert(scene.size() == 2);
+     assert(scene.importMeshes({{""}}) == 1);
++    assert(scene.size() == 2);
+ }
