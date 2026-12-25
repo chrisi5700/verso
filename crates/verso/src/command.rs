@@ -1,8 +1,10 @@
 //! Every command, defined once. Menus, buttons, hints and the command search
 //! all read from here.
 
-use gpui::{Action, App, KeyBinding, Window};
+use crate::settings::Settings;
+use gpui::{Action, App, Global, KeyBinding, OperatingSystem, Unbind, Window};
 use gpui_component::kbd::Kbd;
+use std::sync::LazyLock;
 
 /// Runs a command. Shortcuts, menus and buttons all send this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Action)]
@@ -41,7 +43,7 @@ macro_rules! commands {
             }
 
             /// The shortcut before any changes by the user.
-            fn default_keys(self) -> Option<&'static str> {
+            pub fn default_keys(self) -> Option<&'static str> {
                 let keys: &[&'static str] = match self {
                     $($(Self::$command => &[$($keys)?],)+)+
                 };
@@ -55,6 +57,9 @@ macro_rules! commands {
 commands! {
     File {
         OpenFolder "Open folder" "mod-o",
+        OpenSettings "Settings" "mod-,",
+        OpenSettingsFile "Open settings file",
+        CloseTab "Close tab" "mod-w",
         Quit "Quit" "mod-q",
     }
     Edit {
@@ -86,7 +91,31 @@ commands! {
     }
 }
 
+static IDS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let ids = Command::ALL.iter().map(|command| {
+        let mut id = String::new();
+        for c in format!("{command:?}").chars() {
+            if c.is_uppercase() && !id.is_empty() {
+                id.push('-');
+            }
+            id.push(c.to_ascii_lowercase());
+        }
+        id
+    });
+    ids.collect()
+});
+
 impl Command {
+    /// The name in the settings file, such as `go-to-file`.
+    pub fn id(self) -> &'static str {
+        &IDS[self as usize]
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        let index = IDS.iter().position(|known| known == id)?;
+        Some(Self::ALL[index])
+    }
+
     /// The current shortcut, as shown to the user.
     pub fn shortcut(self, window: &Window) -> Option<String> {
         let binding = window.highest_precedence_binding_for_action(&Run(self))?;
@@ -96,20 +125,53 @@ impl Command {
     }
 }
 
-pub fn bind_defaults(cx: &mut App) {
+pub fn current_os() -> OperatingSystem {
+    if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        OperatingSystem::Windows
+    } else {
+        OperatingSystem::Linux
+    }
+}
+
+/// Replaces `mod` with the main modifier key of this system.
+pub fn expand(keys: &str) -> String {
     let modifier = if cfg!(target_os = "macos") {
         "cmd-"
     } else {
         "ctrl-"
     };
-    let bindings = Command::ALL.iter().filter_map(|&command| {
-        let keys = command.default_keys()?.replace("mod-", modifier);
+    keys.replace("mod-", modifier)
+}
+
+/// The shortcuts put in force last time.
+struct Bound(Vec<String>);
+
+impl Global for Bound {}
+
+/// Puts the shortcuts from the settings in force instead of earlier ones.
+pub fn bind(settings: &Settings, cx: &mut App) {
+    let earlier = cx.try_global::<Bound>().map_or(&[][..], |bound| &bound.0);
+    let unbind = |keys: &String| {
+        // Only our commands: the keys may also mean something in a text field.
+        let action = Box::new(Unbind("verso::Run".into()));
+        KeyBinding::load(keys, action, None, false, None, cx).ok()
+    };
+    let mut bindings: Vec<_> = earlier.iter().filter_map(unbind).collect();
+    let mut bound = Vec::new();
+    for &command in Command::ALL {
+        let Some(keys) = settings.shortcut(command) else {
+            continue;
+        };
         let action = Box::new(Run(command));
-        let binding = KeyBinding::load(&keys, action, None, false, None, cx);
-        Some(binding.expect("the default shortcuts are valid"))
-    });
-    let bindings: Vec<_> = bindings.collect();
+        if let Ok(binding) = KeyBinding::load(&keys, action, None, false, None, cx) {
+            bindings.push(binding);
+            bound.push(keys);
+        }
+    }
     cx.bind_keys(bindings);
+    cx.set_global(Bound(bound));
 }
 
 #[cfg(test)]
@@ -122,6 +184,8 @@ mod tests {
         let names: HashSet<_> = Command::ALL.iter().map(|c| c.name()).collect();
         assert_eq!(names.len(), Command::ALL.len());
         let mut used = HashSet::new();
+        assert_eq!(Command::GoToFile.id(), "go-to-file");
+        assert_eq!(Command::from_id("go-to-file"), Some(Command::GoToFile));
         for keys in Command::ALL.iter().filter_map(|c| c.default_keys()) {
             assert!(used.insert(keys), "{keys} is used twice");
         }

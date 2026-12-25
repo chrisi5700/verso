@@ -5,13 +5,15 @@ use crate::command::{Command, Group, Run};
 use crate::document::Document;
 use crate::palette::{Palette, PaletteEvent};
 use crate::project::{Base, ChangedFile, Snapshot};
-use crate::theme;
+use crate::settings::{self, ThemeChoice};
+use crate::settings_page::SettingsPage;
+use crate::theme::{self, rgb, ui};
 use crate::tree::TreeRow;
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle, FontWeight,
-    IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, PromptLevel, Render,
-    SharedString, Stateful, Styled, Subscription, Task, Window, deferred, div, prelude::*, px, rgb,
-    svg, uniform_list,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle,
+    FontWeight, IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, PromptLevel, Render,
+    SharedString, Stateful, Styled, Subscription, Task, Window, deferred, div, prelude::*, px, svg,
+    uniform_list,
 };
 use gpui_component::GlobalState;
 use gpui_component::menu::AppMenuBar;
@@ -34,6 +36,7 @@ const PATIENCE: Duration = Duration::from_millis(200);
 pub enum Tab {
     Code,
     Status,
+    Settings,
 }
 
 /// How the panel on the left shows files.
@@ -78,6 +81,9 @@ pub struct VersoWindow {
     /// Which commands can run and which are on, as the menus show them.
     menu_state: Vec<(bool, bool)>,
     palette: Option<(Entity<Palette>, Subscription)>,
+    settings: Option<Entity<SettingsPage>>,
+    /// The settings that decide the colours in the open document.
+    colors: (ThemeChoice, Vec<(usize, u32)>),
     /// Folders the reader closed among the changes, where they start open.
     closed: HashSet<SharedString>,
     /// Folders the reader opened among all files, where they start closed.
@@ -107,6 +113,8 @@ impl VersoWindow {
             menu_bar: AppMenuBar::new(cx),
             menu_state: Vec::new(),
             palette: None,
+            settings: None,
+            colors: (ThemeChoice::Dark, Vec::new()),
             closed: HashSet::new(),
             opened: HashSet::new(),
             tree: Rc::default(),
@@ -117,8 +125,42 @@ impl VersoWindow {
             opening: [Task::ready(()), Task::ready(())],
         };
         cx.observe_self(Self::update_menus).detach();
+        settings::observe(cx, window, |this, _, cx| this.use_settings(cx));
+        cx.observe_window_appearance(window, |this, _, cx| {
+            settings::apply(cx);
+            this.reopen(cx);
+        })
+        .detach();
+        this.use_settings(cx);
         this.watch(cx);
         this
+    }
+
+    fn use_settings(&mut self, cx: &mut Context<Self>) {
+        let settings = settings::get(cx).clone();
+        if self.code.mode() != settings.old_code {
+            self.code.set_mode(settings.old_code);
+        }
+        if self.changes_panel != settings.changes {
+            self.changes_panel = settings.changes;
+            if self.panel != Files::All {
+                self.panel = settings.changes;
+            }
+            self.arrange();
+        }
+        let colors = (settings.theme, settings.colors);
+        if self.colors != colors {
+            self.colors = colors;
+            self.reopen(cx);
+        }
+        cx.notify();
+    }
+
+    /// Prepares the open file again, for example in new colours.
+    fn reopen(&mut self, cx: &mut Context<Self>) {
+        if let Some(file) = self.file.clone() {
+            self.open(file, cx);
+        }
     }
 
     /// Reads the repository now and then regularly.
@@ -132,11 +174,14 @@ impl VersoWindow {
                     .background_executor()
                     .spawn(async move { Snapshot::read(&repository, base) })
                     .await;
-                let updated = this.update(cx, |this, cx| match read {
-                    Ok(snapshot) => this.show(snapshot, cx),
-                    Err(error) => {
-                        this.problem = Some(error.to_string().into());
-                        cx.notify();
+                let updated = this.update(cx, |this, cx| {
+                    settings::reload(cx);
+                    match read {
+                        Ok(snapshot) => this.show(snapshot, cx),
+                        Err(error) => {
+                            this.problem = Some(error.to_string().into());
+                            cx.notify();
+                        }
                     }
                 });
                 if updated.is_err() {
@@ -220,9 +265,6 @@ impl VersoWindow {
     pub fn show_files(&mut self, panel: Files, cx: &mut Context<Self>) {
         self.panel = panel;
         self.sidebar = true;
-        if panel != Files::All {
-            self.changes_panel = panel;
-        }
         self.arrange();
         cx.notify();
     }
@@ -285,7 +327,7 @@ impl VersoWindow {
     }
 
     /// Whether a command would do anything now.
-    pub fn can_run(&self, command: Command) -> bool {
+    pub fn can_run(&self, command: Command, cx: &App) -> bool {
         match command {
             Command::NextChange | Command::PreviousChange => self.code.has_changes(),
             Command::ToggleOldCode
@@ -295,7 +337,10 @@ impl VersoWindow {
             Command::CopyPath | Command::CopyFullPath => self.file.is_some(),
             Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
             Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
+            Command::CloseTab => self.tab == Tab::Settings,
+            Command::OpenSettingsFile => settings::path(cx).is_some(),
             Command::OpenFolder
+            | Command::OpenSettings
             | Command::Quit
             | Command::SearchCommands
             | Command::ShowFiles
@@ -329,12 +374,23 @@ impl VersoWindow {
     }
 
     pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_run(command) {
+        if !self.can_run(command, cx) {
             return;
         }
         match command {
             Command::OpenFolder => self.choose_folder(window, cx),
             Command::Quit => cx.quit(),
+            Command::OpenSettings => {
+                self.settings
+                    .get_or_insert_with(|| cx.new(|cx| SettingsPage::new(window, cx)));
+                self.set_tab(Tab::Settings, cx);
+            }
+            Command::OpenSettingsFile => self.open_settings_file(window, cx),
+            Command::CloseTab => {
+                self.settings = None;
+                self.focus.focus(window, cx);
+                self.set_tab(Tab::Code, cx);
+            }
             Command::CopyPath => self.copy_path(false, cx),
             Command::CopyFullPath => self.copy_path(true, cx),
             Command::SearchCommands => self.open_palette(true, window, cx),
@@ -345,16 +401,24 @@ impl VersoWindow {
                 self.sidebar = !self.sidebar;
                 cx.notify();
             }
-            Command::ChangesAsList => self.show_files(Files::List, cx),
-            Command::ChangesAsTree => self.show_files(Files::Tree, cx),
+            Command::ChangesAsList => {
+                settings::set(None, "changes", Some("list".into()), cx);
+                self.show_files(Files::List, cx);
+            }
+            Command::ChangesAsTree => {
+                settings::set(None, "changes", Some("tree".into()), cx);
+                self.show_files(Files::Tree, cx);
+            }
             Command::ShowGitStatus => self.set_tab(Tab::Status, cx),
             Command::LayoutCode => self.set_layout(Layout::Code, cx),
             Command::LayoutBoth => self.set_layout(Layout::Both, cx),
             Command::LayoutAgent => self.set_layout(Layout::Agent, cx),
             Command::ToggleOldCode => self.toggle_old_code(cx),
-            Command::OldCodeBelow => self.set_mode(Mode::Below, cx),
-            Command::OldCodeInPlace => self.set_mode(Mode::InPlace, cx),
-            Command::OldCodeUnfolded => self.set_mode(Mode::Unfolded, cx),
+            Command::OldCodeBelow => settings::set(None, "old-code", Some("below".into()), cx),
+            Command::OldCodeInPlace => settings::set(None, "old-code", Some("in-place".into()), cx),
+            Command::OldCodeUnfolded => {
+                settings::set(None, "old-code", Some("unfolded".into()), cx)
+            }
             Command::CompareWithLastCommit => self.set_base(Base::LastCommit, cx),
             Command::CompareWithMain => self.set_base(Base::MainBranch, cx),
             Command::NextChange => self.move_change(true, cx),
@@ -366,7 +430,7 @@ impl VersoWindow {
     fn update_menus(&mut self, cx: &mut Context<Self>) {
         let state = Command::ALL
             .iter()
-            .map(|&c| (self.can_run(c), self.is_on(c)));
+            .map(|&c| (self.can_run(c, cx), self.is_on(c)));
         let state: Vec<_> = state.collect();
         if state == self.menu_state {
             return;
@@ -396,7 +460,9 @@ impl VersoWindow {
             return;
         }
         let available = Command::ALL.iter().copied();
-        let available = available.filter(|&command| self.can_run(command)).collect();
+        let available = available
+            .filter(|&command| self.can_run(command, cx))
+            .collect();
         let files = self.snapshot.as_ref().map(|s| s.full_tree.clone());
         let palette = cx.new(|cx| Palette::new(commands, available, files, window, cx));
         let events = cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
@@ -411,6 +477,26 @@ impl VersoWindow {
         });
         self.palette = Some((palette, events));
         cx.notify();
+    }
+
+    fn open_settings_file(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = settings::path(cx) else {
+            return;
+        };
+        let directory = path.parent().unwrap_or(&path).to_owned();
+        let created = std::fs::create_dir_all(directory).and_then(|()| {
+            let mut options = std::fs::File::options();
+            options.append(true).create(true).open(&path)
+        });
+        match created {
+            Ok(_) => cx.open_with_system(&path),
+            Err(error) => warn(
+                "The settings file could not be created",
+                &error.to_string(),
+                window,
+                cx,
+            ),
+        }
     }
 
     fn copy_path(&self, full: bool, cx: &mut Context<Self>) {
@@ -449,9 +535,7 @@ impl VersoWindow {
             let _ = this.update_in(cx, |this, window, cx| match repository {
                 Ok(repository) => this.switch_to(repository, window, cx),
                 Err(error) => {
-                    let title = "This folder could not be opened";
-                    let answers = ["OK"];
-                    drop(window.prompt(PromptLevel::Warning, title, Some(&error), &answers, cx));
+                    warn("This folder could not be opened", &error, window, cx);
                 }
             });
         })
@@ -487,7 +571,7 @@ impl VersoWindow {
         };
         let menus = div().flex_1().min_w_0().h_full();
         div()
-            .h(px(36.))
+            .h(ui(36.))
             .flex_none()
             .flex()
             .items_center()
@@ -517,7 +601,7 @@ impl VersoWindow {
             let edge = if on { theme::TEXT } else { theme::PANEL };
             let button = div()
                 .id(path)
-                .h(px(44.))
+                .h(ui(44.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -525,14 +609,14 @@ impl VersoWindow {
                 .border_l_2()
                 .border_color(rgb(edge))
                 .hover(|style| style.bg(rgb(theme::HOVERED)))
-                .child(svg().path(path).size(px(22.)).text_color(rgb(colour)));
+                .child(svg().path(path).size(ui(22.)).text_color(rgb(colour)));
             // Choosing what is already shown puts it away.
             let action = if on { Command::ToggleSidebar } else { command };
             hint(button, command)
                 .on_click(cx.listener(move |this, _, window, cx| this.run(action, window, cx)))
         };
         div()
-            .w(px(44.))
+            .w(ui(44.))
             .flex_none()
             .h_full()
             .bg(rgb(theme::PANEL))
@@ -581,7 +665,7 @@ impl VersoWindow {
     }
 
     fn tree_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
-        let indent = |depth: usize| px(12. + 14. * depth as f32);
+        let indent = |depth: usize| ui(12. + 14. * depth as f32);
         match &self.tree[index] {
             TreeRow::Folder {
                 depth,
@@ -596,7 +680,7 @@ impl VersoWindow {
                 let hidden = (!open && *changed > 0).then(|| muted(changed.to_string()));
                 list_row(("tree", index), false)
                     .pl(indent(*depth))
-                    .child(muted(arrow).w(px(10.)))
+                    .child(muted(arrow).w(ui(10.)))
                     .child(ellipsis(name.clone()))
                     .children(hidden)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -613,7 +697,7 @@ impl VersoWindow {
                 let target = path.clone();
                 let change = change.and_then(|index| self.files().get(index));
                 list_row(("tree", index), open)
-                    .pl(indent(*depth) + px(18.))
+                    .pl(indent(*depth) + ui(18.))
                     .child(ellipsis(name.clone()))
                     .children(change.map(line_count))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_path(&target, cx)))
@@ -635,7 +719,7 @@ impl VersoWindow {
                 .child(button("Tree", Command::ChangesAsTree, cx))
         });
         div()
-            .h(px(34.))
+            .h(ui(34.))
             .flex_none()
             .px_3()
             .flex()
@@ -659,7 +743,7 @@ impl VersoWindow {
             *names.entry(file.name_and_directory().0).or_insert(0) += 1;
         }
         div()
-            .w(px(280.))
+            .w(ui(280.))
             .flex_none()
             .h_full()
             .flex()
@@ -699,7 +783,7 @@ impl VersoWindow {
             div()
                 .id(ElementId::Name(label.clone()))
                 .h_full()
-                .px(px(14.))
+                .px(ui(14.))
                 .flex()
                 .items_center()
                 .cursor_pointer()
@@ -713,7 +797,7 @@ impl VersoWindow {
                             .bottom_0()
                             .left_0()
                             .w_full()
-                            .h(px(2.))
+                            .h(ui(2.))
                             .bg(rgb(theme::ACCENT)),
                     )
                 })
@@ -721,8 +805,23 @@ impl VersoWindow {
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_tab(value, cx)))
         };
+        let settings = self.settings.is_some().then(|| {
+            let close = div()
+                .id("close")
+                .ml_2()
+                .px_1()
+                .rounded(px(3.))
+                .hover(|style| style.bg(rgb(theme::PRESSED)))
+                .child("\u{d7}");
+            let close = hint(close, Command::CloseTab).on_click(cx.listener(|this, _, w, cx| {
+                cx.stop_propagation();
+                this.tab = Tab::Settings;
+                this.run(Command::CloseTab, w, cx);
+            }));
+            tab("Settings".into(), Tab::Settings, cx).child(close)
+        });
         div()
-            .h(px(32.))
+            .h(ui(32.))
             .flex_none()
             .flex()
             .bg(rgb(theme::PANEL))
@@ -730,9 +829,13 @@ impl VersoWindow {
             .border_color(rgb(theme::BORDER))
             .child(tab(name.into(), Tab::Code, cx))
             .child(tab("Git status".into(), Tab::Status, cx))
+            .children(settings)
     }
 
     fn main_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if let (Tab::Settings, Some(settings)) = (self.tab, &self.settings) {
+            return settings.clone().into_any_element();
+        }
         if let Some(problem) = &self.problem {
             return notice(problem.clone()).into_any_element();
         }
@@ -744,21 +847,21 @@ impl VersoWindow {
                 notice("Nothing has changed").into_any_element()
             }
             (_, Tab::Status) => self.status_table(cx).into_any_element(),
-            (_, Tab::Code) => self.code.render(window, cx),
+            (_, Tab::Code | Tab::Settings) => self.code.render(window, cx),
         }
     }
 
     fn status_bar(&self) -> impl IntoElement {
         let path = self.file.as_ref().map(|file| file.path.to_string());
         div()
-            .h(px(24.))
+            .h(ui(24.))
             .flex_none()
             .flex()
             .items_center()
             .px_3()
             .border_t_1()
             .border_color(rgb(theme::BORDER))
-            .text_size(px(12.))
+            .text_size(ui(12.))
             .text_color(rgb(theme::MUTED))
             .gap_3()
             .children(self.snapshot.as_ref().map(|snapshot| {
@@ -776,6 +879,7 @@ impl VersoWindow {
 
 impl Render for VersoWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::set_component_scale(window);
         let code = self.layout != Layout::Agent;
         let agent = self.layout != Layout::Code;
         div()
@@ -785,9 +889,9 @@ impl Render for VersoWindow {
             .flex_col()
             .bg(rgb(theme::CHROME))
             .text_color(rgb(theme::TEXT))
-            .font_family(theme::UI_FONT)
-            .text_size(px(13.))
-            .line_height(px(18.))
+            .font_family(theme::ui_font())
+            .text_size(ui(13.))
+            .line_height(ui(18.))
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, Run(command): &Run, window, cx| {
                 this.run(*command, window, cx);
@@ -830,7 +934,7 @@ impl Render for VersoWindow {
             .children(self.palette.as_ref().map(|(palette, _)| {
                 let place = div()
                     .absolute()
-                    .top(px(44.))
+                    .top(ui(44.))
                     .left_0()
                     .w_full()
                     .flex()
@@ -838,6 +942,11 @@ impl Render for VersoWindow {
                 deferred(place.child(palette.clone())).with_priority(1)
             }))
     }
+}
+
+fn warn(title: &str, detail: &str, window: &mut Window, cx: &mut App) {
+    // There is only one answer, so it does not need to be waited for.
+    drop(window.prompt(PromptLevel::Warning, title, Some(detail), &["OK"], cx));
 }
 
 pub(crate) fn title(repository: &Repository) -> String {
@@ -875,12 +984,12 @@ pub(crate) fn segments() -> gpui::Div {
         .border_color(rgb(theme::CONTROL_LINE))
 }
 
-fn segment(label: impl Into<SharedString>, on: bool) -> Stateful<gpui::Div> {
+pub(crate) fn segment(label: impl Into<SharedString>, on: bool) -> Stateful<gpui::Div> {
     let label = label.into();
     div()
         .id(ElementId::Name(label.clone()))
-        .h(px(24.))
-        .px(px(10.))
+        .h(ui(24.))
+        .px(ui(10.))
         .flex()
         .items_center()
         .cursor_pointer()
@@ -893,7 +1002,7 @@ pub(crate) fn list_row(id: impl Into<ElementId>, selected: bool) -> Stateful<gpu
     div()
         .id(id)
         .w_full()
-        .h(px(24.))
+        .h(ui(24.))
         .flex_none()
         .px_3()
         .flex()
@@ -906,7 +1015,7 @@ pub(crate) fn list_row(id: impl Into<ElementId>, selected: bool) -> Stateful<gpu
 
 pub(crate) fn panel_heading(title: &'static str, note: String) -> impl IntoElement {
     div()
-        .h(px(30.))
+        .h(ui(30.))
         .flex_none()
         .px_3()
         .flex()
@@ -951,7 +1060,7 @@ pub(crate) fn line_count(file: &ChangedFile) -> impl IntoElement {
                 .child(format!("{sign}{count}"))
         })
     };
-    let count = div().flex_none().flex().gap(px(6.));
+    let count = div().flex_none().flex().gap(ui(6.));
     match file.lines {
         None => count.child(div().text_color(rgb(theme::ADDED)).child("new")),
         Some(_) if file.binary => count.child(muted("binary")),
@@ -1062,11 +1171,37 @@ mod tests {
     fn commands_that_would_do_nothing_are_unavailable(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let (view, cx) = open(directory.path(), ["same\n", "same\n"], cx);
-        view.read_with(cx, |view, _| {
-            assert!(!view.can_run(Command::NextChange));
-            assert!(!view.can_run(Command::ToggleOldCode));
-            assert!(!view.can_run(Command::CopyPath));
-            assert!(view.can_run(Command::GoToFile));
+        view.read_with(cx, |view, cx| {
+            assert!(!view.can_run(Command::NextChange, cx));
+            assert!(!view.can_run(Command::ToggleOldCode, cx));
+            assert!(!view.can_run(Command::CopyPath, cx));
+            assert!(view.can_run(Command::GoToFile, cx));
         });
+    }
+
+    #[gpui::test]
+    fn settings_take_effect_at_once(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        let go_to_file =
+            |cx: &mut VisualTestContext| cx.update(|window, _| Command::GoToFile.shortcut(window));
+        assert_eq!(go_to_file(cx).as_deref(), Some("Ctrl+P"));
+        cx.update(|_, cx| {
+            settings::set(Some("shortcuts"), "go-to-file", Some("ctrl-j".into()), cx);
+            settings::set(None, "old-code", Some("unfolded".into()), cx);
+        });
+        settle(cx);
+        view.read_with(cx, |view, _| assert_eq!(view.code.mode(), Mode::Unfolded));
+
+        // The old shortcut stops working, and the new one starts.
+        assert_eq!(go_to_file(cx).as_deref(), Some("Ctrl+J"));
+        cx.simulate_keystrokes("ctrl-p");
+        view.read_with(cx, |view, _| assert!(view.palette.is_none()));
+        cx.simulate_keystrokes("ctrl-j");
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.palette.is_some()));
+
+        cx.update(|_, cx| settings::set(Some("shortcuts"), "go-to-file", None, cx));
+        assert_eq!(go_to_file(cx).as_deref(), Some("Ctrl+P"));
     }
 }

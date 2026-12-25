@@ -5,6 +5,8 @@ mod command;
 mod document;
 mod palette;
 mod project;
+mod settings;
+mod settings_page;
 mod status;
 mod theme;
 mod tree;
@@ -17,6 +19,7 @@ use gpui::{
     App, AppContext, AssetSource, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use std::borrow::Cow;
+use std::path::PathBuf;
 use verso_git::Repository;
 
 /// Opens the main window and runs until it is closed.
@@ -24,7 +27,7 @@ pub fn run(repository: Repository) {
     gpui_platform::application()
         .with_assets(assets())
         .run(move |cx: &mut App| {
-            init(cx);
+            init(settings::default_path(), cx);
             let bounds = Bounds::centered(None, size(px(1600.), px(1000.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -54,8 +57,9 @@ pub fn assets() -> impl AssetSource {
     gpui_kit_assets::AllAssets
 }
 
-/// Sets up fonts, colours and shortcuts.
-pub fn init(cx: &mut App) {
+/// Sets up fonts and reads the settings, or uses the default ones if there is
+/// no path.
+pub fn init(settings: Option<PathBuf>, cx: &mut App) {
     let fonts: [&'static [u8]; 4] = [
         include_bytes!("../assets/fonts/Inter-Regular.ttf"),
         include_bytes!("../assets/fonts/Inter-Medium.ttf"),
@@ -66,7 +70,6 @@ pub fn init(cx: &mut App) {
         .add_fonts(fonts.map(Cow::Borrowed).into())
         .expect("the bundled fonts are valid");
     gpui_component::init(cx);
-    theme::apply(cx);
-    command::bind_defaults(cx);
+    settings::init(settings, cx);
     palette::bind_keys(cx);
 }

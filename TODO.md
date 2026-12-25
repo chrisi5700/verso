@@ -28,12 +28,13 @@ Everything below hangs off this, so it comes first.
 
 ## 3. Settings (US15)
 
-- [ ] A settings file and a page to edit it, applied without a restart.
-- [ ] Font family and size, for code and for the interface.
-- [ ] Themes. All colours already live in `crates/verso/src/theme.rs`.
-- [ ] Where old code appears: below, in place or unfolded. Replaces the
+- [x] A settings file and a page to edit it, applied without a restart.
+- [x] Font family and size, for code and for the interface.
+- [x] Themes. Dark, light and system, and any colour can be
+      replaced in the file.
+- [x] Where old code appears: below, in place or unfolded. Replaces the
       buttons above the code.
-- [ ] Shortcuts, with a warning when two actions share one.
+- [x] Shortcuts, with a warning when two actions share one.
 - [ ] Language servers, currently fixed in `crates/verso-lang/servers.toml`.
 
 ## 4. Editing (US14)

@@ -1,9 +1,9 @@
 //! The Git status tab.
 
 use crate::project::GitState;
-use crate::theme;
+use crate::theme::{self, rgb, ui};
 use crate::window::{Tab, VersoWindow, count, ellipsis, line_count, list_row, muted};
-use gpui::{Context, FontWeight, IntoElement, Stateful, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, FontWeight, IntoElement, Stateful, div, prelude::*, uniform_list};
 use std::ops::Range;
 use verso_git::ChangeKind;
 
@@ -36,7 +36,7 @@ impl VersoWindow {
         };
         let target = file.clone();
         list_row(("status", index), open)
-            .h(px(28.))
+            .h(ui(28.))
             .border_b_1()
             .border_color(rgb(theme::ROW_LINE))
             .child(
@@ -53,9 +53,9 @@ impl VersoWindow {
                     )
                     .child(ellipsis(directory).text_color(rgb(theme::MUTED))),
             )
-            .child(ellipsis(kind).flex_none().w(px(KIND_WIDTH)))
-            .child(div().w(px(LINES_WIDTH)).child(line_count(file)))
-            .child(div().w(px(GIT_WIDTH)).text_color(rgb(colour)).child(git))
+            .child(ellipsis(kind).flex_none().w(ui(KIND_WIDTH)))
+            .child(div().w(ui(LINES_WIDTH)).child(line_count(file)))
+            .child(div().w(ui(GIT_WIDTH)).text_color(rgb(colour)).child(git))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open(target.clone(), cx);
                 this.set_tab(Tab::Code, cx);
@@ -72,14 +72,14 @@ impl VersoWindow {
             .child(
                 div()
                     .px_3()
-                    .py(px(10.))
+                    .py(ui(10.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("{} changed", count(files, "file"))),
             )
             .child(
                 div()
                     .flex_none()
-                    .h(px(28.))
+                    .h(ui(28.))
                     .px_3()
                     .flex()
                     .items_center()
@@ -87,9 +87,9 @@ impl VersoWindow {
                     .border_b_1()
                     .border_color(rgb(theme::ROW_LINE))
                     .child(muted("File").flex_1())
-                    .child(muted("What changed").w(px(KIND_WIDTH)))
-                    .child(muted("Lines").w(px(LINES_WIDTH)))
-                    .child(muted("Git").w(px(GIT_WIDTH))),
+                    .child(muted("What changed").w(ui(KIND_WIDTH)))
+                    .child(muted("Lines").w(ui(LINES_WIDTH)))
+                    .child(muted("Git").w(ui(GIT_WIDTH))),
             )
             .child(
                 uniform_list(

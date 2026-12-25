@@ -1,13 +1,13 @@
 //! The popup that finds files by name and commands.
 
 use crate::command::Command;
-use crate::theme;
+use crate::theme::{self, rgb, ui};
 use crate::tree::Folder;
 use crate::window::{ellipsis, list_row, muted};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, KeyBinding, ScrollStrategy, SharedString,
-    Stateful, Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
-    rgb, uniform_list,
+    Stateful, Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*,
+    uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -163,14 +163,14 @@ impl Palette {
 
     fn row(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let row = list_row(("result", index), index == self.selected)
-            .h(px(ROW_HEIGHT))
+            .h(ui(ROW_HEIGHT))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = index;
                 this.confirm(cx);
             }));
         match &self.results[index] {
             Found::Command(command) => row
-                .child(muted(format!("{:?}", command.group())).w(px(40.)))
+                .child(muted(format!("{:?}", command.group())).w(ui(40.)))
                 .child(ellipsis(command.name()))
                 .children(command.shortcut(window).map(muted)),
             Found::File { path, changed } => {
@@ -195,12 +195,12 @@ impl Render for Palette {
             .on_action(cx.listener(|_, _: &Close, _, cx| cx.emit(PaletteEvent::Close)))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(PaletteEvent::Close)))
             .occlude()
-            .w(px(640.))
+            .w(ui(640.))
             .py_1()
             .bg(rgb(theme::HOVERED))
             .border_1()
             .border_color(rgb(theme::CONTROL_LINE))
-            .rounded(px(6.))
+            .rounded(ui(6.))
             .shadow_lg()
             .child(Input::new(&self.input).appearance(false))
             .child(
@@ -212,7 +212,7 @@ impl Render for Palette {
                     }),
                 )
                 .track_scroll(&self.scroll)
-                .h(px(ROW_HEIGHT * rows as f32)),
+                .h(ui(ROW_HEIGHT * rows as f32)),
             )
             .children(nothing.then(|| muted("Nothing found").px_3().py_1()))
     }

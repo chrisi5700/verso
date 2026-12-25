@@ -2,7 +2,7 @@
 
 use crate::command::Command;
 use crate::document::Document;
-use crate::theme::{self, LINE_HEIGHT};
+use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
     Mode, VersoWindow, command_button, count, ellipsis, list_row, muted, notice, panel_heading,
     segments,
@@ -10,7 +10,7 @@ use crate::window::{
 use gpui::{
     AnyElement, App, Context, FontWeight, IntoElement, ListHorizontalSizingBehavior,
     ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window, div, font, point,
-    prelude::*, px, rgb, uniform_list,
+    prelude::*, px, uniform_list,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -25,6 +25,8 @@ pub(crate) struct CodePane {
     mode: Mode,
     /// In [`Mode::InPlace`], whether the old version is showing.
     swapped: bool,
+    /// In [`Mode::Below`], whether the old version is put away.
+    hidden: bool,
     unfolded: BTreeSet<usize>,
     current: usize,
     main: Listing,
@@ -62,6 +64,7 @@ impl Default for CodePane {
             content: Content::Loading { slow: false },
             mode: Mode::Below,
             swapped: false,
+            hidden: false,
             unfolded: BTreeSet::new(),
             current: 0,
             main: Listing::default(),
@@ -85,10 +88,10 @@ impl Listing {
     /// The columns that may be on screen, with some to spare.
     fn visible_columns(&self, window: &Window, cx: &App) -> Columns {
         let text = cx.text_system();
-        let font = text.resolve_font(&font(theme::CODE_FONT));
+        let font = text.resolve_font(&font(theme::code_font()));
         let width = text
-            .ch_advance(font, theme::CODE_SIZE)
-            .unwrap_or(theme::CODE_SIZE);
+            .ch_advance(font, theme::code_size())
+            .unwrap_or(theme::code_size());
         let left = -self.scroll.0.borrow().base_handle.offset().x;
         let right = left + window.viewport_size().width;
         let column = |x: gpui::Pixels| (x / width).max(0.) as usize;
@@ -111,7 +114,7 @@ impl Listing {
         }
         let row = row_of_block(&self.rows, blocks, block);
         let state = self.scroll.0.borrow();
-        let down = LINE_HEIGHT * row as f32 + state.base_handle.offset().y;
+        let down = line_height() * row as f32 + state.base_handle.offset().y;
         let height = state.base_handle.bounds().size.height;
         (down >= px(0.) && down < height).then_some(down)
     }
@@ -127,7 +130,7 @@ impl Listing {
         let mut state = self.scroll.0.borrow_mut();
         state.deferred_scroll_to_item = None;
         let x = state.base_handle.offset().x;
-        let y = (down - LINE_HEIGHT * row as f32).min(px(0.));
+        let y = (down - line_height() * row as f32).min(px(0.));
         state.base_handle.set_offset(point(x, y));
     }
 
@@ -135,12 +138,12 @@ impl Listing {
     /// below the top it is.
     fn line_near_top(&self, lead: usize) -> Option<(Side, usize, gpui::Pixels)> {
         let offset = self.scroll.0.borrow().base_handle.offset().y;
-        let top = (-offset / LINE_HEIGHT).max(0.) as usize;
+        let top = (-offset / line_height()).max(0.) as usize;
         (top + lead..self.rows.len())
             .chain((0..self.rows.len()).rev())
             .find_map(|index| match self.rows[index] {
                 Row::Line { side, line, .. } => {
-                    Some((side, line, LINE_HEIGHT * index as f32 + offset))
+                    Some((side, line, line_height() * index as f32 + offset))
                 }
                 _ => None,
             })
@@ -152,6 +155,7 @@ impl CodePane {
     pub fn clear(&mut self) {
         *self = Self {
             mode: self.mode,
+            hidden: self.hidden,
             ..Self::default()
         };
     }
@@ -232,6 +236,7 @@ impl CodePane {
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.swapped = false;
+        self.hidden = false;
         if mode == Mode::Unfolded {
             self.unfolded.insert(self.current);
         }
@@ -246,10 +251,7 @@ impl CodePane {
             return;
         }
         match self.mode {
-            Mode::Below => {
-                self.mode = Mode::InPlace;
-                self.swap();
-            }
+            Mode::Below => self.hidden = !self.hidden,
             Mode::InPlace => self.swap(),
             Mode::Unfolded => self.toggle_fold(self.current),
         }
@@ -366,11 +368,11 @@ impl CodePane {
     ) -> AnyElement {
         let kind = document.blocks[index].kind();
         list_row(("change", index), index == self.current)
-            .child(bar(Some(kind)).h(px(14.)))
+            .child(bar(Some(kind)).h(ui(14.)))
             .child(
                 ellipsis(document.changes[index].summary.clone())
-                    .font_family(theme::CODE_FONT)
-                    .text_size(px(12.)),
+                    .font_family(theme::code_font())
+                    .text_size(ui(12.)),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.code.select(index);
@@ -400,7 +402,7 @@ impl CodePane {
                     .flex_1(),
             )
             .children(self.summary(document))
-            .when(both && self.mode == Mode::Below, |pane| {
+            .when(both && self.mode == Mode::Below && !self.hidden, |pane| {
                 pane.child(
                     self.listing("old-code", &self.old, document, window, cx)
                         .flex_none()
@@ -416,50 +418,33 @@ impl CodePane {
         both: bool,
         cx: &mut Context<VersoWindow>,
     ) -> impl IntoElement + use<> {
-        let mode = |label, command, mode, cx: &mut Context<VersoWindow>| {
-            command_button(label, command, self.mode == mode, cx)
+        let (label, on) = match self.mode {
+            Mode::Below if self.hidden => ("Show old code", false),
+            Mode::Below => ("Hide old code", true),
+            Mode::InPlace if self.swapped => ("Show new code", true),
+            Mode::InPlace => ("Show old code", false),
+            Mode::Unfolded if self.unfolded.contains(&self.current) => ("Fold old code", true),
+            Mode::Unfolded => ("Unfold old code", false),
         };
-        let modes = both.then(|| {
-            segments()
-                .child(mode("Below", Command::OldCodeBelow, Mode::Below, cx))
-                .child(mode("In place", Command::OldCodeInPlace, Mode::InPlace, cx))
-                .child(mode(
-                    "Unfolded",
-                    Command::OldCodeUnfolded,
-                    Mode::Unfolded,
-                    cx,
-                ))
-        });
-        let swap = (both && self.mode == Mode::InPlace).then(|| {
-            let label = match self.swapped {
-                true => "Switch to after",
-                false => "Switch to before",
-            };
-            segments().child(command_button(
-                label,
-                Command::ToggleOldCode,
-                self.swapped,
-                cx,
-            ))
-        });
+        let toggle =
+            both.then(|| segments().child(command_button(label, Command::ToggleOldCode, on, cx)));
         let only = match (document.before.lines.is_empty(), document.blocks.is_empty()) {
             (_, true) => "No lines changed",
             (true, _) => "New file",
             (false, _) => "Deleted file",
         };
         div()
-            .h(px(34.))
+            .h(ui(34.))
             .flex_none()
-            .px(px(10.))
+            .px(ui(10.))
             .flex()
             .items_center()
             .gap_2()
             .bg(rgb(theme::PANEL))
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .child(muted(if both { "Old code" } else { only }))
-            .children(modes)
-            .children(swap)
+            .children((!both).then(|| muted(only)))
+            .children(toggle)
             .child(div().flex_1())
             .when(!document.blocks.is_empty(), |bar| {
                 bar.child(command_button(
@@ -494,7 +479,7 @@ impl CodePane {
         let position = format!("{} of {}", self.current + 1, document.blocks.len());
         Some(
             div()
-                .h(px(30.))
+                .h(ui(30.))
                 .flex_none()
                 .px_3()
                 .flex()
@@ -503,7 +488,7 @@ impl CodePane {
                 .bg(rgb(theme::CHROME))
                 .border_t_1()
                 .border_color(rgb(theme::BORDER))
-                .child(bar(Some(kind)).h(px(14.)))
+                .child(bar(Some(kind)).h(ui(14.)))
                 .child(ellipsis(place).font_weight(FontWeight::SEMIBOLD))
                 .child(
                     div()
@@ -552,9 +537,9 @@ impl CodePane {
             .min_h_0()
             .w_full()
             .bg(rgb(if old { theme::OLD_CODE } else { theme::EDITOR }))
-            .font_family(theme::CODE_FONT)
-            .text_size(theme::CODE_SIZE)
-            .line_height(LINE_HEIGHT)
+            .font_family(theme::code_font())
+            .text_size(theme::code_size())
+            .line_height(line_height())
             .child(list)
     }
 }
@@ -574,7 +559,7 @@ fn code_row(
     let kind = block.map(|block| document.blocks[block].kind());
     let base = div()
         .id(index)
-        .h(LINE_HEIGHT)
+        .h(line_height())
         .w_full()
         .flex()
         .whitespace_nowrap()
@@ -588,11 +573,11 @@ fn code_row(
                     cx.notify();
                 }))
         });
-    let label = |text: String, colour: u32| {
+    let label = |text: String, colour: theme::Color| {
         div()
-            .pl(px(68.))
-            .font_family(theme::UI_FONT)
-            .text_size(px(13.))
+            .pl(ui(68.))
+            .font_family(theme::ui_font())
+            .text_size(ui(13.))
             .text_color(rgb(colour))
             .child(text)
     };
@@ -607,9 +592,9 @@ fn code_row(
             })
             .child(
                 div()
-                    .w(px(52.))
+                    .w(ui(52.))
                     .flex_none()
-                    .pr(px(10.))
+                    .pr(ui(10.))
                     .text_right()
                     .text_color(rgb(theme::LINE_NUMBER))
                     .child(number.to_string()),
@@ -647,8 +632,8 @@ fn code_row(
                 .child(
                     div()
                         .pl_3()
-                        .font_family(theme::UI_FONT)
-                        .text_size(px(13.))
+                        .font_family(theme::ui_font())
+                        .text_size(ui(13.))
                         .text_color(rgb(theme::LINK))
                         .child("Fold away"),
                 )
@@ -660,9 +645,9 @@ fn code_row(
 fn function_heading(name: SharedString) -> AnyElement {
     div()
         .w_full()
-        .h(px(24.))
+        .h(ui(24.))
         .px_3()
-        .pt(px(5.))
+        .pt(ui(5.))
         .truncate()
         .text_color(rgb(theme::MUTED))
         .child(name)
@@ -703,7 +688,7 @@ pub(crate) mod tests {
     /// The row at the top of the main listing, and the text of line `down`.
     fn visible(view: &VersoWindow, down: usize) -> String {
         let offset = view.code.main.scroll.0.borrow().base_handle.offset().y;
-        let top = (-offset / LINE_HEIGHT).round() as usize;
+        let top = (-offset / line_height()).round() as usize;
         match view.code.main.rows[top + down] {
             Row::Line { side, line, .. } => {
                 let document = view.code.document().unwrap();
@@ -726,7 +711,7 @@ pub(crate) mod tests {
         git(directory, &["add", "."]);
         git(directory, &["commit", "-q", "-m", "base"]);
         std::fs::write(&path, new).unwrap();
-        cx.update(crate::init);
+        cx.update(|cx| crate::init(None, cx));
         let repository = Repository::discover(directory).unwrap();
         let (view, cx) = cx.add_window_view(|window, cx| VersoWindow::new(repository, window, cx));
         settle(cx);
@@ -760,7 +745,10 @@ pub(crate) mod tests {
         });
 
         // The old version is fifty rows shorter above this point.
-        view.update(cx, |view, cx| view.toggle_old_code(cx));
+        view.update(cx, |view, cx| {
+            view.set_mode(Mode::InPlace, cx);
+            view.toggle_old_code(cx);
+        });
         settle(cx);
         view.read_with(cx, |view, _| {
             assert_eq!(visible(view, LEAD), "line 200");
@@ -779,7 +767,10 @@ pub(crate) mod tests {
         let old = numbered(0..400);
         let new = numbered(0..100) + &numbered(140..400);
         let (view, cx) = open(directory.path(), [&old, &new], cx);
-        view.update(cx, |view, cx| view.toggle_old_code(cx));
+        view.update(cx, |view, cx| {
+            view.set_mode(Mode::InPlace, cx);
+            view.toggle_old_code(cx);
+        });
         settle(cx);
         view.read_with(cx, |view, _| assert_eq!(visible(view, LEAD), "line 100"));
     }
@@ -790,6 +781,8 @@ pub(crate) mod tests {
         let old = numbered(0..400);
         let new = format!("added\n{old}");
         let (view, cx) = open(directory.path(), [&old, &new], cx);
+        view.update(cx, |view, cx| view.set_mode(Mode::InPlace, cx));
+        settle(cx);
         view.update(cx, |view, _| {
             view.code.main.place_line(Side::After, 301, px(0.));
         });

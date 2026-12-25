@@ -1,65 +1,179 @@
-//! Colours and sizes from the mockups.
+//! Colours, fonts and sizes. They come from the settings and are read while
+//! drawing and by background threads, so they are kept outside the app state.
 
-use gpui::{App, Hsla, Pixels, Rgba, px, rgb};
+use gpui::{App, Hsla, Pixels, Rgba, SharedString, Window, px};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, RwLock};
 use verso_review::BlockKind;
 use verso_syntax::Token;
 
-pub const UI_FONT: &str = "Inter";
-pub const CODE_FONT: &str = "JetBrains Mono";
-pub const CODE_SIZE: Pixels = px(14.);
-pub const LINE_HEIGHT: Pixels = px(21.);
+pub const DEFAULT_UI_FONT: &str = "Inter";
+pub const DEFAULT_CODE_FONT: &str = "JetBrains Mono";
+pub const DEFAULT_UI_SIZE: f32 = 13.;
+pub const DEFAULT_CODE_SIZE: f32 = 14.;
 
-pub const CHROME: u32 = 0x2a2c31;
-pub const PANEL: u32 = 0x232529;
-pub const EDITOR: u32 = 0x1a1b1e;
-pub const OLD_CODE: u32 = 0x211d1a;
-pub const OLD_HEADING: u32 = 0x2e2620;
-pub const BORDER: u32 = 0x17181b;
-pub const ROW_LINE: u32 = 0x2f3238;
-pub const CONTROL_LINE: u32 = 0x454952;
+/// A colour that depends on the theme.
+#[derive(Clone, Copy, Debug)]
+pub struct Color(usize);
 
-pub const TEXT: u32 = 0xd9dce1;
-pub const MUTED: u32 = 0xa6acb6;
-pub const LINE_NUMBER: u32 = 0x858c97;
-pub const LINK: u32 = 0x8db9f5;
-pub const OLD_TEXT: u32 = 0xd3b8a2;
+macro_rules! colors {
+    ($($constant:ident $name:literal $dark:literal $light:literal,)+) => {
+        colors!(@constants 0usize; $($constant)+);
+        /// The name in the settings file, and the dark and light values.
+        pub const COLORS: &[(&str, u32, u32)] = &[$(($name, $dark, $light)),+];
+    };
+    (@constants $index:expr; $constant:ident $($rest:ident)*) => {
+        pub const $constant: Color = Color($index);
+        colors!(@constants $index + 1; $($rest)*);
+    };
+    (@constants $index:expr;) => {};
+}
 
-pub const SELECTED: u32 = 0x2f4668;
-pub const HOVERED: u32 = 0x33363c;
-pub const PRESSED: u32 = 0x46536a;
-pub const CURRENT_CHANGE: u32 = 0x282f3a;
-pub const CHANGED_TEXT: u32 = 0x28486e;
-pub const CHANGED_OLD_TEXT: u32 = 0x5a3a20;
+colors! {
+    CHROME "chrome" 0x2a2c31 0xe9eaed,
+    PANEL "panel" 0x232529 0xf3f4f6,
+    EDITOR "editor" 0x1a1b1e 0xffffff,
+    OLD_CODE "old-code" 0x211d1a 0xfbf5ee,
+    OLD_HEADING "old-heading" 0x2e2620 0xf3e6d8,
+    BORDER "border" 0x17181b 0xd5d7dc,
+    ROW_LINE "row-line" 0x2f3238 0xe4e6ea,
+    CONTROL_LINE "control-line" 0x454952 0xc3c7ce,
+    TEXT "text" 0xd9dce1 0x1f2328,
+    MUTED "muted" 0xa6acb6 0x59616d,
+    LINE_NUMBER "line-number" 0x858c97 0x767e8a,
+    LINK "link" 0x8db9f5 0x1f5fbf,
+    OLD_TEXT "old-text" 0xd3b8a2 0x8a5a33,
+    SELECTED "selected" 0x2f4668 0xcfe0f7,
+    HOVERED "hovered" 0x33363c 0xe2e5ea,
+    PRESSED "pressed" 0x46536a 0xc9d3e3,
+    CURRENT_CHANGE "current-change" 0x282f3a 0xeef4fc,
+    CHANGED_TEXT "changed-text" 0x28486e 0xbcd8fb,
+    CHANGED_OLD_TEXT "changed-old-text" 0x5a3a20 0xf6cfa8,
+    ADDED "added" 0x62c4ab 0x1a7f64,
+    REMOVED "removed" 0xf5a777 0xb3541e,
+    PARTIAL "partial" 0xe0b050 0x9a6b00,
+    ACCENT "accent" 0x5b9bf0 0x2f6fd0,
+    BAR_ADDED "bar-added" 0x4fb39a 0x3aa588,
+    BAR_REMOVED "bar-removed" 0xf08a4b 0xe07a35,
+    KEYWORD "keyword" 0xc99be8 0x8a3fb5,
+    TYPE "type" 0x79c0cf 0x1c7a8c,
+    LITERAL "literal" 0xc7b07a 0x8a6a12,
+}
 
-pub const ADDED: u32 = 0x62c4ab;
-pub const REMOVED: u32 = 0xf5a777;
-pub const PARTIAL: u32 = 0xe0b050;
-pub const ACCENT: u32 = 0x5b9bf0;
+static CURRENT: [AtomicU32; COLORS.len()] = {
+    let mut colors = [const { AtomicU32::new(0) }; COLORS.len()];
+    let mut index = 0;
+    while index < COLORS.len() {
+        colors[index] = AtomicU32::new(COLORS[index].1);
+        index += 1;
+    }
+    colors
+};
+
+struct Fonts {
+    ui: SharedString,
+    code: SharedString,
+    ui_size: f32,
+    code_size: f32,
+}
+
+static FONTS: LazyLock<RwLock<Fonts>> = LazyLock::new(|| {
+    RwLock::new(Fonts {
+        ui: DEFAULT_UI_FONT.into(),
+        code: DEFAULT_CODE_FONT.into(),
+        ui_size: DEFAULT_UI_SIZE,
+        code_size: DEFAULT_CODE_SIZE,
+    })
+});
+
+fn fonts() -> std::sync::RwLockReadGuard<'static, Fonts> {
+    FONTS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn rgb(color: Color) -> Rgba {
+    gpui::rgb(CURRENT[color.0].load(Ordering::Relaxed))
+}
+
+/// A length in the interface, which grows and shrinks with its font.
+pub fn ui(length: f32) -> Pixels {
+    px((length * fonts().ui_size / DEFAULT_UI_SIZE).round())
+}
+
+pub fn ui_font() -> SharedString {
+    fonts().ui.clone()
+}
+
+pub fn code_font() -> SharedString {
+    fonts().code.clone()
+}
+
+pub fn code_size() -> Pixels {
+    px(fonts().code_size)
+}
+
+pub fn line_height() -> Pixels {
+    px((fonts().code_size * 1.5).round())
+}
 
 pub fn block(kind: BlockKind) -> Rgba {
     rgb(match kind {
-        BlockKind::Added => 0x4fb39a,
-        BlockKind::Removed => 0xf08a4b,
+        BlockKind::Added => BAR_ADDED,
+        BlockKind::Removed => BAR_REMOVED,
         BlockKind::Edited => ACCENT,
     })
 }
 
 pub fn token(token: Token) -> Rgba {
     rgb(match token {
-        Token::Keyword => 0xc99be8,
-        Token::Type => 0x79c0cf,
-        Token::Literal => 0xc7b07a,
+        Token::Keyword => KEYWORD,
+        Token::Type => TYPE,
+        Token::Literal => LITERAL,
     })
 }
 
-/// Gives ready-made components such as menus the same look.
-pub fn apply(cx: &mut App) {
+/// What the settings say about the look.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub dark: bool,
+    /// Colours that replace those of the theme, by position in [`COLORS`].
+    pub colors: Vec<(usize, u32)>,
+    pub ui_font: String,
+    pub code_font: String,
+    pub ui_size: f32,
+    pub code_size: f32,
+}
+
+pub fn apply(look: &Look, cx: &mut App) {
+    for (current, (_, dark, light)) in CURRENT.iter().zip(COLORS) {
+        let color = if look.dark { dark } else { light };
+        current.store(*color, Ordering::Relaxed);
+    }
+    for &(index, color) in &look.colors {
+        CURRENT[index].store(color, Ordering::Relaxed);
+    }
+    *FONTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Fonts {
+        ui: look.ui_font.clone().into(),
+        code: look.code_font.clone().into(),
+        ui_size: look.ui_size,
+        code_size: look.code_size,
+    };
+
+    // Ready-made components such as menus get the same look.
     use gpui_component::{Theme, ThemeMode};
-    Theme::change(ThemeMode::Dark, None, cx);
+    let mode = if look.dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
-        let color = |hex| Hsla::from(rgb(hex));
-        theme.font_family = UI_FONT.into();
-        theme.mono_font_family = CODE_FONT.into();
+        let color = |color| Hsla::from(rgb(color));
+        theme.font_family = ui_font();
+        theme.mono_font_family = code_font();
         theme.background = color(EDITOR);
         theme.foreground = color(TEXT);
         theme.border = color(CONTROL_LINE);
@@ -71,4 +185,9 @@ pub fn apply(cx: &mut App) {
         theme.caret = color(TEXT);
         theme.selection = color(SELECTED);
     });
+}
+
+/// Ready-made components measure in multiples of this.
+pub fn set_component_scale(window: &mut Window) {
+    window.set_rem_size(ui(15.));
 }

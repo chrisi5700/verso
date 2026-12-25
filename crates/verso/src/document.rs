@@ -2,7 +2,7 @@
 //! versions, so it runs on a background thread.
 
 use crate::project::ChangedFile;
-use gpui::{HighlightStyle, SharedString, rgb};
+use gpui::{HighlightStyle, SharedString};
 use std::ops::Range;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use verso_core::LineIndex;
@@ -158,7 +158,7 @@ impl Source {
     }
 
     /// Splits the text into styled lines, marking the `changed` ranges.
-    fn style(&self, changed: &[Range<usize>], background: u32) -> Text {
+    fn style(&self, changed: &[Range<usize>], background: theme::Color) -> Text {
         let mut tokens = self.syntax.tokens.as_slice();
         let mut changed = changed;
         let mut start = 0;
@@ -190,7 +190,7 @@ impl Source {
                 .filter_map(on_line)
                 .map(|range| {
                     let style = HighlightStyle {
-                        background_color: Some(rgb(background).into()),
+                        background_color: Some(theme::rgb(background).into()),
                         ..HighlightStyle::default()
                     };
                     (range, style)
@@ -308,7 +308,7 @@ mod tests {
         let text = "\tlet ñ = 1;\r\n/* a\n b */ x";
         let marked = text.find("let ñ").unwrap();
         let mark = marked..marked + "let ñ".len();
-        let styled = source(text).style(std::slice::from_ref(&mark), 0);
+        let styled = source(text).style(std::slice::from_ref(&mark), theme::CHANGED_TEXT);
         assert_eq!(styled.lines[0].text, "    let ñ = 1;");
         assert_eq!(
             pieces(&styled),

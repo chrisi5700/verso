@@ -1,0 +1,498 @@
+//! The user's settings: a TOML file that can be edited by hand or through the
+//! settings page. Values that make no sense are reported and the last good
+//! ones stay in force.
+
+use crate::command::{self, Command};
+use crate::theme::{self, COLORS, Look};
+use crate::window::{Files, Mode};
+use gpui::{App, Global, Keystroke, WindowAppearance};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::SystemTime;
+use toml_edit::{DocumentMut, Item, Table, Value};
+
+pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=32.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    pub colors: Vec<(usize, u32)>,
+    pub ui_font: String,
+    pub ui_size: f32,
+    pub code_font: String,
+    pub code_size: f32,
+    pub old_code: Mode,
+    pub changes: Files,
+    /// Shortcuts that differ from the default. An empty one means none.
+    pub shortcuts: BTreeMap<&'static str, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::Dark,
+            colors: Vec::new(),
+            ui_font: theme::DEFAULT_UI_FONT.into(),
+            ui_size: theme::DEFAULT_UI_SIZE,
+            code_font: theme::DEFAULT_CODE_FONT.into(),
+            code_size: theme::DEFAULT_CODE_SIZE,
+            old_code: Mode::Below,
+            changes: Files::List,
+            shortcuts: BTreeMap::new(),
+        }
+    }
+}
+
+pub const THEMES: [(&str, ThemeChoice); 3] = [
+    ("dark", ThemeChoice::Dark),
+    ("light", ThemeChoice::Light),
+    ("system", ThemeChoice::System),
+];
+pub const OLD_CODE: [(&str, Mode); 3] = [
+    ("below", Mode::Below),
+    ("in-place", Mode::InPlace),
+    ("unfolded", Mode::Unfolded),
+];
+pub const CHANGES: [(&str, Files); 2] = [("list", Files::List), ("tree", Files::Tree)];
+
+impl Settings {
+    /// Reads the file, keeping what `last` says wherever it cannot be used.
+    fn parse(document: &DocumentMut, last: &Self) -> (Self, Vec<String>) {
+        let mut reader = Reader {
+            problems: Vec::new(),
+        };
+        let mut settings = Self::default();
+        for (key, item) in document.iter() {
+            let last = last.clone();
+            match key {
+                "theme" => settings.theme = reader.choice(key, item, &THEMES, last.theme),
+                "old-code" => {
+                    settings.old_code = reader.choice(key, item, &OLD_CODE, last.old_code);
+                }
+                "changes" => {
+                    settings.changes = reader.choice(key, item, &CHANGES, last.changes);
+                }
+                "font" => {
+                    for (key, item) in reader.table(key, item) {
+                        let name = format!("font.{key}");
+                        let last = last.clone();
+                        match key {
+                            "interface" => {
+                                settings.ui_font = reader.text(&name, item, last.ui_font);
+                            }
+                            "interface-size" => {
+                                settings.ui_size = reader.size(&name, item, last.ui_size);
+                            }
+                            "code" => {
+                                settings.code_font = reader.text(&name, item, last.code_font);
+                            }
+                            "code-size" => {
+                                settings.code_size = reader.size(&name, item, last.code_size);
+                            }
+                            _ => reader.unknown(&name),
+                        }
+                    }
+                }
+                "colors" => {
+                    for (key, item) in reader.table(key, item) {
+                        let name = format!("colors.{key}");
+                        let Some(index) = COLORS.iter().position(|color| color.0 == key) else {
+                            reader.unknown(&name);
+                            continue;
+                        };
+                        let color = item.as_str().and_then(parse_color);
+                        let old = last.colors.iter().find(|(i, _)| *i == index);
+                        if color.is_none() {
+                            reader.problem(&name, "should look like \"#1a2b3c\"");
+                        }
+                        let color = color.or(old.map(|(_, color)| *color));
+                        settings.colors.extend(color.map(|color| (index, color)));
+                    }
+                }
+                "shortcuts" => {
+                    for (key, item) in reader.table(key, item) {
+                        let name = format!("shortcuts.{key}");
+                        let Some(command) = Command::from_id(key) else {
+                            reader.unknown(&name);
+                            continue;
+                        };
+                        match item.as_str().filter(|keys| valid_shortcut(keys)) {
+                            Some(keys) => {
+                                settings.shortcuts.insert(command.id(), keys.to_owned());
+                            }
+                            None => {
+                                reader.problem(&name, "is not a shortcut, such as \"ctrl-p\"");
+                                let old = last.shortcuts.get(command.id());
+                                let old = old.map(|keys| (command.id(), keys.clone()));
+                                settings.shortcuts.extend(old);
+                            }
+                        }
+                    }
+                }
+                _ => reader.unknown(key),
+            }
+        }
+        for (first, second, keys) in settings.conflicts() {
+            reader.problems.push(format!(
+                "{keys} is used for both \"{}\" and \"{}\"",
+                first.name(),
+                second.name()
+            ));
+        }
+        (settings, reader.problems)
+    }
+
+    /// The shortcut for a command, if it has one.
+    pub fn shortcut(&self, command: Command) -> Option<String> {
+        let keys = match self.shortcuts.get(command.id()) {
+            Some(keys) => keys,
+            None => command.default_keys()?,
+        };
+        (!keys.is_empty()).then(|| command::expand(keys))
+    }
+
+    /// Pairs of commands with the same shortcut.
+    pub fn conflicts(&self) -> Vec<(Command, Command, String)> {
+        let mut seen = BTreeMap::new();
+        let mut conflicts = Vec::new();
+        for &command in Command::ALL {
+            let Some(keys) = self.shortcut(command) else {
+                continue;
+            };
+            match seen.get(&keys) {
+                Some(&first) => conflicts.push((first, command, keys)),
+                None => drop(seen.insert(keys, command)),
+            }
+        }
+        conflicts
+    }
+}
+
+struct Reader {
+    problems: Vec<String>,
+}
+
+impl Reader {
+    fn problem(&mut self, name: &str, problem: &str) {
+        self.problems.push(format!("{name} {problem}"));
+    }
+
+    fn unknown(&mut self, name: &str) {
+        self.problem(name, "is not a setting");
+    }
+
+    fn table<'a>(&mut self, name: &str, item: &'a Item) -> Vec<(&'a str, &'a Item)> {
+        match item.as_table_like() {
+            Some(table) => table.iter().collect(),
+            None => {
+                self.problem(name, "should be a section");
+                Vec::new()
+            }
+        }
+    }
+
+    fn choice<T: Copy>(&mut self, name: &str, item: &Item, all: &[(&str, T)], last: T) -> T {
+        let text = item.as_str();
+        match all.iter().find(|(choice, _)| Some(*choice) == text) {
+            Some((_, value)) => *value,
+            None => {
+                let names: Vec<_> = all.iter().map(|(name, _)| *name).collect();
+                self.problem(name, &format!("should be one of {}", names.join(", ")));
+                last
+            }
+        }
+    }
+
+    fn text(&mut self, name: &str, item: &Item, last: String) -> String {
+        match item.as_str() {
+            Some(text) if !text.trim().is_empty() => text.to_owned(),
+            _ => {
+                self.problem(name, "should be text in quotes");
+                last
+            }
+        }
+    }
+
+    fn size(&mut self, name: &str, item: &Item, last: f32) -> f32 {
+        let number = item.as_float().or(item.as_integer().map(|n| n as f64));
+        match number.map(|number| number as f32) {
+            Some(size) if FONT_SIZES.contains(&size) => size,
+            _ => {
+                let (from, to) = FONT_SIZES.into_inner();
+                self.problem(name, &format!("should be a number from {from} to {to}"));
+                last
+            }
+        }
+    }
+}
+
+fn parse_color(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix('#').filter(|digits| digits.len() == 6)?;
+    u32::from_str_radix(digits, 16).ok()
+}
+
+fn valid_shortcut(keys: &str) -> bool {
+    let keys = command::expand(keys);
+    keys.split_whitespace()
+        .all(|key| Keystroke::parse_with_os(key, command::current_os()).is_ok())
+}
+
+/// The settings in force and where they came from.
+struct Store {
+    settings: Settings,
+    problems: Vec<String>,
+    document: DocumentMut,
+    /// `None` keeps everything in memory, for tests.
+    path: Option<PathBuf>,
+    modified: Option<SystemTime>,
+}
+
+impl Global for Store {}
+
+pub fn default_path() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("verso").join("settings.toml"))
+}
+
+/// Puts the settings in force. Must be called before anything else here.
+pub fn init(path: Option<PathBuf>, cx: &mut App) {
+    cx.set_global(Store {
+        settings: Settings::default(),
+        problems: Vec::new(),
+        document: DocumentMut::new(),
+        path,
+        modified: None,
+    });
+    apply(cx);
+    reload(cx);
+}
+
+pub fn get(cx: &App) -> &Settings {
+    &cx.global::<Store>().settings
+}
+
+pub fn problems(cx: &App) -> &[String] {
+    &cx.global::<Store>().problems
+}
+
+pub fn path(cx: &App) -> Option<PathBuf> {
+    cx.global::<Store>().path.clone()
+}
+
+/// Reads the file again if it was edited.
+pub fn reload(cx: &mut App) {
+    let store = cx.global::<Store>();
+    let Some(path) = &store.path else {
+        return;
+    };
+    let modified = path.metadata().and_then(|data| data.modified()).ok();
+    if modified == store.modified {
+        return;
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            let problem = format!("The settings file could not be read: {error}");
+            let store = cx.global_mut::<Store>();
+            store.modified = modified;
+            store.problems = vec![problem];
+            return;
+        }
+    };
+    let parsed = text.parse::<DocumentMut>();
+    let store = cx.global_mut::<Store>();
+    store.modified = modified;
+    match parsed {
+        Ok(document) => {
+            store.document = document;
+            use_document(cx);
+        }
+        Err(error) => {
+            store.problems = vec![format!("The settings file has a mistake: {error}")];
+        }
+    }
+}
+
+/// Changes one setting, or with `None` returns it to the default. The rest of
+/// the file, including comments, stays as it is.
+pub fn set(section: Option<&str>, key: &str, value: Option<Value>, cx: &mut App) {
+    // Edits made outside must not be lost.
+    reload(cx);
+    let store = cx.global_mut::<Store>();
+    let mistake = |problem: &String| problem.starts_with("The settings file");
+    if store.problems.iter().any(mistake) {
+        // Writing now would destroy what the user is in the middle of typing.
+        return;
+    }
+    let mut document = store.document.clone();
+    let table = match section {
+        None => Some(document.as_table_mut()),
+        Some(name) => document
+            .entry(name)
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_mut(),
+    };
+    let Some(table) = table else {
+        store.problems = vec![format!("{} should be a section", section.unwrap_or(key))];
+        return;
+    };
+    match value {
+        Some(value) => drop(table.insert(key, Item::Value(value))),
+        None => drop(table.remove(key)),
+    }
+    if let Some(path) = &store.path {
+        if let Err(error) = write(path, &document.to_string()) {
+            store.problems = vec![format!("The settings could not be saved: {error}")];
+            return;
+        }
+        store.modified = path.metadata().and_then(|data| data.modified()).ok();
+    }
+    store.document = document;
+    use_document(cx);
+}
+
+/// Replaces the file in one step, so that a crash cannot leave half of it.
+fn write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    // Settings are often a link into a folder of dotfiles.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let temporary = path.with_extension("toml.new");
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(temporary, path)
+}
+
+fn use_document(cx: &mut App) {
+    let store = cx.global_mut::<Store>();
+    let (settings, problems) = Settings::parse(&store.document, &store.settings);
+    store.problems = problems;
+    if settings != store.settings {
+        store.settings = settings;
+        apply(cx);
+    }
+}
+
+/// Also called when the system switches between light and dark.
+pub fn apply(cx: &mut App) {
+    let settings = get(cx).clone();
+    let dark = match settings.theme {
+        ThemeChoice::Dark => true,
+        ThemeChoice::Light => false,
+        ThemeChoice::System => matches!(
+            cx.window_appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ),
+    };
+    let look = Look {
+        dark,
+        colors: settings.colors.clone(),
+        ui_font: settings.ui_font.clone(),
+        code_font: settings.code_font.clone(),
+        ui_size: settings.ui_size,
+        code_size: settings.code_size,
+    };
+    theme::apply(&look, cx);
+    command::bind(&settings, cx);
+    cx.refresh_windows();
+}
+
+/// Calls back whenever settings or their problems change.
+pub fn observe<T: 'static>(
+    cx: &mut gpui::Context<T>,
+    window: &gpui::Window,
+    changed: impl FnMut(&mut T, &mut gpui::Window, &mut gpui::Context<T>) + 'static,
+) {
+    cx.observe_global_in::<Store>(window, changed).detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn parse(text: &str) -> (Settings, Vec<String>) {
+        Settings::parse(&text.parse().unwrap(), &Settings::default())
+    }
+
+    #[test]
+    fn bad_values_are_reported_and_the_rest_is_used() {
+        let (settings, problems) = parse(
+            r##"
+            theme = "pink"
+            [font]
+            code-size = 18
+            interface-size = 900
+            [colors]
+            text = "#ffffff"
+            nothing = "#000000"
+            [shortcuts]
+            go-to-file = "hyper-p"
+            next-change = "ctrl-shift-p"
+            "##,
+        );
+        assert_eq!(settings.code_size, 18.);
+        assert_eq!(settings.ui_size, theme::DEFAULT_UI_SIZE);
+        assert_eq!(settings.colors.len(), 1);
+        assert_eq!(settings.theme, ThemeChoice::Dark);
+        let about = [
+            "theme",
+            "font.interface-size",
+            "colors.nothing",
+            "shortcuts.go-to-file",
+        ];
+        for (problem, about) in problems.iter().zip(about) {
+            assert!(problem.starts_with(about), "{problem}");
+        }
+        assert!(problems[4].contains("Search commands") && problems[4].contains("Next change"));
+        assert_eq!(problems.len(), 5);
+    }
+
+    #[gpui::test]
+    fn changes_are_saved_beside_what_the_user_wrote(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new").join("settings.toml");
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init(Some(path.clone()), cx);
+            // Not the code size, which tests running beside this one rely on.
+            set(Some("font"), "interface-size", Some(16.into()), cx);
+            assert_eq!(get(cx).ui_size, 16.);
+        });
+        let read = || std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read(), "[font]\ninterface-size = 16\n");
+
+        // An edit from outside that was not noticed yet must survive.
+        std::fs::write(&path, "# mine\ntheme = \"light\" # bright\n").unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(5);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        cx.update(|cx| {
+            set(None, "old-code", Some("unfolded".into()), cx);
+            assert_eq!(get(cx).theme, ThemeChoice::Light);
+            assert_eq!(get(cx).ui_size, theme::DEFAULT_UI_SIZE);
+            set(None, "old-code", None, cx);
+        });
+        assert_eq!(read(), "# mine\ntheme = \"light\" # bright\n");
+
+        // A file with a mistake is left alone.
+        std::fs::write(&path, "theme = ").unwrap();
+        file.set_modified(later + std::time::Duration::from_secs(5))
+            .unwrap();
+        cx.update(|cx| {
+            set(None, "theme", Some("dark".into()), cx);
+            assert_eq!(get(cx).theme, ThemeChoice::Light);
+            assert_eq!(problems(cx).len(), 1);
+            // Other tests share the colours and fonts.
+            init(None, cx);
+        });
+        assert_eq!(read(), "theme = ");
+    }
+}

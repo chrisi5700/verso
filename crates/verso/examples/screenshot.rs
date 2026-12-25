@@ -1,7 +1,7 @@
 //! Draws the window without showing it, and saves what it looks like:
 //!
 //! ```text
-//! cargo run -p verso --example screenshot -- <repository> <output directory> [file]
+//! cargo run -p verso --example screenshot -- <repository> <output directory> [file [settings]]
 //! ```
 
 #[cfg(target_os = "linux")]
@@ -14,7 +14,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let (repository, output) = match args.as_slice() {
         [repository, output, ..] => (repository, output),
-        _ => return Err("usage: screenshot <repository> <output directory> [file]".into()),
+        _ => {
+            return Err(
+                "usage: screenshot <repository> <output directory> [file [settings]]".into(),
+            );
+        }
     };
     std::fs::create_dir_all(output)?;
     let repository = verso_git::Repository::discover(repository)?;
@@ -23,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cx = HeadlessAppContext::with_platform(text, Arc::new(verso::assets()), || {
         gpui_platform::current_headless_renderer()
     });
-    cx.update(verso::init);
+    cx.update(|cx| verso::init(args.get(3).cloned(), cx));
     let window = cx.open_window(size(px(1600.), px(1000.)), |window, cx| {
         cx.new(|cx| VersoWindow::new(repository, window, cx))
     })?;
@@ -35,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     }
 
-    let steps: [(&str, Command); 10] = [
+    let steps: [(&str, Command); 11] = [
         ("1-start", Command::LayoutCode),
         ("2-next", Command::NextChange),
         ("3-in-place", Command::OldCodeInPlace),
@@ -44,8 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("6-tree", Command::ChangesAsTree),
         ("7-all-files", Command::ShowFiles),
         ("8-status", Command::ShowGitStatus),
-        ("9-go-to-file", Command::GoToFile),
-        ("10-commands", Command::SearchCommands),
+        ("9-settings", Command::OpenSettings),
+        ("10-go-to-file", Command::GoToFile),
+        ("11-commands", Command::SearchCommands),
     ];
     for (name, command) in steps {
         window.update(&mut cx, |view, window, cx| view.run(command, window, cx))?;
