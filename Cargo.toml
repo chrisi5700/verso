@@ -11,6 +11,8 @@ publish = false
 [workspace.dependencies]
 verso-core = { path = "crates/verso-core" }
 verso-git = { path = "crates/verso-git" }
+verso-review = { path = "crates/verso-review" }
+verso-syntax = { path = "crates/verso-syntax" }
 tempfile = "3"
 thiserror = "2"
 
@@ -19,3 +21,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Text shaping and layout are too slow to use without optimization.
+[profile.dev.package."*"]
+opt-level = 1
