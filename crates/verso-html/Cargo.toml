@@ -1,0 +1,22 @@
+[package]
+name = "verso-html"
+description = "HTML files drawn as pictures, without running their scripts"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyrender = "0.16"
+anyrender_vello_cpu = { version = "0.20", features = ["multithreading"] }
+# Betas change between versions, so these are exact.
+blitz-dom = { version = "=0.3.0-beta.8", features = ["complex-scripts"] }
+blitz-html = "=0.3.0-beta.8"
+blitz-paint = "=0.3.0-beta.8"
+blitz-traits = { version = "=0.3.0-beta.8", features = ["data-uri"] }
+regex = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

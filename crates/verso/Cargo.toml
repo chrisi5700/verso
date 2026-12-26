@@ -31,6 +31,7 @@ verso-core.workspace = true
 verso-edit.workspace = true
 verso-git.workspace = true
 verso-github.workspace = true
+verso-html.workspace = true
 verso-lang.workspace = true
 verso-model.workspace = true
 verso-review.workspace = true

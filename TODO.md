@@ -61,6 +61,10 @@ Everything below hangs off this, so it comes first.
 - [x] Connect an agent (US06): Claude Code, with a queue, stopping, questions
       and usage. `replay-agent` plays back a recorded session without an account.
 - [x] Markdown files rendered or as text. A file with changes opens as text.
+- [x] HTML files too, drawn by Blitz. Scripts do not run and nothing is loaded
+      from the web; a button opens the page in the browser.
+- [ ] In rendered HTML: find, and parts that stay in place while scrolling
+      (`position: sticky`), which Blitz cannot do yet.
 - [ ] Keep the reader's place when switching between the two.
 - [ ] Pictures from the web and embedded ones in rendered Markdown.
 - [ ] Colours that a formula sets itself.

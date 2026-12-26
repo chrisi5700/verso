@@ -1,7 +1,8 @@
-//! Markdown files as they are meant to be read. The text they are edited as is
-//! one command away.
+//! Markdown and HTML files as they are meant to be read. The text they are
+//! edited as is one command away.
 
 use crate::code::CodePane;
+use crate::html_view::{self, HtmlView, is_html};
 use crate::markdown;
 use crate::search::repo_path;
 use crate::theme::{self, rgb, ui};
@@ -10,6 +11,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, ImageSource, KeyDownEvent, ListOffset, SharedString, Window,
     div, prelude::*, px,
 };
+use gpui_component::ActiveTheme;
 use gpui_component::text::TextViewState;
 use std::cell::{OnceCell, RefCell};
 use std::path::{Component, Path, PathBuf};
@@ -21,6 +23,7 @@ pub(crate) struct Page {
     state: OnceCell<Entity<TextViewState>>,
     /// The text that `state` was made from.
     shown: RefCell<Option<Arc<String>>>,
+    html: html_view::Kept,
 }
 
 pub(crate) fn is_markdown(path: &str) -> bool {
@@ -43,6 +46,40 @@ impl CodePane {
             }
         }
         state
+    }
+
+    /// The HTML file at `path` as a page.
+    pub fn html_page(
+        &self,
+        focus: &FocusHandle,
+        path: PathBuf,
+        root: PathBuf,
+        cx: &mut Context<VersoWindow>,
+    ) -> Option<Entity<HtmlView>> {
+        let source = verso_html::Source {
+            html: self.document()?.after.buffer.text().clone(),
+            path,
+            dark: cx.theme().mode.is_dark(),
+        };
+        let owner = cx.weak_entity();
+        let new = || {
+            let view = HtmlView::new(source.clone(), root, focus.clone(), owner);
+            cx.new(|_| view)
+        };
+        let view = self.page.html.get_or_init(new).clone();
+        view.update(cx, |view, _| view.set_source(source));
+        Some(view)
+    }
+
+    /// The text that is selected in a page.
+    pub fn selected_in_page(&self, cx: &App) -> Option<String> {
+        let view = self.page.html.get().filter(|_| self.is_rendered())?;
+        view.read(cx).selected().map(str::to_owned)
+    }
+
+    pub fn is_html(&self) -> bool {
+        self.document()
+            .is_some_and(|document| is_html(&document.path().to_string()))
     }
 
     /// The file at `path` as formatted text.
@@ -135,6 +172,19 @@ impl CodePane {
 }
 
 impl VersoWindow {
+    /// Whether there is a file on disk that a browser can show.
+    pub(crate) fn can_open_in_browser(&self) -> bool {
+        let code = self.code();
+        code.is_html() && code.document().is_some_and(|d| d.editable)
+    }
+
+    pub(crate) fn open_in_browser(&self, cx: &App) {
+        let path = self.file().and_then(|file| file.path.to_path());
+        if let Some(path) = path {
+            html_view::open_in_browser(&self.repository.root().join(path), cx);
+        }
+    }
+
     pub(crate) fn toggle_rendered(&mut self, cx: &mut Context<Self>) {
         let rendered = self.code().is_rendered();
         self.code_mut().set_rendered(!rendered);
@@ -374,5 +424,60 @@ mod tests {
         view.read_with(cx, |view, _| assert!(view.code().is_rendered()));
         view.update(cx, |view, cx| view.move_change(true, cx));
         view.read_with(cx, |view, _| assert!(!view.code().is_rendered()));
+    }
+
+    #[gpui::test]
+    fn html_is_shown_as_a_page(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let html = "<body style='margin:0'><a style='display:block;height:40px' href='b.md'>\
+                    b</a><p>words to select</p><div style='height:9000px'></div>";
+        for (name, text) in [("a.html", html), ("b.md", "# B\n")] {
+            std::fs::write(directory.path().join(name), text).unwrap();
+        }
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        view.update(cx, |view, cx| {
+            view.go_to_file(RepoPath::new("a.html"), false, cx)
+        });
+        settle(cx);
+        settle(cx);
+        let page = view.read_with(cx, |view, _| {
+            assert!(view.code().is_rendered());
+            view.code().page.html.get().unwrap().clone()
+        });
+        let scrolled = |cx: &mut VisualTestContext| {
+            page.read_with(cx, |page, _| {
+                assert!(page.shown().1.is_some());
+                page.shown().0.scrolled
+            })
+        };
+        assert_eq!(scrolled(cx), 0.);
+        view.read_with(cx, |view, cx| {
+            assert!(view.can_run(Command::OpenInBrowser, cx));
+            assert!(!view.can_run(Command::Copy, cx) && !view.can_run(Command::Paste, cx));
+        });
+        cx.simulate_keystrokes("end");
+        settle(cx);
+        assert!(scrolled(cx) > 5000.);
+        cx.simulate_keystrokes("home");
+        settle(cx);
+        assert_eq!(scrolled(cx), 0.);
+
+        // The same command shows the text and the page again.
+        cx.simulate_keystrokes("alt-m");
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(!view.code().is_rendered()));
+        cx.simulate_keystrokes("alt-m");
+        settle(cx);
+
+        // A link opens the file beside it.
+        let origin = page.read_with(cx, |page, _| page.origin());
+        cx.simulate_click(
+            origin + gpui::point(px(5.), px(10.)),
+            gpui::Modifiers::default(),
+        );
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.file().unwrap().path, RepoPath::new("b.md"))
+        });
     }
 }

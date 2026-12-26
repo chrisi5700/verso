@@ -605,11 +605,15 @@ impl VersoWindow {
                 }
             }
             Command::Cut | Command::Paste => self.reads_code() && self.code().can_edit(),
+            Command::Copy if self.code().is_rendered() => {
+                self.shows_file() && self.code().selected_in_page(cx).is_some()
+            }
             Command::Copy | Command::SelectAll | Command::SelectLine | Command::SelectWord => {
                 self.reads_code()
             }
             Command::Find => self.shows_file(),
             Command::ToggleRendered => self.tab == Tab::Code && self.code().can_render(),
+            Command::OpenInBrowser => self.shows_file() && self.can_open_in_browser(),
             Command::Replace => self.shows_file() && self.code().can_edit(),
             Command::FindNext | Command::FindPrevious => !self.code().matches.is_empty(),
             Command::NextTab | Command::PreviousTab if self.in_chats() => self.chats.len() > 1,
@@ -751,6 +755,11 @@ impl VersoWindow {
                 let unsaved = self.unsaved();
                 self.save(&unsaved, window, cx);
             }
+            Command::Copy if self.code().is_rendered() => {
+                if let Some(text) = self.code().selected_in_page(cx) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
             Command::Undo
             | Command::Redo
             | Command::Cut
@@ -848,6 +857,7 @@ impl VersoWindow {
             Command::LayoutAgent => self.set_layout(Layout::Agent, cx),
             Command::ToggleOldCode => self.toggle_old_code(cx),
             Command::ToggleRendered => self.toggle_rendered(cx),
+            Command::OpenInBrowser => self.open_in_browser(cx),
             Command::OldCodeBelow => settings::set(None, "old-code", Some("below".into()), cx),
             Command::OldCodeInPlace => settings::set(None, "old-code", Some("in-place".into()), cx),
             Command::OldCodeUnfolded => {

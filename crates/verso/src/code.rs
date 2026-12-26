@@ -3,6 +3,7 @@
 use crate::command::{Command, Run};
 use crate::comments::{Note, note_row};
 use crate::document::{Change, Derived, Document};
+use crate::html_view::is_html;
 use crate::rendered::{Page, is_markdown};
 use crate::reviewed::Reviewed;
 use crate::theme::{self, line_height, rgb, ui};
@@ -49,7 +50,7 @@ pub(crate) struct CodePane {
     pub marked: Option<std::ops::Range<usize>>,
     /// What the search bar found in the version being read.
     pub matches: Vec<std::ops::Range<usize>>,
-    /// Whether the file is shown as formatted text if it is Markdown.
+    /// Whether the file is shown as formatted text if it is Markdown or HTML.
     rendered: bool,
     pub page: Page,
     /// The comments on this file.
@@ -421,7 +422,10 @@ impl CodePane {
     /// Whether the file can be shown as formatted text.
     pub fn can_render(&self) -> bool {
         let document = self.document().filter(|d| d.after.exists);
-        document.is_some_and(|d| is_markdown(&d.path().to_string()))
+        document.is_some_and(|d| {
+            let path = d.path().to_string();
+            is_markdown(&path) || is_html(&path)
+        })
     }
 
     pub fn is_rendered(&self) -> bool {
@@ -763,6 +767,19 @@ impl CodePane {
         if self.is_rendered() {
             let path = document.path().to_path();
             let path = path.map_or(root.to_owned(), |path| root.join(path));
+            let page = if self.is_html() {
+                let page = self.html_page(focus, path, root.to_owned(), cx);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .children(page)
+                    .into_any_element()
+            } else {
+                self.page(focus, path, root.to_owned(), cx)
+                    .into_any_element()
+            };
             return div()
                 .flex_1()
                 .min_h_0()
@@ -770,7 +787,7 @@ impl CodePane {
                 .flex_col()
                 .children(self.conflict_bar(cx))
                 .child(self.controls(document, false, cx))
-                .child(self.page(focus, path, root.to_owned(), cx))
+                .child(page)
                 .into_any_element();
         }
         let focused = focus.is_focused(window);
@@ -887,6 +904,10 @@ impl CodePane {
                 bar.child(step("arrow-up", Command::PreviousChange, cx))
                     .child(step("arrow-down", Command::NextChange, cx))
             })
+            .children((self.is_html() && document.editable).then(|| {
+                let command = Command::OpenInBrowser;
+                segments().child(command_icon("globe", command, false, cx))
+            }))
             .children(self.can_render().then(|| {
                 let rendered = self.is_rendered();
                 let part = |name, icon, on| {

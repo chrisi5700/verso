@@ -14,6 +14,7 @@ mod document;
 mod edit;
 mod explain;
 mod find;
+mod html_view;
 mod images;
 mod keyring;
 mod language;
