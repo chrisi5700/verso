@@ -1,4 +1,4 @@
-use crate::{Ask, Event, Picks};
+use crate::{Ask, Event, Image, Picks, image_names};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -63,6 +63,7 @@ pub struct Conversation {
     paused: bool,
     /// Text that has not been sent.
     pub draft: String,
+    images: Vec<Image>,
     pub session: Option<String>,
     /// Set if the agent gave it one.
     pub title: Option<String>,
@@ -141,6 +142,57 @@ impl Conversation {
         self.items.push(Item::User(text.clone()));
         self.turn = Turn::Sent;
         text
+    }
+
+    /// Adds a picture. Its name still has to be put into a message.
+    pub fn add_image(&mut self, file: PathBuf) -> Image {
+        let said = self.items.iter().filter_map(|item| match item {
+            Item::User(text) => Some(text),
+            _ => None,
+        });
+        let queued = self.queue.iter().map(|queued| &queued.text);
+        let texts = said.chain(queued).chain([&self.draft]);
+        let named = texts.flat_map(|text| image_names(text).map(|(_, number)| number));
+        let numbers = self.images.iter().map(|image| image.number).chain(named);
+        let number = numbers.max().unwrap_or(0).saturating_add(1);
+        let image = Image { number, file };
+        self.images.push(image.clone());
+        image
+    }
+
+    pub fn images(&self) -> &[Image] {
+        &self.images
+    }
+
+    /// The pictures that a text names, each of them once.
+    pub fn images_in(&self, text: &str) -> Vec<Image> {
+        let mut found: Vec<Image> = Vec::new();
+        for (_, number) in image_names(text) {
+            let image = self.images.iter().find(|image| image.number == number);
+            if let Some(image) = image.filter(|image| !found.contains(image)) {
+                found.push(image.clone());
+            }
+        }
+        found
+    }
+
+    /// Moves the unsent text here from another conversation. Its pictures get
+    /// numbers that are free here.
+    pub fn take_draft(&mut self, other: &mut Self) {
+        let draft = std::mem::take(&mut other.draft);
+        let mut new = draft.clone();
+        let images = other.images_in(&draft);
+        let images: Vec<_> = images
+            .into_iter()
+            .map(|image| (image.number, self.add_image(image.file).name()))
+            .collect();
+        let names: Vec<_> = image_names(&draft).collect();
+        for (range, number) in names.into_iter().rev() {
+            if let Some((_, name)) = images.iter().find(|(old, _)| *old == number) {
+                new.replace_range(range, name);
+            }
+        }
+        self.draft = new;
     }
 
     /// Lets the queue go on after an interruption or error.
@@ -365,6 +417,32 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_go_with_the_messages_that_name_them() {
+        let mut talk = Conversation::default();
+        let first = talk.add_image("a.png".into());
+        let second = talk.add_image("b.png".into());
+        let text = format!(
+            "{0} and {0}, not [Pasted Image #9] or [Pasted Image #x]",
+            second.name()
+        );
+        assert_eq!(talk.images_in(&text), [second]);
+        talk.draft = format!("see {}", first.name());
+
+        // Another conversation has a picture with that number.
+        let mut other = Conversation::default();
+        other.add_image("c.png".into());
+        other.take_draft(&mut talk);
+        assert_eq!(other.draft, "see [Pasted Image #2]");
+        assert_eq!(other.images_in(&other.draft)[0].file, first.file);
+        assert_eq!(talk.draft, "");
+
+        // One that was read from the agent's files names pictures it lacks.
+        let mut old = Conversation::default();
+        old.recall("[Pasted Image #4]".into());
+        assert_eq!(old.add_image("d.png".into()).number, 5);
+    }
 
     fn ended(error: Option<&str>) -> Event {
         Event::Ended {

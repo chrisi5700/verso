@@ -516,6 +516,7 @@ mod tests {
 
     #[gpui::test]
     fn changes_are_saved_beside_what_the_user_wrote(cx: &mut TestAppContext) {
+        let _alone = theme::for_one_test();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("new").join("settings.toml");
         cx.update(|cx| {

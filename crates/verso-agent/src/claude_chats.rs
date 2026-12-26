@@ -5,7 +5,7 @@
 //! record per line. None of this is documented, so it is only read, and
 //! whatever looks unfamiliar is passed over.
 
-use crate::{Conversation, Event, claude};
+use crate::{Conversation, Event, claude, image_names};
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -183,7 +183,12 @@ fn said(record: &Value) -> Option<String> {
                     _ => None,
                 });
             let texts = texts.filter(|text| !text.starts_with("<system-reminder>"));
-            texts.collect::<Vec<_>>().join("\n")
+            let mut texts: Vec<_> = texts.collect();
+            if texts.iter().any(|text| image_names(text).next().is_some()) {
+                // The text says where they belong.
+                texts.retain(|text| *text != "[Image]" && !claude::is_label(text));
+            }
+            texts.join("\n")
         }
         _ => return None,
     };
@@ -324,6 +329,7 @@ fn current<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Image;
     use crate::{Item, ToolState};
     use serde_json::json;
 
@@ -419,6 +425,18 @@ mod tests {
         assert!(!talk.is_working());
         chat.file = folder.join("missing.jsonl");
         assert!(open_chat(&chat, root).is_err());
+    }
+
+    #[test]
+    fn pictures_leave_only_their_names() {
+        let image = Image {
+            number: 2,
+            file: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
+        };
+        let text = format!("Look at {}", image.name());
+        let message = claude::message(&text, &[image]);
+        assert_eq!(message["message"]["content"].as_array().unwrap().len(), 3);
+        assert_eq!(said(&message), Some(text));
     }
 
     #[test]

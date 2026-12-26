@@ -199,3 +199,10 @@ pub fn apply(look: &Look, cx: &mut App) {
 pub fn set_component_scale(window: &mut Window) {
     window.set_rem_size(ui(15.));
 }
+
+/// All tests share the fonts, so those that change or measure them take turns.
+#[cfg(test)]
+pub(crate) fn for_one_test() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}

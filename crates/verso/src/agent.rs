@@ -2,6 +2,7 @@
 
 use crate::choices::Choices;
 use crate::command::Command;
+use crate::images::{self, mark_names};
 use crate::markdown;
 use crate::rendered::follow_link;
 use crate::settings;
@@ -10,10 +11,11 @@ use crate::window::{count, ellipsis, hint, muted, segment, warn};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FollowMode, FontWeight, ListAlignment, ListState,
-    SharedString, Subscription, Task, Window, div, list, prelude::*, px,
+    AnyElement, Context, Entity, EventEmitter, ExternalPaths, FollowMode, FontWeight,
+    ListAlignment, ListState, SharedString, Subscription, Task, Window, div, list, prelude::*, px,
 };
-use gpui_component::input::{Enter, InputEvent, Textarea, TextareaState};
+use gpui_base::SelectableText;
+use gpui_component::input::{Enter, InputEvent, Paste, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -37,13 +39,18 @@ pub(crate) struct AgentPane {
     file: Option<PathBuf>,
     pub(crate) talk: Conversation,
     pub(crate) session: Option<Session>,
+    /// Where pictures are kept.
+    pub(crate) images: PathBuf,
+    /// How many times pictures are being added.
+    pub(crate) adding: usize,
+    pub(crate) send_when_added: bool,
     /// Receives what the agent reports. Replacing it drops late reports.
     reports: Task<()>,
     list: ListState,
     /// Steps whose details are shown.
     unfolded: HashSet<usize>,
     pub(crate) message: Entity<TextareaState>,
-    editing: Option<(u64, Entity<TextareaState>, Subscription)>,
+    pub(crate) editing: Option<(u64, Entity<TextareaState>, Subscription)>,
     /// The options chosen so far for each question asked.
     chosen: Vec<Vec<String>>,
     since: Instant,
@@ -93,6 +100,8 @@ impl AgentPane {
             cx.subscribe_in(&message, window, |this, message, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.talk.draft = message.read(cx).value().to_string();
+                    let images = this.talk.images();
+                    message.update(cx, |message, cx| mark_names(message, images, cx));
                     this.save_soon(cx);
                 }
                 let enter = matches!(event, InputEvent::PressEnter { shift: false, .. });
@@ -109,7 +118,19 @@ impl AgentPane {
         ];
         let list = ListState::new(talk.items().len(), ListAlignment::Top, px(OVERDRAW));
         list.set_follow_mode(FollowMode::Tail);
+        message.update(cx, |message, cx| mark_names(message, talk.images(), cx));
+        let images = match &file {
+            Some(file) => file.with_extension("images"),
+            None => std::env::temp_dir().join("verso-images"),
+        };
+        let (folder, kept) = (images.clone(), talk.images().to_vec());
+        cx.background_executor()
+            .spawn(async move { images::tidy(&folder, &kept) })
+            .detach();
         Self {
+            images,
+            adding: 0,
+            send_when_added: false,
             root,
             choices: Choices::default(),
             file,
@@ -204,11 +225,16 @@ impl AgentPane {
         self.talk.draft.clone_from(&text);
         self.message.update(cx, |message, cx| {
             message.set_value(text, window, cx);
+            mark_names(message, self.talk.images(), cx);
         });
         self.save_soon(cx);
     }
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.adding > 0 {
+            self.send_when_added = true;
+            return;
+        }
         let text = self.talk.draft.trim().to_owned();
         if text.is_empty() {
             return;
@@ -250,7 +276,7 @@ impl AgentPane {
         });
         self.prepare(cx);
         if let Some(session) = &self.session {
-            session.send(text);
+            session.send(text, self.talk.images_in(text));
         }
     }
 
@@ -388,9 +414,9 @@ impl AgentPane {
         self.reports = Task::ready(());
         self.session = None;
         self.opening = Task::ready(());
-        let draft = std::mem::take(&mut self.talk.draft);
-        self.talk = talk;
-        self.talk.draft = draft;
+        let mut old = std::mem::replace(&mut self.talk, talk);
+        self.talk.take_draft(&mut old);
+        self.set_message(self.talk.draft.clone(), window, cx);
         self.editing = None;
         self.chosen.clear();
         self.unfolded.clear();
@@ -411,7 +437,12 @@ impl AgentPane {
                 .submit_on_enter(true)
                 .default_value(text)
         });
-        let events = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
+        input.update(cx, |input, cx| mark_names(input, self.talk.images(), cx));
+        let events = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                let images = this.talk.images();
+                input.update(cx, |input, cx| mark_names(input, images, cx));
+            }
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 this.finish_editing(window, cx);
             }
@@ -450,7 +481,8 @@ impl AgentPane {
                         .bg(rgb(theme::CHROME))
                         .border_1()
                         .border_color(rgb(theme::BORDER))
-                        .child(SharedString::from(text.clone())),
+                        .child(selectable(("user-text", index), text.clone()))
+                        .children(self.sent_images(index, text)),
                 )
                 .into_any_element(),
             Item::Agent(text) => {
@@ -779,6 +811,13 @@ fn framed(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
         .border_color(rgb(theme::CONTROL_LINE))
 }
 
+/// Plain text to select with the mouse, together with the answers around it.
+fn selectable(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
+    SelectableText::new(id, text)
+        .in_paint_order()
+        .selection_color(rgb(theme::SELECTED).into())
+}
+
 fn preformatted(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
     div()
         .id(id)
@@ -791,7 +830,7 @@ fn preformatted(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElemen
         .bg(rgb(theme::CHROME))
         .font_family(theme::code_font())
         .text_size(ui(12.))
-        .child(SharedString::from(text))
+        .child(selectable("text", text))
 }
 
 impl Render for AgentPane {
@@ -852,6 +891,7 @@ impl Render for AgentPane {
             .border_t_1()
             .border_color(rgb(theme::BORDER))
             .children(state)
+            .children(self.draft_images(cx))
             .child(Textarea::new(&self.message))
             .child(
                 div()
@@ -873,6 +913,15 @@ impl Render for AgentPane {
         let composer = self.with_choice_keys(composer, cx);
         div()
             .key_context("Agent")
+            // The text field would ignore a picture.
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                if this.paste_images(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_images(paths, window, cx);
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -980,6 +1029,40 @@ mod tests {
             document.after.buffer.text().to_string()
         });
         assert_eq!(document, "a\nb\n");
+    }
+
+    #[gpui::test]
+    fn text_is_selected_across_messages_with_the_mouse(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
+        let agent = view.read_with(cx, |view, _| view.agent.clone());
+        cx.simulate_keystrokes("ctrl-i");
+        cx.simulate_input("question");
+        cx.simulate_keystrokes("enter");
+        agent.update(cx, |agent, cx| {
+            let answer = "first part\n\nsecond part";
+            agent.apply(vec![Event::TextDone(answer.into())], cx);
+        });
+        settle(cx);
+        let list = agent.read_with(cx, |agent, _| agent.list.viewport_bounds());
+        let (from, to) = (
+            list.origin,
+            list.bottom_right() - gpui::point(px(20.), px(5.)),
+        );
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_down(from + gpui::point(px(5.), px(5.)), left, none);
+        settle(cx);
+        // Beginning beside the text is fine if the way leads over it.
+        for at in [from + gpui::point(px(60.), px(22.)), to] {
+            cx.simulate_mouse_move(at, left, none);
+            settle(cx);
+        }
+        cx.simulate_mouse_up(to, left, none);
+        cx.simulate_keystrokes("ctrl-c");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        let copied = copied.unwrap_or_default();
+        let lines: Vec<_> = copied.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines, ["question", "first part", "second part"]);
     }
 
     #[test]

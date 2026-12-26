@@ -3,7 +3,9 @@
 //! The control messages are described by the type definitions of the Agent
 //! SDK, not by its documentation, so they are read leniently.
 
-use crate::{Ask, Event, Mode, Model, Offer, Pick, Picks, Question, Reply, Skill, Tool};
+use crate::image_names;
+use crate::{Ask, Event, Image, Mode, Model, Offer, Pick, Picks, Question, Reply, Skill, Tool};
+use base64::prelude::{BASE64_STANDARD, Engine};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -123,10 +125,43 @@ pub fn pick(pick: Pick, value: &str) -> Value {
     request(&format!("{SET}{id}"), body)
 }
 
-pub fn message(text: &str) -> Value {
+/// What comes before a picture in a message.
+fn label(number: u32) -> String {
+    format!("{}:", Image::name_of(number))
+}
+
+pub fn is_label(text: &str) -> bool {
+    let number = image_names(text).next().map(|(_, number)| number);
+    number.is_some_and(|number| text == label(number))
+}
+
+/// A message with its pictures, which are read from their files.
+pub fn message(text: &str, images: &[Image]) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    for image in images {
+        let Ok(bytes) = std::fs::read(&image.file) else {
+            let lost = format!("{} was lost.", image.name());
+            content.push(json!({ "type": "text", "text": lost }));
+            continue;
+        };
+        let kind = match image.file.extension().is_some_and(|e| e == "jpg") {
+            true => "image/jpeg",
+            false => "image/png",
+        };
+        // Without its name it would be taken for the first, second and so on.
+        content.push(json!({ "type": "text", "text": label(image.number) }));
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": kind,
+                "data": BASE64_STANDARD.encode(bytes),
+            },
+        }));
+    }
     json!({
         "type": "user",
-        "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+        "message": { "role": "user", "content": content },
         "parent_tool_use_id": null,
     })
 }

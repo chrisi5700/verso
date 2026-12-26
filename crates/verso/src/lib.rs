@@ -7,6 +7,7 @@ mod command;
 mod document;
 mod edit;
 mod find;
+mod images;
 mod language;
 mod markdown;
 mod math;

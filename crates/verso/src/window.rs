@@ -24,6 +24,7 @@ use gpui::{
     SharedString, Stateful, Styled, Subscription, Task, Window, deferred, div, prelude::*, px, svg,
     uniform_list,
 };
+use gpui_base::{TextSelection, TextSelectionLayer};
 use gpui_component::GlobalState;
 use gpui_component::menu::{AppMenuBar, ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
@@ -1375,6 +1376,17 @@ impl Render for VersoWindow {
             .on_action(cx.listener(|this, Run(command): &Run, window, cx| {
                 this.run(*command, window, cx);
             }))
+            .key_context("Window")
+            .on_action(|_: &gpui_component::input::Copy, window, cx| {
+                let text = TextSelection::selected_text(window, cx);
+                if text.trim().is_empty() {
+                    cx.propagate();
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.trim().to_owned()));
+                }
+            })
+            // Follows the mouse while text outside the code is being selected.
+            .child(TextSelectionLayer)
             .child(self.toolbar(cx))
             .child(
                 div()

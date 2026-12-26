@@ -8,10 +8,12 @@
 mod claude;
 mod claude_chats;
 mod conversation;
+mod image;
 mod session;
 
 pub use claude_chats::{Chat, chats, open_chat};
 pub use conversation::{Conversation, Item, Queued, Tool, ToolState, Turn};
+pub use image::{Image, image_names};
 pub use session::{Launch, Session};
 
 use serde::{Deserialize, Serialize};

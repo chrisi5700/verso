@@ -38,6 +38,13 @@ enum Do {
 }
 
 pub fn bind_keys(cx: &mut App) {
+    let keys = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let copy = gpui_component::input::Copy;
+    cx.bind_keys([KeyBinding::new(keys, copy, Some("Window"))]);
     let mac = cfg!(target_os = "macos");
     let mut keys = vec![
         ("left", Motion::Left),
@@ -829,6 +836,7 @@ mod tests {
 
     #[gpui::test]
     fn text_is_selected_with_the_mouse_in_either_version(cx: &mut TestAppContext) {
+        let _alone = theme::for_one_test();
         let directory = tempfile::tempdir().unwrap();
         let (view, cx) = open(
             directory.path(),

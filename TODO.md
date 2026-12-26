@@ -61,6 +61,7 @@ Everything below hangs off this, so it comes first.
 - [x] Markdown files rendered or as text. A file with changes opens as text.
 - [ ] Keep the reader's place when switching between the two.
 - [ ] Pictures from the web and embedded ones in rendered Markdown.
+- [ ] Colours that a formula sets itself.
 
 ## 6. More with the agent
 
@@ -70,6 +71,10 @@ Everything below hangs off this, so it comes first.
 - [x] Return to earlier chats, including those from a terminal. One that is
       still open elsewhere is continued as a copy.
 - [x] Formulas in LaTeX, in answers, plans and Markdown files.
+- [x] Select text across messages with the mouse.
+- [x] Pictures in messages, pasted or dropped, shown small above the text.
+- [ ] Show the pictures of chats that are returned to. Only their names are
+      shown so far.
 - [ ] Comments on changes, sent together (US15).
 - [ ] What changed since the last message or review.
 - [ ] Side questions that do not interrupt the agent (US04).

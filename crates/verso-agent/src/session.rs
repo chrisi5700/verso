@@ -1,4 +1,4 @@
-use crate::{Ask, Event, Pick, Picks, Reply, claude, claude_chats};
+use crate::{Ask, Event, Image, Pick, Picks, Reply, claude, claude_chats};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,9 +25,16 @@ pub struct Launch {
     pub picks: Picks,
 }
 
+enum Outgoing {
+    Message(String, Vec<Image>),
+    Other(Value),
+    /// Nothing follows.
+    End,
+}
+
 /// A running agent. Dropping it stops the current turn and ends the program.
 pub struct Session {
-    outgoing: Option<mpsc::Sender<Value>>,
+    outgoing: Option<mpsc::Sender<Outgoing>>,
     child: Arc<Mutex<Option<Child>>>,
 }
 
@@ -41,13 +48,13 @@ impl Session {
     /// Returns at once. Failing to start is reported as [`Event::Exited`],
     /// which is always the last event.
     pub fn start(launch: Launch, mut report: impl FnMut(Event) + Send + 'static) -> Self {
-        let (outgoing, messages) = mpsc::channel::<Value>();
+        let (outgoing, messages) = mpsc::channel::<Outgoing>();
         let child = Arc::new(Mutex::new(None));
         let shared = child.clone();
         // This keeps the channel open, so dropping the session sends a mark.
         let answers = outgoing.clone();
         // Cannot fail, as the other end is still here.
-        let _ = outgoing.send(claude::hello());
+        let _ = outgoing.send(Outgoing::Other(claude::hello()));
         thread::spawn(move || {
             let ended = run(launch, messages, answers, &shared, &mut report);
             report(Event::Exited(ended.err()));
@@ -58,29 +65,29 @@ impl Session {
         }
     }
 
-    fn write(&self, message: Value) {
+    fn write(&self, message: Outgoing) {
         if let Some(outgoing) = &self.outgoing {
             // Fails if the program has ended, which is reported by itself.
             let _ = outgoing.send(message);
         }
     }
 
-    pub fn send(&self, text: &str) {
-        self.write(claude::message(text));
+    pub fn send(&self, text: &str, images: Vec<Image>) {
+        self.write(Outgoing::Message(text.to_owned(), images));
     }
 
     pub fn reply(&self, ask: &Ask, reply: &Reply) {
-        self.write(claude::reply(ask, reply));
+        self.write(Outgoing::Other(claude::reply(ask, reply)));
     }
 
     /// Changes what it uses from now on, which it reports.
     pub fn pick(&self, pick: Pick, value: &str) {
-        self.write(claude::pick(pick, value));
+        self.write(Outgoing::Other(claude::pick(pick, value)));
     }
 
     /// Asks it to end the current turn.
     pub fn interrupt(&self) {
-        self.write(claude::interrupt());
+        self.write(Outgoing::Other(claude::interrupt()));
     }
 
     /// Ends the program without waiting for it.
@@ -96,7 +103,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Ending the turn first lets it end the commands it is running.
         self.interrupt();
-        self.write(Value::Null);
+        self.write(Outgoing::End);
         self.outgoing = None;
         let child = self.child.clone();
         thread::spawn(move || {
@@ -117,8 +124,8 @@ impl Drop for Session {
 
 fn run(
     launch: Launch,
-    messages: mpsc::Receiver<Value>,
-    answers: mpsc::Sender<Value>,
+    messages: mpsc::Receiver<Outgoing>,
+    answers: mpsc::Sender<Outgoing>,
     shared: &Mutex<Option<Child>>,
     report: &mut impl FnMut(Event),
 ) -> Result<(), String> {
@@ -143,8 +150,13 @@ fn run(
     // A busy program may stop reading, which must not hold up its output.
     thread::spawn(move || {
         for message in messages {
-            // Nothing follows this, and closing the pipe ends the program.
-            if message.is_null() || writeln!(input, "{message}").and(input.flush()).is_err() {
+            let message = match message {
+                Outgoing::Message(text, images) => claude::message(&text, &images),
+                Outgoing::Other(message) => message,
+                // Closing the pipe ends the program.
+                Outgoing::End => break,
+            };
+            if writeln!(input, "{message}").and(input.flush()).is_err() {
                 break;
             }
         }
@@ -164,7 +176,7 @@ fn run(
         };
         if let Some(answer) = claude::answer(&message) {
             // Fails if the program has ended.
-            let _ = answers.send(answer);
+            let _ = answers.send(Outgoing::Other(answer));
         }
         for event in claude::events(&message, &launch.root) {
             let started = matches!(event, Event::Started { .. });
