@@ -15,10 +15,11 @@ use gpui::{
     SharedString, Stateful, Subscription, Task, WeakEntity, Window, canvas, div, point, prelude::*,
     px,
 };
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -166,8 +167,9 @@ impl Render for DraggedLabel {
 impl MapView {
     pub fn new(repository: Arc<Repository>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let days = cx.new(|cx| InputState::new(window, cx).default_value(DAYS.to_string()));
-        let find =
-            cx.new(|cx| InputState::new(window, cx).placeholder("branch, commit, person or file"));
+        let find = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find branch, commit, person or file")
+        });
         let events = [
             cx.subscribe(&days, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -753,10 +755,7 @@ impl MapView {
                 )
                 .child(muted(on.unwrap_or("without a branch".into())))
         });
-        let hidden = match branches.hidden {
-            0 => "None hidden".into(),
-            hidden => format!("{hidden} older hidden"),
-        };
+        let hidden = (branches.hidden > 0).then(|| format!("{} older hidden", branches.hidden));
         // Many repositories are simply somewhere else.
         let trouble = self.pulls.trouble.as_ref();
         let trouble = trouble.filter(|trouble| **trouble != verso_github::Trouble::Elsewhere);
@@ -771,12 +770,21 @@ impl MapView {
                 .ml_2()
                 .on_click(cx.listener(|this, _, _, cx| this.fetch(cx)))
         });
-        let field = |input: &Entity<InputState>, width: f32| {
-            div()
-                .w(ui(width))
-                .flex_none()
-                .child(Input::new(input).h(ui(26.)))
-        };
+        let days = Input::new(&self.days)
+            .h(ui(26.))
+            .prefix(icon("clock", 14., theme::MUTED))
+            .suffix(muted("days"));
+        let days = div()
+            .id("days")
+            .w(ui(96.))
+            .flex_none()
+            .child(days)
+            .tooltip(|window, cx| {
+                Tooltip::new("Show other branches active in this many days").build(window, cx)
+            });
+        let find = Input::new(&self.find)
+            .h(ui(26.))
+            .prefix(icon("search", 14., theme::MUTED));
         div()
             .h(ui(TOP_HEIGHT))
             .flex_none()
@@ -792,12 +800,9 @@ impl MapView {
             .children(self.other_pulls(branches, cx))
             .children(trouble)
             .child(div().flex_1())
-            .child(muted("Other branches active in the last"))
-            .child(field(&self.days, 56.))
-            .child(muted(format!("days. {hidden}")))
-            .child(div().w(ui(12.)))
-            .child(muted("Find"))
-            .child(field(&self.find, 240.))
+            .children(hidden.map(muted))
+            .child(days)
+            .child(div().w(ui(288.)).flex_none().child(find))
     }
 
     fn map(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1886,8 +1891,10 @@ impl MapView {
                 };
                 let menu = self.branch_menu(node, false, cx);
                 let more = Button::new("more")
-                    .ghost()
+                    .h(ui(28.))
+                    .bg(rgb(theme::HOVERED))
                     .label("More")
+                    .dropdown_caret(true)
                     .dropdown_menu_with_anchor(Anchor::BottomLeft, menu);
                 bar.flex()
                     .flex_wrap()

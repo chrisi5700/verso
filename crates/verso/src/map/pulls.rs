@@ -535,7 +535,9 @@ impl MapView {
         }
         let view = cx.weak_entity();
         let button = Button::new("other-pulls")
-            .ghost()
+            .outline()
+            .h(ui(24.))
+            .dropdown_caret(true)
             .label(count(others.len(), "other pull request"));
         let button = button.dropdown_menu(move |menu, _, _| {
             let menu = menu.scrollable(true).label("Get the branch of");
