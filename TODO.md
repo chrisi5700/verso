@@ -77,6 +77,7 @@ Everything below hangs off this, so it comes first.
 - [ ] Ctrl+S in the message box puts the text aside as a draft, and Ctrl+S
       again brings it back, as in Claude Code's terminal interface. Elsewhere
       Ctrl+S still saves.
+- [ ] Fix: reading Claude artifacts does not work.
 - [ ] Show the pictures of chats that are returned to. Only their names are
       shown so far.
 - [ ] Comments on changes, sent together (US15).
@@ -103,6 +104,23 @@ OpenRouter. Everything must also work without a model.
 - [x] Changes by purpose: one model proposes categories from the open chats,
       the other sorts the changes into them (US01).
 - [ ] Rank changes by relevance and role (US01).
+
+## 8. Branches, worktrees and pull requests (US16)
+
+- [x] A map of the branches, with the worktrees as tiles below it.
+- [x] Conflicts with the branch below, predicted without touching anything.
+- [x] Go to another worktree, with its own files, edits and chats.
+- [x] Check out a branch by dragging it onto a worktree, or from a menu.
+- [x] New worktrees, for an existing branch or a new one.
+- [x] Remove a worktree.
+- [ ] Delete a branch.
+- [ ] Show the map before all conflicts are known. With 166 branches the first
+      look takes 5 seconds; the usual 14 days take a third of one.
+- [ ] Pull requests from GitHub through `gh`, and their changes in the review
+      view.
+- [x] Tell a chat when its worktree has another branch than before.
+- [ ] Start an agent in another worktree.
+- [ ] Create and merge pull requests.
 
 ## Checks still to do
 

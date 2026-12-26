@@ -10,7 +10,7 @@ Help a developer who reads the code understand and steer a change from the first
 
 **Scope decisions.** Keep Git responsible for version history, rollback and selective staging. Keep operating instructions in skills and AGENTS.md. Respect the user's existing agent mode, including automatic execution. Exclude automatic restorable snapshots, selective implementation acceptance, edit collision warnings, scoped permission management, decision logs, semantic breakpoints, compiler error deduplication and automatic base-branch test comparisons. Never offer a zoom level that extracts changed statements from their surrounding code.
 
-The fifteen stories below define behavior. Milestone order, layout, internal types and provider choices are implementation proposals. Examples describe review fixtures derived from the developer's account. They are not measurements or claims about a checked-out repository.
+The sixteen stories below define behavior. Milestone order, layout, internal types and provider choices are implementation proposals. Examples describe review fixtures derived from the developer's account. They are not measurements or claims about a checked-out repository.
 
 ## 2. First implementation pass
 
@@ -201,6 +201,23 @@ As a developer, I want to discover what the IDE can do and change how it looks a
 
 **Acceptance.** Change a shortcut in settings. The menu, hint and command search all show the new one without a restart, and the old one stops working. Every command in the menus can be found and run from the command search.
 
+### US16 · See and steer branches, worktrees and pull requests
+
+As a developer, I want to see how my branches, worktrees and pull requests relate, and move between them, without remembering Git commands.
+
+- An icon in the sidebar opens a map that fills the window. Main lines of development are large circles, other branches hang off the branch they build on, and dots on the line between them are commits. Below it, every worktree is a tile with its branch and uncommitted files. A panel at the side describes the selected branch.
+- Show checked out branches, open pull requests and branches with recent commits, and say how many are hidden. What a shown branch builds on is always shown. Search by branch, file, commit or comment.
+- Git does not record what a branch was started from. Use the base of its pull request if it has one, and otherwise the commits it contains. Never present a guess as a fact.
+- Predict conflicts with the branch below without changing the working tree, the index or the object database. Say when this could not be determined.
+- Dragging a branch onto a worktree checks it out there. Refuse, with the reason, if the worktree has uncommitted files, unsaved edits or a working agent, or if the branch is checked out elsewhere. Offer to undo. Every action by mouse is also in a menu.
+- Clicking a worktree goes there. Each worktree keeps its own open files, edits, chats and scroll positions, and agents go on working in those out of view. A chat learns about it if its worktree has another branch than when it last spoke.
+- A new worktree names its folder and starting commit first, and says that uncommitted changes stay behind. Removing one shows what would be lost and never forces it.
+- For a pull request show its text, state, reviews, checks and comments, and open its changes in the normal review view. Without GitHub, or without a connection, branches and worktrees work as before.
+- Merging asks first, naming the target and the method. It leaves worktrees alone. Pull requests that were based on the merged branch are pointed to its base. If one still contains commits that were squashed or rebased, say so and offer to rebase it. Never rebase, push or force-push without being asked.
+- Starting an agent in another worktree leaves the reader where they are. Until builds share a queue (US12), only one runs in the background.
+
+**Acceptance.** With a stack of three branches and four worktrees, the map shows what builds on what and which file conflicts, and `git count-objects` is the same before and after. Dropping a branch on a worktree with an uncommitted file changes nothing. Going to another worktree and back finds the same files, unsaved edits and drafts. The whole map except pull requests works in a repository without a remote.
+
 ## 4. Review loop and additional features
 
 ### Review checkpoints and feedback
@@ -286,7 +303,7 @@ Treat Jev as a candidate for bounded classification and ranking. Keep the model 
 
 1. **Review loop.** Ship the end-to-end pass in section 2 with US01–02 basics, US05 file and symbol search, US06–07, US13–15, review checkpoints and batched feedback. Use one workspace and one provider.
 2. **Understanding and execution.** Add side chats (US04), changes by purpose (US01), US03, US08–09 and US12. Validate old-revision navigation, logical ordering, hidden subprocess handling and resource controls.
-3. **Parallel work.** Add US10–11, stacked PR support and counterfactual review. Require working queue coverage for managed parallel build tests.
+3. **Parallel work.** Add US16, then US10–11, stacked PR support and counterfactual review. Require working queue coverage for managed parallel build tests.
 4. **Refinement.** Complete semantic zoom, artifact browsing, build estimates, benchmark integration and additional providers.
 
 Test the unresolved UI choices on the same fixtures. Compare time to identify the two core mesh changes, time to recognize the mass scope expansion, navigation steps, missed behavior changes and interruptions to reading. Try inline answers, a side pane and direct jumps. Choose defaults from observed review quality and time. Keep font size fixed throughout the layout comparison.
