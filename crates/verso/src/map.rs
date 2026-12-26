@@ -132,6 +132,8 @@ pub(crate) struct MapView {
     here: PathBuf,
     /// Worktrees that must be left alone, and why.
     occupied: HashMap<PathBuf, &'static str>,
+    /// What agents did there that the reader has not seen.
+    news: HashMap<PathBuf, &'static str>,
     reading: Task<()>,
     /// Whether it was drawn since the repository was last read. If not, it is
     /// not on screen, and nothing is read until it is again.
@@ -202,6 +204,7 @@ impl MapView {
             moving: None,
             dragged: None,
             occupied: HashMap::new(),
+            news: HashMap::new(),
             reading: Task::ready(()),
             drawn: false,
             asleep: true,
@@ -228,6 +231,14 @@ impl MapView {
         }
         if self.occupied != occupied {
             self.occupied = occupied;
+            cx.notify();
+        }
+    }
+
+    /// Tells it what agents did in the worktrees that the reader has not seen.
+    pub fn set_news(&mut self, news: HashMap<PathBuf, &'static str>, cx: &mut Context<Self>) {
+        if self.news != news {
+            self.news = news;
             cx.notify();
         }
     }
@@ -963,9 +974,11 @@ impl MapView {
     ) -> Vec<AnyElement> {
         let (across, down) = (f32::from(base.x - tip.x), f32::from(base.y - tip.y));
         let length = across.hypot(down).max(1.);
-        let commits = node.commits.iter().take(MOST_DOTS);
-        let shown = commits.len() as f32;
         let from = f32::from(ui(from));
+        // A short line has room for fewer of them.
+        let most = ((length - from - f32::from(ui(18.))) / 4.).max(1.) as usize;
+        let commits = node.commits.iter().take(MOST_DOTS.min(most));
+        let shown = commits.len() as f32;
         let room = length - from - f32::from(ui(52.));
         let step = (room / shown).clamp(4., f32::from(ui(9.)));
         let size = ui(7.);
@@ -1066,7 +1079,7 @@ impl MapView {
                 .font_weight(FontWeight::BOLD)
                 .child(files.to_string())
         });
-        let working = tree.and_then(|tree| self.occupied.get(&tree.path));
+        let working = tree.and_then(|t| self.news.get(&t.path).or(self.occupied.get(&t.path)));
         let (name, note) = &self.labels[index];
         let note = working.map_or(note.clone(), |why| (*why).to_owned());
         let (width, away) = (ui(spot.label_width + 10.), ui(spot.label_distance()));
@@ -1174,7 +1187,8 @@ impl MapView {
             let branches = self.branches.as_ref()?;
             Some(&branches.nodes[branches.named(name)?])
         });
-        let state = match (self.occupied.get(&tree.path), tree.files.len()) {
+        let why_now = self.news.get(&tree.path);
+        let state = match (why_now.or(self.occupied.get(&tree.path)), tree.files.len()) {
             _ if tree.missing => "Its folder is gone".into(),
             _ if tree.problem.is_some() => tree.problem.clone().unwrap_or_default(),
             (Some(why), 0) => (*why).into(),

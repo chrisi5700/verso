@@ -1,10 +1,15 @@
 //! The worktrees open in one window. Each has its own files, edits and chats,
 //! and goes on working while another one is shown.
 
+use crate::agent::News;
 use crate::map::{MapEvent, MapView};
 use crate::project::Base;
+use crate::settings;
 use crate::window::{VersoWindow, WindowEvent, title, warn};
-use gpui::{Context, Entity, SharedString, Subscription, Task, Window, prelude::*};
+use gpui::{
+    Context, Entity, EntityId, SharedString, Subscription, SystemNotification, Task, Window,
+    prelude::*,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +28,7 @@ pub struct Workspaces {
     /// Of the repository they all belong to.
     map: Entity<MapView>,
     _map_events: Subscription,
+    _activation: Subscription,
     going: Task<()>,
 }
 
@@ -33,20 +39,50 @@ struct Workspace {
     _events: [Subscription; 2],
 }
 
+impl Workspace {
+    /// As the map calls it.
+    fn name(&self) -> String {
+        let name = self.root.file_name().unwrap_or(self.root.as_os_str());
+        name.to_string_lossy().into_owned()
+    }
+}
+
+/// Names the notification about a chat. Several Versos can run at once.
+fn tag(chat: EntityId) -> String {
+    format!("{}-{}", std::process::id(), chat.as_u64())
+}
+
+/// The title of a chat as the text of a notification.
+fn body(title: &str) -> String {
+    let title: String = title.chars().take(120).collect();
+    if cfg!(any(windows, target_os = "macos")) {
+        return title;
+    }
+    // Others read it as markup.
+    title.replace('&', "&amp;").replace('<', "&lt;")
+}
+
 /// What to look at in a worktree.
 enum What {
     Nothing,
     File(RepoPath),
     /// All changes since the branch left another one.
     Changes(Base),
+    Chat(EntityId),
 }
 
 impl What {
-    fn show(self, view: &Entity<VersoWindow>, cx: &mut Context<Workspaces>) {
+    fn show(self, view: &Entity<VersoWindow>, window: &mut Window, cx: &mut Context<Workspaces>) {
         view.clone().update(cx, |view, cx| match self {
             Self::Nothing => {}
             Self::File(file) => view.open_soon(file, cx),
             Self::Changes(base) => view.review(base, cx),
+            Self::Chat(chat) => {
+                // It may have been closed since.
+                if let Some(index) = view.chats.index_of(chat) {
+                    view.show_chat(index, window, cx);
+                }
+            }
         });
     }
 }
@@ -73,11 +109,22 @@ impl Workspaces {
             });
             false
         });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.compare(window, cx);
+        });
+        let (this, handle) = (cx.weak_entity(), window.window_handle());
+        cx.on_system_notification_response(move |response, cx| {
+            // Fails only if the window has closed.
+            let _ = handle.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| this.answer(&response.tag, window, cx))
+            });
+        });
         Self {
             open: vec![first],
             current: 0,
             map,
             _map_events: events,
+            _activation: activation,
             going: Task::ready(()),
         }
     }
@@ -108,7 +155,7 @@ impl Workspaces {
                     open.view.update(cx, |view, cx| view.watch(cx));
                 }
             }
-            MapEvent::Removed(path) => this.forget(path, cx),
+            MapEvent::Removed(path) => this.forget(path, window, cx),
         });
         (map, events)
     }
@@ -124,9 +171,11 @@ impl Workspaces {
         let view = cx.new(|cx| VersoWindow::new(repository, window, cx));
         view.update(cx, |view, _| view.set_map(map.clone()));
         let events = [
-            cx.observe(&view, |this, _, cx| this.compare(cx)),
+            cx.observe_in(&view, window, |this, _, window, cx| {
+                this.compare(window, cx)
+            }),
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
-                WindowEvent::Go(path) => this.go(path, What::Nothing, window, cx),
+                WindowEvent::Go(path, chat) => this.go(path, What::Chat(*chat), window, cx),
                 WindowEvent::Open(repository) => this.open_folder(repository, window, cx),
                 WindowEvent::Quit => {
                     let quit: Then = Box::new(|_, _, cx| cx.quit());
@@ -144,25 +193,95 @@ impl Workspaces {
 
     /// Tells the map which worktrees are in use, and the one on screen what
     /// agents in the others want.
-    fn compare(&mut self, cx: &mut Context<Self>) {
+    fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tell_news(window, cx);
         let occupied = self.open.iter().filter_map(|open| {
             let why = open.view.read(cx).is_occupied(cx)?;
             Some((open.root.clone(), why))
         });
         let occupied: HashMap<_, _> = occupied.collect();
         let here = self.open[self.current].root.clone();
-        self.map
-            .update(cx, |map, cx| map.set_here(here, occupied, cx));
+        let news = self.open.iter().filter_map(|open| {
+            let news = open.view.read(cx).chats.panes(cx).filter_map(|p| p.news());
+            let what = match news.max_by_key(|news| *news == News::Asks)? {
+                News::Stopped => "Agent stopped",
+                News::Failed => "Agent failed",
+                News::Asks => "Agent asks",
+            };
+            Some((open.root.clone(), what))
+        });
+        let news: HashMap<_, _> = news.collect();
+        self.map.update(cx, |map, cx| {
+            map.set_here(here, occupied, cx);
+            map.set_news(news, cx);
+        });
         let others = self.open.iter().enumerate();
-        let mut wants = others.filter(|(index, _)| *index != self.current);
-        let wants = wants.find_map(|(_, open)| {
-            let (_, state) = open.view.read(cx).chats.state(cx)?;
-            let name = open.root.file_name()?.to_string_lossy().into_owned();
-            let state = SharedString::from(format!("{name}: {state}"));
-            Some((open.root.clone(), state))
+        let mut others: Vec<_> = others.filter(|(index, _)| *index != self.current).collect();
+        // What is over matters more than what goes on.
+        others.sort_by_key(|(_, open)| {
+            let chats = &open.view.read(cx).chats;
+            !chats.panes(cx).any(|pane| pane.news().is_some())
+        });
+        let wants = others.into_iter().find_map(|(_, open)| {
+            let chats = &open.view.read(cx).chats;
+            let (chat, state) = chats.state(cx)?;
+            let state = SharedString::from(format!("{}: {state}", open.name()));
+            Some((open.root.clone(), chats.pane(chat).entity_id(), state))
         });
         let current = self.current().clone();
         current.update(cx, |view, cx| view.set_elsewhere(wants, cx));
+    }
+
+    /// Tells the reader which agents stopped or ask, unless they can see it.
+    fn tell_news(&self, window: &Window, cx: &mut Context<Self>) {
+        for (place, open) in self.open.iter().enumerate() {
+            let view = open.view.read(cx);
+            let here = place == self.current && window.is_window_active();
+            let chats = (0..view.chats.len()).map(|index| {
+                let seen = here && view.shows_chat(index);
+                (view.chats.pane(index).clone(), seen)
+            });
+            for (pane, seen) in chats.collect::<Vec<_>>() {
+                if pane.read(cx).news().is_none() {
+                    continue;
+                }
+                let tag = tag(pane.entity_id());
+                if seen {
+                    pane.update(cx, |pane, cx| pane.seen(cx));
+                    cx.dismiss_system_notification(&tag).detach();
+                    continue;
+                }
+                let news = pane.update(cx, |pane, _| pane.tell());
+                let Some(news) = news.filter(|_| settings::get(cx).notify) else {
+                    continue;
+                };
+                let what = match news {
+                    News::Stopped => "Agent stopped in",
+                    News::Failed => "Agent failed in",
+                    News::Asks => "Agent asks for an answer in",
+                };
+                let title = pane.read(cx).talk.title().unwrap_or("New chat");
+                cx.show_system_notification(SystemNotification {
+                    tag: tag.into(),
+                    title: format!("{what} {}", open.name()).into(),
+                    body: body(title).into(),
+                    actions: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// Shows the chat that a notification was about.
+    fn answer(&mut self, answered: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.open.iter().find_map(|open| {
+            let chats = &open.view.read(cx).chats;
+            let mut ids = (0..chats.len()).map(|index| chats.pane(index).entity_id());
+            Some((open.root.clone(), ids.find(|id| tag(*id) == answered)?))
+        });
+        window.activate_window();
+        if let Some((root, chat)) = found {
+            self.go(&root, What::Chat(chat), window, cx);
+        }
     }
 
     fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -183,7 +302,7 @@ impl Workspaces {
                 .update(cx, |view, cx| view.set_active(place == index, cx));
         }
         window.set_window_title(&title(&self.current().read(cx).repository));
-        self.compare(cx);
+        self.compare(window, cx);
         cx.notify();
     }
 
@@ -191,7 +310,7 @@ impl Workspaces {
     fn go(&mut self, path: &Path, what: What, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.open.iter().position(|open| open.root == path) {
             self.show(index, window, cx);
-            what.show(self.current(), cx);
+            what.show(self.current(), window, cx);
             return;
         }
         let path = path.to_owned();
@@ -206,7 +325,7 @@ impl Workspaces {
                 Ok(repository) => {
                     let map = this.map.clone();
                     let new = Self::workspace(repository, &map, window, cx);
-                    what.show(&new.view, cx);
+                    what.show(&new.view, window, cx);
                     this.open.push(new);
                     this.show(this.open.len() - 1, window, cx);
                 }
@@ -248,7 +367,7 @@ impl Workspaces {
     }
 
     /// Closes a worktree that is gone.
-    fn forget(&mut self, path: &Path, cx: &mut Context<Self>) {
+    fn forget(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.open.iter().position(|open| open.root == path);
         // The one on screen cannot be removed.
         if let Some(index) = index.filter(|&index| index != self.current) {
@@ -257,7 +376,7 @@ impl Workspaces {
             if index < self.current {
                 self.current -= 1;
             }
-            self.compare(cx);
+            self.compare(window, cx);
         }
     }
 
@@ -584,6 +703,124 @@ mod tests {
         wait(cx);
         assert_eq!(commit_of(&first, "main"), main);
         assert!(!first.join("docs.txt").exists());
+    }
+
+    #[gpui::test]
+    fn agents_out_of_view_say_when_they_stop(cx: &mut TestAppContext) {
+        use verso_agent::{Ask, Event};
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let second = first.with_file_name("second");
+        cx.update(|window, _| window.activate_window());
+        go(&this, &second, cx);
+        let pane = |index: usize, cx: &mut VisualTestContext| {
+            this.read_with(cx, |this, cx| {
+                this.open[index].view.read(cx).chats.current().clone()
+            })
+        };
+        let show = |index: usize, cx: &mut VisualTestContext| {
+            this.update_in(cx, |this, window, cx| {
+                let view = this.open[index].view.clone();
+                view.update(cx, |view, cx| view.show_chat(0, window, cx));
+            });
+            settle(cx);
+        };
+        let ask = |cx: &mut VisualTestContext, index: usize| {
+            let pane = pane(index, cx);
+            pane.update_in(cx, |pane, window, cx| {
+                pane.set_message("Fix <T>".into(), window, cx);
+                pane.send(window, cx);
+            });
+            settle(cx);
+        };
+        let ends = |cx: &mut VisualTestContext, index: usize, error: Option<&str>| {
+            let event = Event::Ended {
+                error: error.map(str::to_owned),
+                result: "Done".into(),
+                cost: None,
+                window: None,
+            };
+            let pane = pane(index, cx);
+            pane.update(cx, |pane, cx| pane.apply(vec![event], cx));
+            settle(cx);
+        };
+        let titles = |cx: &mut VisualTestContext| {
+            let shown = cx.shown_system_notifications();
+            let titles = shown.iter().map(|shown| shown.title.to_string());
+            titles.collect::<Vec<_>>()
+        };
+
+        // The reader sees this one stop.
+        show(1, cx);
+        ask(cx, 1);
+        ends(cx, 1, None);
+        assert_eq!(titles(cx), [""; 0]);
+
+        go(&this, &first, cx);
+        ask(cx, 1);
+        ends(cx, 1, None);
+        assert_eq!(titles(cx), ["Agent stopped in second"]);
+        let elsewhere = |cx: &mut VisualTestContext| {
+            this.read_with(cx, |this, cx| {
+                let elsewhere = this.current().read(cx).elsewhere.clone();
+                elsewhere.map(|(_, _, what)| what.to_string())
+            })
+        };
+        let what = elsewhere(cx);
+        assert_eq!(what.as_deref(), Some("second: The agent has stopped"));
+
+        // The notification leads there, and then it is no longer news.
+        let shown = cx.shown_system_notifications().remove(0);
+        cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+            tag: shown.tag,
+            action_id: None,
+        });
+        settle(cx);
+        this.read_with(cx, |this, cx| {
+            assert_eq!(this.current, 1);
+            assert!(this.current().read(cx).shows_chat(0));
+        });
+        assert_eq!(pane(1, cx).read_with(cx, |pane, _| pane.state()), None);
+        go(&this, &first, cx);
+        assert_eq!(elsewhere(cx), None);
+
+        // Stopping it oneself is no news, a question and a failure are.
+        ask(cx, 1);
+        pane(1, cx).update(cx, |pane, cx| pane.stop(cx));
+        ends(cx, 1, None);
+        assert_eq!(titles(cx).len(), 1);
+        ask(cx, 1);
+        let mut question = Ask::default();
+        question.id = "1".into();
+        pane(1, cx).update(cx, |pane, cx| pane.apply(vec![Event::Ask(question)], cx));
+        settle(cx);
+        ends(cx, 1, Some("broken"));
+        let new = titles(cx).split_off(1);
+        assert_eq!(
+            new,
+            [
+                "Agent asks for an answer in second",
+                "Agent failed in second"
+            ]
+        );
+
+        // The chat is in view here, but the window is not.
+        show(0, cx);
+        ask(cx, 0);
+        cx.deactivate_window();
+        ends(cx, 0, None);
+        assert_eq!(titles(cx).pop().unwrap(), "Agent stopped in project");
+        cx.update(|window, _| window.activate_window());
+        settle(cx);
+        assert!(pane(0, cx).read_with(cx, |pane, _| pane.news().is_none()));
+
+        cx.update(|_, cx| settings::set(None, "notifications", Some("off".into()), cx));
+        let before = titles(cx).len();
+        cx.deactivate_window();
+        ask(cx, 0);
+        ends(cx, 0, None);
+        assert_eq!(titles(cx).len(), before);
     }
 
     /// Takes the place of `gh`: writes down each call, and answers with what is

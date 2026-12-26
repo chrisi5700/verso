@@ -118,17 +118,20 @@ OpenRouter. Everything must also work without a model.
 - [x] Fetch, pull and push. Replacing what is on the remote asks first.
 - [x] Merge or rebase onto the base, and merge into it. A conflict changes
       nothing.
-- [ ] Stash, stage single changes, and resolve conflicts with an agent.
+- [ ] Stash, and stage single changes.
 - [ ] Propose a commit message with the writing model.
 - [ ] Show the map before all conflicts are known. With 166 branches the first
       look takes 5 seconds; the usual 14 days take a third of one.
 - [x] Pull requests from GitHub through `gh`: their text, checks, reviews and
       comments, and their changes in the review view once checked out.
 - [x] Get the branch of a pull request that is not here, also from a fork.
-- [ ] Comments on lines of code, and answering them.
+- [ ] Comments on lines of code, and answering them. Waits for one way to look
+      at what is in the worktree and at commits that exist already.
 - [ ] Review a pull request without checking it out.
 - [x] Tell a chat when its worktree has another branch than before.
-- [ ] Start an agent in another worktree.
+- [x] Say when an agent out of view stops, fails or asks: as a notification of
+      the system, in the status bar and on the map.
+- [x] Draw long stacks of branches as columns, with no line through a name.
 - [x] Create and merge pull requests. Those above are pointed to the base, and
       commits that were squashed can be left behind.
 - [ ] Try creating, commenting and merging on a real GitHub repository. So far

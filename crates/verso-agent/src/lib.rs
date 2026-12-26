@@ -159,7 +159,7 @@ impl Offer {
 }
 
 /// A question that the agent waits on.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ask {
     pub id: String,
     pub tool: String,

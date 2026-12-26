@@ -84,6 +84,8 @@ pub fn assets() -> impl AssetSource {
 /// Sets up fonts and reads the settings, or uses the default ones if there is
 /// no path.
 pub fn init(settings: Option<PathBuf>, cx: &mut App) {
+    // Windows shows notifications only of programs with a name.
+    cx.set_app_identity("dev.verso.Verso", "Verso");
     let fonts: [&'static [u8]; 4] = [
         include_bytes!("../assets/fonts/Inter-Regular.ttf"),
         include_bytes!("../assets/fonts/Inter-Medium.ttf"),

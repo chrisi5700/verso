@@ -67,6 +67,8 @@ pub struct Settings {
     pub code_size: f32,
     pub old_code: Mode,
     pub changes: Files,
+    /// Whether the system says when an agent stops out of view.
+    pub notify: bool,
     /// Shortcuts that differ from the default. An empty one means none.
     pub shortcuts: BTreeMap<&'static str, String>,
     /// Language servers added by the user, in the form of `servers.toml`.
@@ -91,6 +93,7 @@ impl Default for Settings {
             code_size: theme::DEFAULT_CODE_SIZE,
             old_code: Mode::Below,
             changes: Files::List,
+            notify: true,
             shortcuts: BTreeMap::new(),
             servers: String::new(),
             agent_command: "claude".into(),
@@ -117,6 +120,7 @@ pub const CHANGES: [(&str, Files); 3] = [
     ("tree", Files::Tree),
     ("purpose", Files::Purpose),
 ];
+pub const NOTIFY: [(&str, bool); 2] = [("on", true), ("off", false)];
 
 impl Settings {
     /// Reads the file, keeping what `last` says wherever it cannot be used.
@@ -134,6 +138,9 @@ impl Settings {
                 }
                 "changes" => {
                     settings.changes = reader.choice(key, item, &CHANGES, last.changes);
+                }
+                "notifications" => {
+                    settings.notify = reader.choice(key, item, &NOTIFY, last.notify);
                 }
                 "font" => {
                     for (key, item) in reader.table(key, item) {

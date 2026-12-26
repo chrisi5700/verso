@@ -9,8 +9,8 @@ use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::window::{Layout, TabStrip, VersoWindow, close_button, command_icon, tab, warn};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, ElementId, Entity, FocusHandle, MouseButton, PromptLevel,
-    Subscription, Task, Window, div, prelude::*, svg,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, EntityId, FocusHandle, MouseButton,
+    PromptLevel, Subscription, Task, Window, div, prelude::*, svg,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
@@ -256,10 +256,25 @@ impl Chats {
         self.tabs.len() > 1 || !self.current().read(cx).talk.is_blank()
     }
 
+    /// Which one it is, if it is still open.
+    pub fn index_of(&self, chat: EntityId) -> Option<usize> {
+        let mut tabs = self.tabs.iter();
+        tabs.position(|tab| tab.pane.entity_id() == chat)
+    }
+
+    pub fn pane(&self, index: usize) -> &Entity<AgentPane> {
+        &self.tabs[index].pane
+    }
+
     /// What the reader should know about the chats, and which one it is about.
     pub fn state(&self, cx: &App) -> Option<(usize, &'static str)> {
         let asks = self.panes(cx).position(|pane| pane.talk.ask().is_some());
-        let order = asks.into_iter().chain([self.current]).chain(0..self.len());
+        let news = self.panes(cx).position(|pane| pane.news().is_some());
+        let order = asks
+            .into_iter()
+            .chain(news)
+            .chain([self.current])
+            .chain(0..self.len());
         let mut states = order.filter_map(|index| {
             let state = self.tabs[index].pane.read(cx).state()?;
             Some((index, state))
@@ -280,6 +295,11 @@ impl VersoWindow {
             Layout::Both => self.chats.focused,
             Layout::Agent => true,
         }
+    }
+
+    /// Whether a chat can be read now, if the window can.
+    pub(crate) fn shows_chat(&self, index: usize) -> bool {
+        !self.map_open && self.layout != Layout::Code && index == self.chats.current
     }
 
     pub(crate) fn show_chat(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

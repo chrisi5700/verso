@@ -2,7 +2,7 @@
 
 use crate::command::{self, Command};
 use crate::model_settings::ModelSettings;
-use crate::settings::{self, CHANGES, FONT_SIZES, OLD_CODE, THEMES};
+use crate::settings::{self, CHANGES, FONT_SIZES, NOTIFY, OLD_CODE, THEMES};
 use crate::theme::{self, rgb, ui};
 use crate::window::{list_row, muted, segment, segments};
 use gpui::{
@@ -237,6 +237,11 @@ impl Render for SettingsPage {
             .child(setting(
                 "Changed files",
                 self.choices("changes", &CHANGES, values.changes, cx),
+            ))
+            .child(heading("Agent"))
+            .child(setting(
+                "Notify when it stops out of view",
+                self.choices("notifications", &NOTIFY, values.notify, cx),
             ))
             .child(self.models.clone())
             .child(heading("Shortcuts"))

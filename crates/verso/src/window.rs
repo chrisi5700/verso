@@ -24,7 +24,7 @@ use crate::watch::Watch;
 use futures::StreamExt;
 use futures::future::Either;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EntityId, EventEmitter,
     FocusHandle, FontWeight, IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, Pixels,
     PromptLevel, Render, ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window,
     deferred, div, prelude::*, px, svg, uniform_list,
@@ -103,12 +103,15 @@ pub(crate) type Place = (RepoPath, bool, Option<usize>);
 pub(crate) enum WindowEvent {
     /// Show this folder.
     Open(Repository),
-    /// Show another worktree that is open already.
-    Go(PathBuf),
+    /// Show a chat in another worktree that is open already.
+    Go(PathBuf, EntityId),
     Quit,
 }
 
 impl EventEmitter<WindowEvent> for VersoWindow {}
+
+/// A worktree, a chat in it, and what to say about that.
+pub(crate) type Elsewhere = (PathBuf, EntityId, SharedString);
 
 /// Everything about one worktree: its files, changes and chats.
 pub struct VersoWindow {
@@ -170,7 +173,7 @@ pub struct VersoWindow {
     /// Whether this is the worktree on screen, which decides the menus.
     active: bool,
     /// What an agent in another worktree wants, and where it is.
-    elsewhere: Option<(PathBuf, SharedString)>,
+    pub(crate) elsewhere: Option<Elsewhere>,
     /// A file to open as soon as the repository has been read.
     wanted: Option<RepoPath>,
 }
@@ -270,11 +273,7 @@ impl VersoWindow {
         self.languages = Arc::new(Languages::new(root, settings::get(cx).servers()));
     }
 
-    pub(crate) fn set_elsewhere(
-        &mut self,
-        elsewhere: Option<(PathBuf, SharedString)>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_elsewhere(&mut self, elsewhere: Option<Elsewhere>, cx: &mut Context<Self>) {
         if self.elsewhere != elsewhere {
             self.elsewhere = elsewhere;
             cx.notify();
@@ -1509,14 +1508,14 @@ impl VersoWindow {
                 format!("{branch}, compared with {base}")
             }))
             .child(div().flex_1())
-            .children(self.elsewhere.clone().map(|(path, what)| {
+            .children(self.elsewhere.clone().map(|(path, chat, what)| {
                 div()
                     .id("elsewhere")
                     .cursor_pointer()
                     .text_color(rgb(theme::TEXT))
                     .child(what)
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(WindowEvent::Go(path.clone()));
+                        cx.emit(WindowEvent::Go(path.clone(), chat));
                     }))
             }))
             .children(self.chats.state(cx).map(|(chat, state)| {

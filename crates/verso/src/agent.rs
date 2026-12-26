@@ -53,6 +53,9 @@ pub(crate) struct AgentPane {
     pub(crate) editing: Option<(u64, Entity<TextareaState>, Subscription)>,
     /// The options chosen so far for each question asked.
     chosen: Vec<Vec<String>>,
+    news: Option<News>,
+    /// Whether a notification was shown for them.
+    told: bool,
     since: Instant,
     clock: Task<()>,
     saving: Task<()>,
@@ -64,6 +67,14 @@ pub(crate) enum AgentEvent {
 }
 
 impl EventEmitter<AgentEvent> for AgentPane {}
+
+/// What the reader has not seen yet because the chat was out of view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum News {
+    Stopped,
+    Failed,
+    Asks,
+}
 
 pub(crate) fn read(file: &PathBuf) -> Option<Conversation> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
@@ -139,6 +150,8 @@ impl AgentPane {
             message,
             editing: None,
             chosen: Vec::new(),
+            news: None,
+            told: false,
             since: Instant::now(),
             clock: Task::ready(()),
             saving: Task::ready(()),
@@ -194,11 +207,35 @@ impl AgentPane {
     pub fn state(&self) -> Option<&'static str> {
         match self.talk.turn() {
             _ if self.talk.ask().is_some() => Some("The agent asks for an answer"),
+            Turn::Idle if self.news == Some(News::Failed) => Some("The agent failed"),
+            Turn::Idle if self.news.is_some() => Some("The agent has stopped"),
             Turn::Idle if self.talk.is_paused() => Some("Queued messages are waiting"),
             Turn::Idle => None,
             Turn::Stopping => Some("The agent is stopping"),
             _ => Some("The agent is working"),
         }
+    }
+
+    pub(crate) fn news(&self) -> Option<News> {
+        self.news
+    }
+
+    /// News that nobody was told about yet. They are returned once.
+    pub(crate) fn tell(&mut self) -> Option<News> {
+        let told = std::mem::replace(&mut self.told, true);
+        self.news.filter(|_| !told)
+    }
+
+    /// Notes that the reader looks at the chat.
+    pub(crate) fn seen(&mut self, cx: &mut Context<Self>) {
+        if self.news.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn set_news(&mut self, news: Option<News>) {
+        self.news = news;
+        self.told = false;
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -258,6 +295,7 @@ impl AgentPane {
     }
 
     fn deliver(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.set_news(None);
         let old = self.list.item_count();
         let new = self.talk.items().len();
         self.list.splice(old..old, new.saturating_sub(old));
@@ -312,6 +350,7 @@ impl AgentPane {
     }
 
     pub(crate) fn apply(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
+        let (before, asked) = (self.talk.turn(), self.talk.ask().map(|ask| ask.id.clone()));
         let old = self.list.item_count();
         let mut changed = old;
         for event in events {
@@ -339,6 +378,22 @@ impl AgentPane {
         }
         self.unfolded.retain(|index| *index < new);
         self.go_on(cx);
+        let ask = self.talk.ask().map(|ask| &ask.id);
+        if ask.is_some() && ask != asked.as_ref() {
+            self.set_news(Some(News::Asks));
+        } else if self.is_working() {
+            // It also goes on by itself with a queued message.
+            if ask.is_none() && self.news.is_some() {
+                self.set_news(None);
+            }
+        } else if !matches!(before, Turn::Idle | Turn::Stopping) {
+            let failed = matches!(self.talk.items().last(), Some(Item::Error(_)));
+            let news = if failed { News::Failed } else { News::Stopped };
+            self.set_news(Some(news));
+        } else if before == Turn::Stopping {
+            // The reader did that.
+            self.set_news(None);
+        }
     }
 
     /// Prepares for answering if there is another question than before.
@@ -1059,8 +1114,10 @@ mod tests {
         agent.update(cx, |agent, cx| agent.apply(ended(Some("broken")), cx));
         settle(cx);
         assert_eq!(said(cx).1, ["two"]);
-        agent.read_with(cx, |agent, _| {
+        agent.update(cx, |agent, cx| {
             assert!(!agent.is_working());
+            assert_eq!(agent.state(), Some("The agent failed"));
+            agent.seen(cx);
             assert_eq!(agent.state(), Some("Queued messages are waiting"));
             assert_eq!(agent.list.item_count(), agent.talk.items().len());
         });
