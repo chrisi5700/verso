@@ -485,15 +485,20 @@ impl VersoWindow {
 
     /// Works out which lines of the tree are visible.
     pub(crate) fn arrange(&mut self) {
-        let rows = match (&self.snapshot, self.panel) {
-            (Some(snapshot), Files::Tree) => snapshot
-                .changed_tree
-                .rows(&|folder| !self.closed.contains(folder)),
-            (Some(snapshot), Files::All) => snapshot
-                .full_tree
-                .rows(&|folder| self.opened.contains(folder)),
-            (None, _) | (_, Files::List | Files::Purpose | Files::Search) => Vec::new(),
+        let snapshot = self.snapshot.as_ref();
+        let rows = match self.panel {
+            Files::Tree => {
+                let commit = self.commit.changes.as_ref().map(|commit| &commit.tree);
+                let changed = commit.or(snapshot.map(|snapshot| &snapshot.changed_tree));
+                changed.map(|tree| tree.rows(&|folder| !self.closed.contains(folder)))
+            }
+            Files::All => {
+                let full = snapshot.map(|snapshot| &snapshot.full_tree);
+                full.map(|tree| tree.rows(&|folder| self.opened.contains(folder)))
+            }
+            Files::List | Files::Purpose | Files::Search => None,
         };
+        let rows = rows.unwrap_or_default();
         self.tree = Rc::new(rows);
     }
 
@@ -1184,6 +1189,7 @@ impl VersoWindow {
         let ambiguous = names[&name] > 1 && !directory.is_empty();
         let target = file.clone();
         let row = list_row(("file", index), open)
+            .debug_selector(|| "changed-file".into())
             .child(file_icon(&name))
             .child(
                 div()
@@ -1294,6 +1300,7 @@ impl VersoWindow {
                 let (target, changed) = (path.clone(), change.cloned());
                 let done = change.is_some_and(|file| self.reviewed.contains(file.fingerprint()));
                 let row = list_row(("tree", index), open)
+                    .debug_selector(|| "changed-file".into())
                     .pl(indent(*depth) + ui(18.))
                     .child(file_icon(name))
                     .child(ellipsis(name.clone()))
@@ -1948,7 +1955,14 @@ pub(crate) fn list_row(id: impl Into<ElementId>, selected: bool) -> Stateful<gpu
         .items_center()
         .gap_2()
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::HOVERED)))
+        // A selected row stays marked under the mouse.
+        .hover(move |style| {
+            style.bg(rgb(if selected {
+                theme::SELECTED
+            } else {
+                theme::HOVERED
+            }))
+        })
         .when(selected, |row| row.bg(rgb(theme::SELECTED)))
 }
 
@@ -2110,6 +2124,27 @@ mod tests {
         });
         settle(cx);
         view.read_with(cx, |view, _| assert!(view.file().is_some()));
+    }
+
+    #[gpui::test]
+    fn the_mark_in_the_popup_follows_the_mouse(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["b.txt", "c.txt", "d.txt"] {
+            std::fs::write(directory.path().join(name), "").unwrap();
+        }
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        // Rows are not as high as they were meant to be then.
+        cx.update(|window, _| window.set_scale_factor(1.25));
+        cx.simulate_keystrokes("ctrl-p");
+        settle(cx);
+        let row = cx.debug_bounds("result-2").unwrap().center();
+        cx.simulate_mouse_move(row, None, gpui::Modifiers::default());
+        // What is marked is what opens, however it was marked.
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.file().unwrap().path.to_string(), "d.txt");
+        });
     }
 
     #[gpui::test]

@@ -364,7 +364,16 @@ impl Palette {
 
     fn row(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let row = list_row(("result", index), index == self.selected)
+            .debug_selector(|| format!("result-{index}"))
             .h(ui(ROW_HEIGHT))
+            // The mouse and the arrow keys move the same mark. Rows that move
+            // under a resting mouse do not count.
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                if this.selected != index {
+                    this.selected = index;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.selected = index;
                 this.confirm(cx);
@@ -408,7 +417,9 @@ impl Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // As high as the rows are drawn, which on a scaled display differs.
+        let height = window.pixel_snap(ui(ROW_HEIGHT));
         let rows = self.results.len().min(VISIBLE_ROWS);
         let symbols = self.input.read(cx).value().starts_with(SYMBOL_PREFIX);
         let nothing = self.results.is_empty() && (symbols || self.searching.is_none());
@@ -436,7 +447,7 @@ impl Render for Palette {
                     }),
                 )
                 .track_scroll(&self.scroll)
-                .h(ui(ROW_HEIGHT * rows as f32)),
+                .h(height * rows as f32),
             )
             .children(nothing.then(|| muted(self.note.clone()).px_3().py_1()))
     }

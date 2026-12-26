@@ -421,6 +421,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn every_way_to_list_changes_opens_the_version_in_the_commit(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let (view, cx) = open(root, ["one\n", "one\n"], cx);
+        std::fs::create_dir(root.join("src")).unwrap();
+        commit(root, "src/b.txt", "then\n", "Second");
+        // Both differ from the commit now, and only one of them was in it.
+        std::fs::write(root.join("src/b.txt"), "now\n").unwrap();
+        std::fs::write(root.join("a.txt"), "now\n").unwrap();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        settle(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.tabs.clear();
+            view.run(Command::EarlierCommit, window, cx);
+        });
+        let opened = (Some("Second"), &["old src/b.txt"][..], "then\n");
+        check(&view, cx, opened);
+        for command in [
+            Command::ChangesAsList,
+            Command::ChangesAsTree,
+            Command::ChangesByPurpose,
+        ] {
+            view.update_in(cx, |view, window, cx| {
+                view.close_commit_tabs();
+                view.run(command, window, cx);
+            });
+            settle(cx);
+            // The first file, below the headings and folders.
+            let bounds = cx.debug_bounds("changed-file").expect("a file is listed");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            check(&view, cx, opened);
+        }
+    }
+
+    #[gpui::test]
     fn a_commit_is_found_by_title_and_followed_by_new_ones(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();

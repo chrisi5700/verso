@@ -408,10 +408,19 @@ impl VersoWindow {
             snapshot.and_then(|snapshot| snapshot.file(&path))
         };
         if let Some(file) = file {
-            self.open(file, cx);
-            if let Some(tab) = self.tabs.get_mut(self.current) {
-                tab.go_to(bytes);
-            }
+            self.open_file_at(file, bytes, cx);
+        }
+    }
+
+    pub(crate) fn open_file_at(
+        &mut self,
+        file: ChangedFile,
+        bytes: Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open(file, cx);
+        if let Some(tab) = self.tabs.get_mut(self.current) {
+            tab.go_to(bytes);
         }
     }
 

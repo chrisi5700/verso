@@ -270,10 +270,15 @@ impl VersoWindow {
         cx.notify();
     }
 
-    fn open_change(&mut self, index: Index, cx: &mut Context<Self>) {
-        if let Some(change) = self.by_purpose.change(index) {
-            let (path, start) = (change.path.clone(), change.start);
-            self.open_at(path, false, start..start, cx);
+    pub(crate) fn open_change(&mut self, index: Index, cx: &mut Context<Self>) {
+        let Some(change) = self.by_purpose.change(index) else {
+            return;
+        };
+        let start = change.start;
+        // From the commit on screen, if there is one.
+        let file = self.changes().iter().find(|file| file.path == change.path);
+        if let Some(file) = file.cloned() {
+            self.open_file_at(file, start..start, cx);
         }
     }
 
@@ -543,6 +548,7 @@ impl VersoWindow {
                 });
                 let index = changes[0];
                 let line = list_row(("purpose", row), current)
+                    .debug_selector(|| "changed-file".into())
                     .pl(ui(20.))
                     .child(arrow)
                     .child(file_icon(&name))
