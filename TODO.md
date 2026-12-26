@@ -82,6 +82,18 @@ Everything below hangs off this, so it comes first.
 - [ ] What helper agents are doing (US08). Their steps are left out for now.
 - [ ] A second agent, such as Codex.
 
+## 7. Models over the network
+
+Apart from the agent. `crates/verso-model` is the only part that knows
+OpenRouter. Everything must also work without a model.
+
+- [x] Settings: the key (kept in the system's keyring), one model that writes
+      and one that decides, and which projects' code may be sent.
+- [ ] The calls themselves: write text, and decide between given answers.
+- [ ] Show what they cost.
+- [ ] Questions about the code in view (US04).
+- [ ] Rank changes by relevance and role (US01).
+
 ## Checks still to do
 
 - [ ] Build, test and run on Windows. So far only the types are checked.

@@ -1,6 +1,7 @@
 //! The page that edits the settings file.
 
 use crate::command::{self, Command};
+use crate::model_settings::ModelSettings;
 use crate::settings::{self, CHANGES, FONT_SIZES, OLD_CODE, THEMES};
 use crate::theme::{self, rgb, ui};
 use crate::window::{list_row, muted, segment, segments};
@@ -16,11 +17,12 @@ pub struct SettingsPage {
     /// The command whose next shortcut is being listened for.
     recording: Option<(Command, Subscription)>,
     fonts: Vec<String>,
+    pub(crate) models: Entity<ModelSettings>,
     _inputs: [Subscription; 2],
 }
 
 impl SettingsPage {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(root: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let values = settings::get(cx).clone();
         let mut font = |value: String, key: &'static str| {
             let input = cx.new(|cx| {
@@ -44,6 +46,7 @@ impl SettingsPage {
             ui_font,
             code_font,
             recording: None,
+            models: cx.new(|cx| ModelSettings::new(root, window, cx)),
             fonts: cx.text_system().all_font_names(),
             _inputs: [ui_events, code_events],
         }
@@ -164,7 +167,7 @@ impl SettingsPage {
     }
 }
 
-fn setting(label: &'static str, control: AnyElement) -> impl IntoElement {
+pub(crate) fn setting(label: &'static str, control: AnyElement) -> impl IntoElement {
     div()
         .px_3()
         .min_h(ui(38.))
@@ -174,7 +177,7 @@ fn setting(label: &'static str, control: AnyElement) -> impl IntoElement {
         .child(control)
 }
 
-fn heading(title: &'static str) -> impl IntoElement {
+pub(crate) fn heading(title: &'static str) -> impl IntoElement {
     div()
         .px_3()
         .pt_5()
@@ -235,6 +238,7 @@ impl Render for SettingsPage {
                 "Changed files",
                 self.choices("changes", &CHANGES, values.changes, cx),
             ))
+            .child(self.models.clone())
             .child(heading("Shortcuts"))
             .children(shortcuts)
     }

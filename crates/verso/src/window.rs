@@ -7,6 +7,8 @@ use crate::code::{CodePane, Pane, check_mark};
 use crate::command::{Command, Group, Run};
 use crate::find::Find;
 use crate::language::Languages;
+#[cfg(test)]
+use crate::model_settings::ModelSettings;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
 use crate::project::{Base, ChangedFile, Snapshot};
 use crate::reviewed::Reviewed;
@@ -550,8 +552,9 @@ impl VersoWindow {
                 self.close_tab(self.current, window, cx);
             }
             Command::OpenSettings => {
+                let root = self.repository.root().display().to_string();
                 self.settings
-                    .get_or_insert_with(|| cx.new(|cx| SettingsPage::new(window, cx)));
+                    .get_or_insert_with(|| cx.new(|cx| SettingsPage::new(root, window, cx)));
                 self.set_tab(Tab::Settings, cx);
             }
             Command::OpenSettingsFile => self.open_settings_file(window, cx),
@@ -622,6 +625,11 @@ impl VersoWindow {
             Command::NextChange => self.move_change(true, cx),
             Command::PreviousChange => self.move_change(false, cx),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model_settings(&self, cx: &App) -> Option<Entity<ModelSettings>> {
+        Some(self.settings.as_ref()?.read(cx).models.clone())
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -885,6 +893,8 @@ impl VersoWindow {
         self.places_behind.clear();
         self.places_ahead.clear();
         self.repository = Arc::new(repository);
+        // The page is partly about the repository.
+        self.settings = None;
         self.snapshot = None;
         self.problem = None;
         self.preferred_base = None;

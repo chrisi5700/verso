@@ -12,6 +12,7 @@ mod images;
 mod language;
 mod markdown;
 mod math;
+mod model_settings;
 mod palette;
 mod project;
 mod rendered;

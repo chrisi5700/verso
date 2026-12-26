@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 use toml_edit::{DocumentMut, Item, Table, Value};
 use verso_lang::Servers;
+use verso_model::OpenRouter;
 
 pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=32.0;
 
@@ -19,6 +20,41 @@ pub enum ThemeChoice {
     Dark,
     Light,
     System,
+}
+
+/// The projects whose code may be sent to models. The agent is not meant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendCode {
+    From(Vec<String>),
+    Everywhere,
+}
+
+impl SendCode {
+    pub fn allows(&self, root: &str) -> bool {
+        match self {
+            Self::Everywhere => true,
+            Self::From(roots) => roots.iter().any(|known| known == root),
+        }
+    }
+
+    /// Allows one project, and no longer all of them.
+    pub fn with(&self, root: &str) -> Self {
+        let Self::From(mut roots) = self.without(root) else {
+            return self.clone();
+        };
+        roots.push(root.to_owned());
+        Self::From(roots)
+    }
+
+    pub fn without(&self, root: &str) -> Self {
+        match self {
+            Self::Everywhere => Self::From(Vec::new()),
+            Self::From(roots) => {
+                let others = roots.iter().filter(|known| *known != root);
+                Self::From(others.cloned().collect())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,6 +74,10 @@ pub struct Settings {
     /// The program that is the agent, and arguments to add.
     pub agent_command: String,
     pub agent_arguments: Vec<String>,
+    /// The models for text and for quick choices, as OpenRouter names them.
+    pub write_model: String,
+    pub decide_model: String,
+    pub send_code: SendCode,
 }
 
 impl Default for Settings {
@@ -55,6 +95,9 @@ impl Default for Settings {
             servers: String::new(),
             agent_command: "claude".into(),
             agent_arguments: Vec::new(),
+            write_model: OpenRouter::WRITES.into(),
+            decide_model: OpenRouter::DECIDES.into(),
+            send_code: SendCode::From(Vec::new()),
         }
     }
 }
@@ -157,6 +200,32 @@ impl Settings {
                             "arguments" => {
                                 settings.agent_arguments =
                                     reader.texts(&name, item, last.agent_arguments);
+                            }
+                            _ => reader.unknown(&name),
+                        }
+                    }
+                }
+                "models" => {
+                    for (key, item) in reader.table(key, item) {
+                        let name = format!("models.{key}");
+                        let last = last.clone();
+                        match key {
+                            "write" => {
+                                settings.write_model = reader.text(&name, item, last.write_model);
+                            }
+                            "decide" => {
+                                settings.decide_model = reader.text(&name, item, last.decide_model);
+                            }
+                            "send-code" => {
+                                // Anything unclear must not send more than before.
+                                settings.send_code = match item.as_bool() {
+                                    Some(true) => SendCode::Everywhere,
+                                    Some(false) => SendCode::From(Vec::new()),
+                                    None => {
+                                        let nowhere = Vec::new();
+                                        SendCode::From(reader.texts(&name, item, nowhere))
+                                    }
+                                };
                             }
                             _ => reader.unknown(&name),
                         }
@@ -564,6 +633,21 @@ mod tests {
         assert_eq!(settings.agent_command, "other");
         assert_eq!(settings.agent_arguments, ["--model", "x"]);
         assert_eq!(parse("[agent]\narguments = [1]").1.len(), 1);
+    }
+
+    #[test]
+    fn code_is_sent_only_from_allowed_projects() {
+        let send = |text: &str| parse(&format!("[models]\nsend-code = {text}")).0.send_code;
+        assert!(!Settings::default().send_code.allows("/a"));
+        assert!(send("true").allows("/a") && !send("false").allows("/a"));
+        assert!(!send("\"yes\"").allows("/a"));
+        let some = send("[\"/a\", \"/b\"]");
+        assert!(some.allows("/a") && !some.allows("/a/c"));
+        assert_eq!(some.without("/a"), SendCode::From(vec!["/b".into()]));
+        assert_eq!(some.with("/a").with("/a"), some.with("/a"));
+        let one = SendCode::Everywhere.with("/a");
+        assert_eq!(one, SendCode::From(vec!["/a".into()]));
+        assert_eq!(SendCode::Everywhere.without("/a"), SendCode::From(vec![]));
     }
 
     #[test]
