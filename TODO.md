@@ -113,7 +113,13 @@ OpenRouter. Everything must also work without a model.
 - [x] Check out a branch by dragging it onto a worktree, or from a menu.
 - [x] New worktrees, for an existing branch or a new one.
 - [x] Remove a worktree.
-- [ ] Delete a branch.
+- [x] Make, rename and delete branches.
+- [x] Commit chosen files or what is staged, and take the commit back.
+- [x] Fetch, pull and push. Replacing what is on the remote asks first.
+- [x] Merge or rebase onto the base, and merge into it. A conflict changes
+      nothing.
+- [ ] Stash, stage single changes, and resolve conflicts with an agent.
+- [ ] Propose a commit message with the writing model.
 - [ ] Show the map before all conflicts are known. With 166 branches the first
       look takes 5 seconds; the usual 14 days take a third of one.
 - [ ] Pull requests from GitHub through `gh`, and their changes in the review

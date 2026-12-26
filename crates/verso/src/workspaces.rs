@@ -438,4 +438,136 @@ mod tests {
         // Its branch is still there.
         git(&first, &["rev-parse", "--verify", "-q", "feat/one"]);
     }
+
+    /// What a branch or another name stands for.
+    fn commit_of(tree: &Path, name: &str) -> String {
+        let args = ["rev-parse", "--verify", "-q", name];
+        let output = verso_core::git_command(tree).args(args).output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn set_name(tree: &Path) {
+        git(tree, &["config", "user.name", "Test"]);
+        git(tree, &["config", "user.email", "test@example.invalid"]);
+        git(tree, &["config", "commit.gpgsign", "false"]);
+    }
+
+    #[gpui::test]
+    fn work_goes_from_a_new_branch_to_a_remote(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let map = this.read_with(cx, |this, _| this.map.clone());
+        set_name(&first);
+        let origin = directory.path().join("origin.git");
+        git(
+            directory.path(),
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        );
+        git(
+            &first,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        std::fs::write(first.join("a.txt"), "edited\n").unwrap();
+        std::fs::write(first.join("b.txt"), "new\n").unwrap();
+        let run = |command, cx: &mut VisualTestContext| {
+            this.update_in(cx, |this, window, cx| {
+                let view = this.current().clone();
+                view.update(cx, |view, cx| view.run(command, window, cx));
+            });
+            settle(cx);
+            settle(cx);
+        };
+
+        // Edits come along to a branch made from what is checked out.
+        run(crate::Command::NewBranch, cx);
+        cx.simulate_input("feat/new");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        settle(cx);
+        assert_eq!(head(&first), "feat/new");
+        assert_eq!(
+            std::fs::read_to_string(first.join("a.txt")).unwrap(),
+            "edited\n"
+        );
+
+        let before = commit_of(&first, "HEAD");
+        run(crate::Command::Commit, cx);
+        cx.simulate_input("Two files");
+        map.update(cx, |map, cx| {
+            map.toggle_file(&RepoPath::new("b.txt"), cx);
+            map.commit_files(cx);
+        });
+        settle(cx);
+        settle(cx);
+        assert_eq!(commit_of(&first, "HEAD~1"), before);
+        assert_eq!(commit_of(&first, "HEAD:b.txt"), "");
+        assert!(first.join("b.txt").exists());
+        map.update(cx, |map, cx| map.undo(cx));
+        settle(cx);
+        settle(cx);
+        assert_eq!(commit_of(&first, "HEAD"), before);
+
+        run(crate::Command::Push, cx);
+        assert_eq!(commit_of(&origin, "feat/new"), before);
+        // One that others start from asks first.
+        git(&first, &["stash", "-qu"]);
+        git(&first, &["switch", "-q", "main"]);
+        run(crate::Command::Push, cx);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        settle(cx);
+        assert_eq!(commit_of(&origin, "main"), "");
+    }
+
+    #[gpui::test]
+    fn joining_and_deleting_can_be_undone(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let map = this.read_with(cx, |this, _| this.map.clone());
+        set_name(&first);
+        let wait = |cx: &mut VisualTestContext| {
+            settle(cx);
+            settle(cx);
+        };
+        let two = commit_of(&first, "feat/two");
+        let delete = |answer: &str, cx: &mut VisualTestContext| {
+            map.update_in(cx, |map, window, cx| map.delete("feat/two", window, cx));
+            wait(cx);
+            cx.simulate_prompt_answer(answer);
+            wait(cx);
+        };
+        delete("Cancel", cx);
+        assert_eq!(commit_of(&first, "feat/two"), two);
+        delete("Delete", cx);
+        assert_eq!(commit_of(&first, "feat/two"), "");
+        map.update(cx, |map, cx| map.undo(cx));
+        wait(cx);
+        assert_eq!(commit_of(&first, "feat/two"), two);
+
+        // `feat/one` conflicts with it, `docs` does not.
+        let main = commit_of(&first, "main");
+        git(&first, &["switch", "-qc", "docs"]);
+        std::fs::write(first.join("docs.txt"), "docs\n").unwrap();
+        git(&first, &["add", "."]);
+        git(&first, &["commit", "-qm", "Docs"]);
+        git(&first, &["switch", "-q", "main"]);
+        map.update(cx, |map, cx| map.run(crate::Command::ShowBranches, cx));
+        wait(cx);
+        let merge = |name: &'static str, cx: &mut VisualTestContext| {
+            map.update_in(cx, |map, window, cx| map.merge_into_base(name, window, cx));
+            wait(cx);
+            cx.simulate_prompt_answer("Merge");
+            wait(cx);
+        };
+        merge("feat/one", cx);
+        assert_eq!(commit_of(&first, "main"), main);
+        merge("docs", cx);
+        assert_eq!(commit_of(&first, "main"), commit_of(&first, "docs"));
+        map.update(cx, |map, cx| map.undo(cx));
+        wait(cx);
+        assert_eq!(commit_of(&first, "main"), main);
+        assert!(!first.join("docs.txt").exists());
+    }
 }

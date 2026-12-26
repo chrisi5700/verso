@@ -1,18 +1,25 @@
 //! The map of branches, with the worktrees as tiles below it.
 
+mod git;
+
 use crate::branches::{Branches, Known, Merge, Node, Tree, ago, short};
+use crate::command::Command;
 use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, muted, notice, segment, segments};
 use gpui::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathBuilder, Pixels, Point, PromptLevel, Render, ScrollEvent, SharedString,
-    Stateful, Subscription, Task, WeakEntity, Window, canvas, div, point, prelude::*, px,
+    Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, PromptLevel, Render, ScrollEvent,
+    SharedString, Stateful, Subscription, Task, WeakEntity, Window, canvas, div, point, prelude::*,
+    px,
 };
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use verso_core::RepoPath;
@@ -56,6 +63,9 @@ enum Sheet {
     /// Which worktree to check the branch out in.
     Where,
     New(NewTree),
+    Branch(git::NewBranch),
+    Rename(git::Rename),
+    Commit(git::NewCommit),
 }
 
 struct NewTree {
@@ -71,8 +81,7 @@ struct NewTree {
 struct Message {
     text: SharedString,
     failed: bool,
-    /// The worktree and what it showed before.
-    undo: Option<(PathBuf, Target)>,
+    undo: Option<git::Undo>,
 }
 
 /// Lines added and removed in a file.
@@ -90,6 +99,11 @@ pub(crate) struct MapView {
     days: Entity<InputState>,
     find: Entity<InputState>,
     selected: Option<String>,
+    /// To be selected once it exists.
+    wanted: Option<String>,
+    /// Waits until the repository was read, and then until the next frame.
+    pending: Option<Command>,
+    ready: Option<Command>,
     part: Part,
     /// The commit whose files are listed.
     commit: Option<Oid>,
@@ -163,6 +177,9 @@ impl MapView {
             days,
             find,
             selected: None,
+            wanted: None,
+            pending: None,
+            ready: None,
             part: Part::Commits,
             commit: None,
             files: HashMap::new(),
@@ -233,6 +250,7 @@ impl MapView {
                             this.labels = labels;
                             this.layout = layout;
                             this.show(branches);
+                            this.ready = this.pending.take().or(this.ready.take());
                         }
                         Err(error) => this.problem = Some(error.to_string().into()),
                     }
@@ -257,6 +275,12 @@ impl MapView {
     }
 
     fn show(&mut self, branches: Branches) {
+        // It is not there if it could not be made.
+        if let Some(name) = self.wanted.take_if(|_| !self.busy)
+            && branches.named(&name).is_some()
+        {
+            self.selected = Some(name);
+        }
         let gone = |name: &String| branches.named(name).is_none();
         if self.selected.as_ref().is_none_or(gone) {
             let here = branches.trees.iter().find(|tree| tree.path == self.here);
@@ -322,10 +346,10 @@ impl MapView {
     }
 
     /// Has Git change something, says how it went and reads everything again.
-    fn change(
+    fn change<T: Send + 'static>(
         &mut self,
-        work: impl FnOnce() -> Result<(), String> + Send + 'static,
-        done: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        done: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
         if self.busy {
@@ -400,7 +424,7 @@ impl MapView {
                         this.say(text, false);
                         cx.emit(MapEvent::Changed(path.clone()));
                         if let Some(message) = &mut this.message {
-                            message.undo = before.map(|before| (path, before));
+                            message.undo = before.map(|before| git::Undo::CheckOut(path, before));
                         }
                     }
                     Err(why) => this.say(why, true),
@@ -408,21 +432,6 @@ impl MapView {
             },
             cx,
         );
-    }
-
-    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
-        let undo = self.message.take().and_then(|message| message.undo);
-        let Some((path, target)) = undo else {
-            return;
-        };
-        if let Some(why) = self.occupied.get(&path) {
-            self.say(format!("This cannot be undone now. {why}."), true);
-            cx.notify();
-            return;
-        }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let text = format!("{name} is back where it was.");
-        self.switch(path.clone(), target, text, None, cx);
     }
 
     /// Asks for what a new worktree needs.
@@ -686,7 +695,7 @@ impl MapView {
         line
     }
 
-    fn top_bar(&self, branches: &Branches) -> impl IntoElement {
+    fn top_bar(&self, branches: &Branches, cx: &mut Context<Self>) -> impl IntoElement {
         let here = branches.trees.iter().find(|tree| tree.path == self.here);
         let place = here.map(|tree| {
             let on = tree.branch.as_deref().map(|b| format!("on {b}"));
@@ -704,6 +713,12 @@ impl MapView {
             0 => "None hidden".into(),
             hidden => format!("{hidden} older hidden"),
         };
+        let fetch = (!branches.remotes.is_empty()).then(|| {
+            button("fetch", "Fetch", false)
+                .h(ui(24.))
+                .ml_2()
+                .on_click(cx.listener(|this, _, _, cx| this.fetch(cx)))
+        });
         let field = |input: &Entity<InputState>, width: f32| {
             div()
                 .w(ui(width))
@@ -721,6 +736,7 @@ impl MapView {
             .border_b_1()
             .border_color(rgb(theme::BORDER))
             .children(place)
+            .children(fetch)
             .child(div().flex_1())
             .child(muted("Other branches active in the last"))
             .child(field(&self.days, 56.))
@@ -1083,7 +1099,7 @@ impl MapView {
             .top(middle.y - reach)
             .size(reach * 2.);
         let on_name = handle("name").left(left).top(top).w(width).h(half * 2.);
-        let menu = self.branch_menu(node, cx);
+        let menu = self.branch_menu(node, true, cx);
         div()
             .when(faded, |branch| branch.opacity(0.2))
             .child(circle)
@@ -1093,45 +1109,6 @@ impl MapView {
             .child(on_circle.context_menu(menu.clone()))
             .child(on_name.context_menu(menu))
             .into_any_element()
-    }
-
-    fn branch_menu(
-        &self,
-        node: &Node,
-        cx: &mut Context<Self>,
-    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone + 'static
-    {
-        let trees = self.branches.iter().flat_map(|branches| &branches.trees);
-        let trees: Vec<_> = trees
-            .map(|tree| {
-                let why = self.refusal(&node.name, tree);
-                (tree.name.clone(), tree.path.clone(), why)
-            })
-            .collect();
-        let (view, name) = (cx.weak_entity(), node.name.clone());
-        move |mut menu, _, _| {
-            for (tree, path, why) in &trees {
-                let label = match why {
-                    None => format!("Check out in {tree}"),
-                    Some(why) => format!("Check out in {tree} ({})", lower(why)),
-                };
-                let (path, name) = (path.clone(), name.clone());
-                menu = menu.item(
-                    on_view(&view, label, move |this, _, cx| {
-                        this.check_out(&name, &path, cx);
-                    })
-                    .disabled(why.is_some()),
-                );
-            }
-            let (make, copy) = (name.clone(), name.clone());
-            menu.separator()
-                .item(on_view(&view, "New worktree\u{2026}", {
-                    move |this, window, cx| this.start_tree(&make, window, cx)
-                }))
-                .item(on_view(&view, "Copy name", move |_, _, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
-                }))
-        }
     }
 
     fn tiles(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1519,6 +1496,12 @@ impl MapView {
             'D' => theme::REMOVED,
             _ => theme::MUTED,
         };
+        let tick = self.tick(path, tree).map(|on| {
+            let path = path.clone();
+            Checkbox::new(("tick", index))
+                .checked(on)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_file(&path, cx)))
+        });
         let (file, tree) = (path.clone(), tree.path.clone());
         div()
             .id(("uncommitted", index))
@@ -1529,6 +1512,7 @@ impl MapView {
             .gap_3()
             .font_family(theme::code_font())
             .text_size(ui(12.5))
+            .children(tick)
             .child(
                 div()
                     .w(ui(10.))
@@ -1653,12 +1637,38 @@ impl MapView {
                         }),
                     )),
                 };
-                let new = button("new", "New worktree\u{2026}", first.is_none());
-                let name = node.name.clone();
-                let new = new.on_click(cx.listener(move |this, _, window, cx| {
-                    this.start_tree(&name, window, cx);
-                }));
-                bar.flex().gap_2().children(first).child(new)
+                let named = |act: fn(&mut Self, &str, &mut Window, &mut Context<Self>)| {
+                    let name = node.name.clone();
+                    cx.listener(move |this, _, window, cx| act(this, &name, window, cx))
+                };
+                let commit = tree.filter(|tree| !tree.files.is_empty()).map(|_| {
+                    let main = first.is_none();
+                    button("commit", "Commit\u{2026}", main).on_click(named(Self::start_commit))
+                });
+                let pull = self.cannot_pull(node).is_none().then(|| {
+                    button("pull", format!("Pull {}", node.unpulled), false)
+                        .on_click(named(|this, name, _, cx| this.pull(name, cx)))
+                });
+                let push = self.cannot_push(node).is_none().then(|| {
+                    let label = match node.there {
+                        None => "Publish".into(),
+                        Some(_) => format!("Push {}", node.unpushed),
+                    };
+                    button("push", label, false).on_click(named(Self::push))
+                });
+                let menu = self.branch_menu(node, false, cx);
+                let more = Button::new("more")
+                    .ghost()
+                    .label("More")
+                    .dropdown_menu_with_anchor(Anchor::BottomLeft, menu);
+                bar.flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(first)
+                    .children(commit)
+                    .children(pull)
+                    .children(push)
+                    .child(more)
             }
             Sheet::Where => {
                 let trees = self.branches.iter().flat_map(|branches| &branches.trees);
@@ -1692,6 +1702,11 @@ impl MapView {
                     .child(div().pt_2().flex().child(self.cancel(cx)))
             }
             Sheet::New(new) => bar.child(self.new_tree(node, new, tree.is_some(), cx)),
+            Sheet::Branch(new) => bar.child(self.branch_sheet(node, new, cx)),
+            Sheet::Rename(sheet) => bar.child(self.rename_sheet(node, sheet, cx)),
+            Sheet::Commit(new) => {
+                bar.children(tree.map(|tree| self.commit_sheet(node, tree, new, cx)))
+            }
         }
     }
 
@@ -1961,6 +1976,11 @@ impl Render for MapView {
         if !cx.has_active_drag() {
             self.dragged = None;
         }
+        if let Some(command) = self.ready.take() {
+            cx.defer_in(window, move |this, window, cx| {
+                this.run_now(command, window, cx);
+            });
+        }
         let page = div().size_full().flex().bg(rgb(theme::EDITOR));
         if let Some(problem) = &self.problem {
             return page.child(notice(problem.clone()));
@@ -1968,7 +1988,7 @@ impl Render for MapView {
         let Some(branches) = &self.branches else {
             return page.child(notice("Reading the branches"));
         };
-        let top = self.top_bar(branches).into_any_element();
+        let top = self.top_bar(branches, cx).into_any_element();
         let map = self.map(window, cx);
         page.flex_col().child(top).child(
             div()

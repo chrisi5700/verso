@@ -24,6 +24,7 @@ pub struct Branches {
     pub trees: Vec<Tree>,
     /// How many branches are left out because nothing happened on them lately.
     pub hidden: usize,
+    pub remotes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +37,8 @@ pub struct Node {
     pub local: bool,
     /// The remote it is on, if any.
     pub remote: Option<String>,
+    /// Where it was on the remote when that was last asked.
+    pub there: Option<Oid>,
     /// Commits to push and to pull, if it is on a remote.
     pub unpushed: usize,
     pub unpulled: usize,
@@ -47,6 +50,8 @@ pub struct Node {
     pub base: Option<usize>,
     /// What it adds to that, or the latest ones of a main branch. Newest first.
     pub commits: Vec<Commit>,
+    /// The commit of its base it was compared with.
+    pub against: Option<Oid>,
     /// How many commits of its base it does not have.
     pub behind: usize,
     pub merge: Merge,
@@ -73,13 +78,18 @@ pub struct Tree {
     pub locked: bool,
     pub missing: bool,
     pub files: Vec<(char, RepoPath)>,
+    /// How many of them are staged, wholly or in part.
+    pub staged: usize,
     /// Why its files could not be read.
     pub problem: Option<String>,
 }
 
 /// Answers that hold as long as the commits they are about.
 #[derive(Default)]
-pub struct Known(Mutex<HashMap<(Oid, Oid), (usize, Merge)>>);
+pub struct Known {
+    merges: Mutex<HashMap<(Oid, Oid), (usize, Merge)>>,
+    apart: Mutex<HashMap<(Oid, Oid), (usize, usize)>>,
+}
 
 /// The part of a name that tells branches apart.
 pub fn short(name: &str) -> &str {
@@ -163,6 +173,7 @@ fn pair(branches: Vec<Branch>) -> (Vec<Pair>, Option<String>) {
             if let Some(known) = known {
                 if known.node.remote.is_none() {
                     known.node.remote = Some(remote.clone());
+                    known.node.there = Some(branch.tip.clone());
                     // What was pulled last is what others see.
                     known.tips.insert(0, branch.tip);
                     known.reference.push(reference);
@@ -170,6 +181,7 @@ fn pair(branches: Vec<Branch>) -> (Vec<Pair>, Option<String>) {
                 continue;
             }
         }
+        let there = branch.remote.is_some().then(|| branch.tip.clone());
         pairs.push(Pair {
             tips: vec![branch.tip.clone()],
             reference: vec![reference],
@@ -177,14 +189,16 @@ fn pair(branches: Vec<Branch>) -> (Vec<Pair>, Option<String>) {
                 name: branch.name,
                 tip: branch.tip,
                 time: branch.time,
+                there,
                 local: branch.remote.is_none(),
                 remote: branch.remote,
-                unpushed: branch.ahead,
-                unpulled: branch.behind,
+                unpushed: 0,
+                unpulled: 0,
                 main: false,
                 default: false,
                 base: None,
                 commits: Vec::new(),
+                against: None,
                 behind: 0,
                 merge: Merge::Clean,
             },
@@ -269,6 +283,13 @@ impl Branches {
         let nodes = order.iter().zip(answers).map(|(&index, answer)| {
             let mut node = pairs[index].node.clone();
             node.base = bases[&index].map(|base| place[&base]);
+            if node.local
+                && let Some(there) = node.there.as_ref().filter(|there| **there != node.tip)
+                && let Ok((unpulled, unpushed)) = known.apart(repository, there, &node.tip)
+            {
+                (node.unpulled, node.unpushed) = (unpulled, unpushed);
+            }
+            node.against = pairs_of(index).map(|(base, _)| base);
             if let Some((behind, merge)) = answer {
                 node.behind = behind;
                 node.merge = merge;
@@ -279,6 +300,7 @@ impl Branches {
             nodes: nodes.collect(),
             trees,
             hidden,
+            remotes: repository.remotes()?,
         })
     }
 
@@ -398,9 +420,22 @@ fn find_bases(
 }
 
 impl Known {
+    /// How many commits only the first and only the second one has.
+    fn apart(&self, repository: &Repository, a: &Oid, b: &Oid) -> Result<(usize, usize)> {
+        let key = (a.clone(), b.clone());
+        if let Some(known) = self.apart.lock().ok().and_then(|k| k.get(&key).copied()) {
+            return Ok(known);
+        }
+        let answer = repository.distance(a, b)?;
+        if let Ok(mut known) = self.apart.lock() {
+            known.insert(key, answer);
+        }
+        Ok(answer)
+    }
+
     fn compare(&self, repository: &Repository, base: &Oid, tip: &Oid) -> (usize, Merge) {
         let key = (base.clone(), tip.clone());
-        if let Some(known) = self.0.lock().ok().and_then(|k| k.get(&key).cloned()) {
+        if let Some(known) = self.merges.lock().ok().and_then(|k| k.get(&key).cloned()) {
             return known;
         }
         let answer = repository.distance(base, tip).and_then(|(behind, ahead)| {
@@ -416,7 +451,7 @@ impl Known {
             Ok((behind, files)) => (behind, Merge::Conflicts(files)),
             Err(error) => return (0, Merge::Unknown(error.to_string())),
         };
-        if let Ok(mut known) = self.0.lock() {
+        if let Ok(mut known) = self.merges.lock() {
             known.insert(key, answer.clone());
         }
         answer
@@ -435,6 +470,7 @@ impl Tree {
             locked: tree.locked,
             missing: tree.missing,
             files: Vec::new(),
+            staged: 0,
             problem: None,
         };
         if tree.missing {
@@ -442,6 +478,7 @@ impl Tree {
         }
         match Repository::discover(&tree.path).and_then(|tree| tree.status()) {
             Ok(status) => {
+                read.staged = status.tracked.iter().filter(|entry| entry.staged).count();
                 let tracked = status.tracked.into_iter().map(|entry| {
                     let gone = !tree.path.join(entry.path.to_string()).exists();
                     let renamed = entry.original.is_some();

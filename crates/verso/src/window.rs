@@ -588,6 +588,11 @@ impl VersoWindow {
             | Command::ShowFiles
             | Command::ShowChanges
             | Command::ShowBranches
+            | Command::Commit
+            | Command::NewBranch
+            | Command::Fetch
+            | Command::Pull
+            | Command::Push
             | Command::ToggleSidebar
             | Command::ChangesAsList
             | Command::ChangesAsTree
@@ -637,6 +642,11 @@ impl VersoWindow {
                 | Command::StopAgent
                 | Command::OpenSettingsFile
                 | Command::ShowBranches
+                | Command::Commit
+                | Command::NewBranch
+                | Command::Fetch
+                | Command::Pull
+                | Command::Push
                 | Command::SearchCommands
                 | Command::GoToFile
                 | Command::GoToSymbol
@@ -654,6 +664,16 @@ impl VersoWindow {
             Command::OpenFolder => self.choose_folder(window, cx),
             Command::Quit => cx.emit(WindowEvent::Quit),
             Command::ShowBranches => self.show_map(window, cx),
+            Command::Commit
+            | Command::NewBranch
+            | Command::Fetch
+            | Command::Pull
+            | Command::Push => {
+                self.show_map(window, cx);
+                if let Some(map) = &self.map {
+                    map.update(cx, |map, cx| map.run(command, cx));
+                }
+            }
             Command::Save => self.save_current(window, cx),
             Command::SaveAll => {
                 let unsaved = self.unsaved();
@@ -884,6 +904,7 @@ impl VersoWindow {
                 Group::Edit,
                 Group::Selection,
                 Group::View,
+                Group::Git,
                 Group::Agent,
                 Group::Go,
             ]
@@ -1234,6 +1255,10 @@ impl VersoWindow {
                 .child(button("list-tree", Command::ChangesAsTree, cx))
                 .child(button("shapes", Command::ChangesByPurpose, cx))
         });
+        let commit = self
+            .panel
+            .shows_changes()
+            .then(|| button("git-commit-horizontal", Command::Commit, cx).rounded(px(4.)));
         div()
             .h(ui(34.))
             .flex_none()
@@ -1246,9 +1271,14 @@ impl VersoWindow {
             .child(
                 div().flex_1().children(
                     (self.panel != Files::Search)
-                        .then(|| muted(format!("{} changed", self.files().len()))),
+                        // There is a button more beside the changes.
+                        .then(|| match self.panel.shows_changes() {
+                            true => muted(self.files().len().to_string()),
+                            false => muted(format!("{} changed", self.files().len())),
+                        }),
                 ),
             )
+            .children(commit)
             .children(views)
     }
 

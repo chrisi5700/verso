@@ -20,6 +20,7 @@ pub enum Group {
     Edit,
     Selection,
     View,
+    Git,
     Agent,
     Go,
 }
@@ -110,6 +111,13 @@ commands! {
         CompareWithLastCommit "Compare with the last commit",
         CompareWithMain "Compare with the main branch",
     }
+    Git {
+        Commit "Commit" "mod-alt-c",
+        NewBranch "New branch" "mod-alt-n",
+        Fetch "Fetch from all remotes",
+        Pull "Pull",
+        Push "Push",
+    }
     Agent {
         WriteToAgent "Write to the agent" "mod-i",
         AddToMessage "Add this code to the message" "mod-shift-i",
@@ -177,6 +185,7 @@ impl Command {
                 | Self::LayoutCode
                 | Self::ToggleOldCode
                 | Self::CompareWithLastCommit
+                | Self::Fetch
                 | Self::ChooseModel
                 | Self::OpenChat
                 | Self::GoToDefinition
