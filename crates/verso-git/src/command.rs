@@ -3,18 +3,23 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use verso_core::background_command;
+use verso_core::git_command;
 
 /// The only Git subcommands this crate can run.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Query {
     CatFile,
     Diff,
+    ForEachRef,
     HashObject,
+    Log,
     LsFiles,
     MergeBase,
+    MergeTree,
+    RevList,
     RevParse,
     Status,
+    WorktreeList,
 }
 
 impl Query {
@@ -22,32 +27,19 @@ impl Query {
         match self {
             Self::CatFile => "cat-file",
             Self::Diff => "diff",
+            Self::ForEachRef => "for-each-ref",
             Self::HashObject => "hash-object",
+            Self::Log => "log",
             Self::LsFiles => "ls-files",
             Self::MergeBase => "merge-base",
+            Self::MergeTree => "merge-tree",
+            Self::RevList => "rev-list",
             Self::RevParse => "rev-parse",
             Self::Status => "status",
+            Self::WorktreeList => "worktree list",
         }
     }
 }
-
-/// Variables that would point Git at another repository or alter its output.
-/// They are set when Verso is started from a Git hook, for example.
-const CLEARED: &[&str] = &[
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_DIFF_OPTS",
-    "GIT_DIR",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_ICASE_PATHSPECS",
-    "GIT_INDEX_FILE",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_NAMESPACE",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_WORK_TREE",
-];
 
 /// Settings that keep output parseable and leave the index file alone.
 ///
@@ -93,28 +85,21 @@ pub(crate) fn run_with_input<S: AsRef<OsStr>>(
     Ok(output)
 }
 
-fn command<S: AsRef<OsStr>>(
+pub(crate) fn command<S: AsRef<OsStr>>(
     dir: &Path,
     query: Query,
     args: impl IntoIterator<Item = S>,
 ) -> Command {
-    let mut command = background_command("git");
-    command.arg("-C").arg(dir);
+    let mut command = git_command(dir);
     for setting in CONFIG {
         command.args(["-c", setting]);
     }
-    command.arg(query.name()).args(args);
-    for name in CLEARED {
-        command.env_remove(name);
-    }
-    command
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C");
+    command.args(query.name().split(' ')).args(args);
+    command.env("GIT_OPTIONAL_LOCKS", "0");
     command
 }
 
-fn check(query: Query, output: Output) -> Result<Vec<u8>> {
+pub(crate) fn check(query: Query, output: Output) -> Result<Vec<u8>> {
     if output.status.success() {
         return Ok(output.stdout);
     }

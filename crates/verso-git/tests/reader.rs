@@ -428,3 +428,77 @@ fn mesh_import_fixture_applies_and_reads_back() {
         repo.commit("patch");
     }
 }
+
+#[test]
+fn reads_branches_and_worktrees() {
+    let repo = TestRepo::with_files(&[("a.txt", "a\n")]);
+    repo.git(&["branch", "feat/one"]);
+    let tree = repo.dir.path().join("trees/ä b");
+    let path = tree.to_str().unwrap();
+    repo.git(&["worktree", "add", "-q", path, "feat/one"]);
+    // A clone in the same place stands in for a remote.
+    repo.git(&["update-ref", "refs/remotes/origin/main", "main"]);
+    let head = "refs/remotes/origin/HEAD";
+    repo.git(&["symbolic-ref", head, "refs/remotes/origin/main"]);
+    repo.git(&["config", "remote.origin.url", "."]);
+    let fetch = "+refs/heads/*:refs/remotes/origin/*";
+    repo.git(&["config", "remote.origin.fetch", fetch]);
+    repo.git(&["branch", "-q", "--set-upstream-to=origin/main", "main"]);
+    repo.write("a.txt", "b\n");
+    repo.git(&["commit", "-qam", "Second, with a line\nof more"]);
+
+    let branches = repo.open().branches().unwrap();
+    let names: Vec<_> = branches
+        .iter()
+        .map(|b| (b.remote.as_deref(), &*b.name, b.ahead, b.behind, b.default))
+        .collect();
+    let expected = [
+        (None, "feat/one", 0, 0, false),
+        (None, "main", 1, 0, false),
+        (Some("origin"), "main", 0, 0, true),
+    ];
+    assert_eq!(names, expected);
+
+    let trees = repo.open().worktrees().unwrap();
+    let branches: Vec<_> = trees.iter().map(|t| t.branch.as_deref()).collect();
+    assert_eq!(branches, [Some("main"), Some("feat/one")]);
+    assert!(trees[1].path.ends_with("ä b") && !trees[1].missing);
+    std::fs::remove_dir_all(&tree).unwrap();
+    assert!(repo.open().worktrees().unwrap()[1].missing);
+}
+
+#[test]
+fn compares_branches_without_leaving_a_trace() {
+    let repo = TestRepo::with_files(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    repo.git(&["switch", "-qc", "one"]);
+    repo.write("a.txt", "one\n");
+    repo.commit("One");
+    repo.write("c.txt", "one\n");
+    repo.commit("More of one");
+    repo.git(&["switch", "-q", "main"]);
+    repo.write("a.txt", "main\n");
+    repo.commit("Main");
+    repo.git(&["switch", "-qc", "two"]);
+    repo.write("b.txt", "two\n");
+    repo.commit("Two");
+
+    let reader = repo.open();
+    let [main, one, two] = ["main", "one", "two"].map(|name| reader.resolve(name).unwrap());
+    let objects = || {
+        let mut count = Command::new("git");
+        count.arg("-C").arg(repo.dir.path());
+        count.args(["count-objects", "-v"]).output().unwrap().stdout
+    };
+    let before = objects();
+    let conflicts = reader.conflicts(&main, &one).unwrap();
+    assert_eq!(conflicts, [RepoPath::from("a.txt")]);
+    assert!(reader.conflicts(&main, &two).unwrap().is_empty());
+    assert_eq!(objects(), before);
+    assert_eq!(reader.distance(&main, &one).unwrap(), (1, 2));
+
+    let commits = reader.commits(&[&one, &two], &[&main], 10).unwrap();
+    let mut titles: Vec<_> = commits.iter().map(|c| &*c.title).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["More of one", "One", "Two"]);
+    assert_eq!(reader.commits(&[&main], &[&main], 10).unwrap(), []);
+}

@@ -89,14 +89,14 @@ impl Repository {
             if status.head.is_some() {
                 return Err(error);
             }
-            let tree = run_with_input(
-                &self.root,
-                Query::HashObject,
-                ["-t", "tree", "--stdin"],
-                b"",
-            )?;
-            parse_oid(Query::HashObject, &tree)
+            self.empty_tree()
         })
+    }
+
+    pub(crate) fn empty_tree(&self) -> Result<Oid> {
+        let args = ["-t", "tree", "--stdin"];
+        let tree = run_with_input(&self.root, Query::HashObject, args, b"")?;
+        parse_oid(Query::HashObject, &tree)
     }
 
     /// The commit where `a` and `b` diverged.
@@ -261,7 +261,7 @@ fn link_text(target: PathBuf) -> Vec<u8> {
     }
 }
 
-fn parse_oid(query: Query, output: &[u8]) -> Result<Oid> {
+pub(crate) fn parse_oid(query: Query, output: &[u8]) -> Result<Oid> {
     Oid::parse(output.trim_ascii()).ok_or_else(|| Error::Parse {
         command: query.name(),
         detail: format!(

@@ -9,8 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tempfile.workspace = true
 thiserror.workspace = true
 verso-core.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

@@ -5,11 +5,13 @@
 //! working tree. Anything that writes belongs in a separate crate behind an
 //! explicit user action.
 
+mod branches;
 mod command;
 mod diff;
 mod repository;
 mod status;
 
+pub use branches::{Branch, Commit, Worktree};
 pub use diff::{
     Body, ChangeKind, ChangeSet, Content, DiffLine, FileChange, FileVersion, Hunk, LineOrigin,
 };

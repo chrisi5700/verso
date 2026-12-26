@@ -6,4 +6,4 @@ mod process;
 
 pub use lines::{LineIndex, LineRange};
 pub use path::RepoPath;
-pub use process::background_command;
+pub use process::{background_command, git_command};
