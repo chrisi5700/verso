@@ -1,9 +1,17 @@
-//! The only part of Verso that changes a Git repository. It checks out
-//! branches, and adds and removes worktrees, each time because the user asked
-//! for just that.
+//! The only part of Verso that changes a Git repository, each time because the
+//! user asked for just that.
 //!
-//! Nothing here is ever forced. Work that is not committed stops every one of
-//! these, and no commit, branch or tag is deleted or moved.
+//! Work that is not committed is never lost: what could touch it is refused.
+//! What moves or deletes a branch names the commit it expects there, and says
+//! where the branch was, so that it can be put back.
+
+mod branch;
+mod commit;
+mod remote;
+
+pub use branch::{create, delete, go_back, join, rename, start};
+pub use commit::{Files, commit, uncommit};
+pub use remote::{Push, fetch, pull, push};
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -38,6 +46,10 @@ type Done = Result<(), String>;
 
 fn run<S: AsRef<OsStr>>(directory: &Path, args: impl IntoIterator<Item = S>) -> Done {
     let output = git_command(directory).args(args).output();
+    finish(output)
+}
+
+fn finish(output: std::io::Result<std::process::Output>) -> Done {
     let output = output.map_err(|error| format!("Git could not be started: {error}"))?;
     if output.status.success() {
         return Ok(());
@@ -127,5 +139,25 @@ fn check_commits(tree: &Path) -> Done {
     match kept {
         true => Ok(()),
         false => Err("It has commits that are on no branch.".into()),
+    }
+}
+
+/// The commit a branch or `HEAD` is at.
+fn tip(directory: &Path, name: &str) -> Result<String, String> {
+    let commit = format!("{name}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--quiet", "--end-of-options"];
+    let output = git_command(directory).args(args).arg(commit).output();
+    let output = output.map_err(|error| format!("Git could not be started: {error}"))?;
+    match output.status.success() {
+        true => Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned()),
+        false => Err(format!("{name} has no commit.")),
+    }
+}
+
+/// Fails if something has moved since the user looked.
+fn check_tip(directory: &Path, name: &str, expected: &str) -> Done {
+    match tip(directory, name)? == expected {
+        true => Ok(()),
+        false => Err(format!("{name} has changed in the meantime.")),
     }
 }

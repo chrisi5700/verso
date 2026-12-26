@@ -231,6 +231,26 @@ impl Repository {
         Ok(time.and_then(|(_, time)| time.trim_end_matches('}').parse().ok()))
     }
 
+    /// The names of all remotes.
+    pub fn remotes(&self) -> Result<Vec<String>> {
+        let output = run(self.root(), Query::Remote, [""; 0])?;
+        let output = String::from_utf8_lossy(&output);
+        Ok(output.lines().map(String::from).collect())
+    }
+
+    /// How many commits would be on nothing else if a branch were deleted.
+    pub fn only_on(&self, branch: &str) -> Result<usize> {
+        let reference = format!("refs/heads/{branch}");
+        let without = format!("--exclude={branch}");
+        let args = ["--count", &reference, "--not", &without, "--branches"];
+        let args = args.into_iter().chain(["--remotes", "--tags"]);
+        let output = run(self.root(), Query::RevList, args)?;
+        let text = String::from_utf8_lossy(&output);
+        text.trim()
+            .parse()
+            .map_err(|_| invalid(Query::RevList, &output))
+    }
+
     /// How many commits only `a` has, and how many only `b` has.
     pub fn distance(&self, a: &Oid, b: &Oid) -> Result<(usize, usize)> {
         let range = format!("{a}...{b}");

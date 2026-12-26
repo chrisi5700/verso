@@ -1,0 +1,65 @@
+use crate::{Done, check_clean, check_tip, run, tip};
+use std::path::Path;
+
+fn full(branch: &str) -> String {
+    format!("refs/heads/{branch}")
+}
+
+/// Makes a branch at a commit without checking it out.
+pub fn create(repository: &Path, name: &str, commit: &str) -> Done {
+    // It should not be taken for a copy of what it starts from.
+    run(
+        repository,
+        ["branch", "--no-track", "--end-of-options", name, commit],
+    )
+}
+
+/// Makes a branch at the commit a worktree is at, and goes on there. No file
+/// changes, so uncommitted ones are fine.
+pub fn start(tree: &Path, name: &str) -> Done {
+    let create = format!("--create={name}");
+    run(tree, ["switch", "--quiet", "--no-track", &create])
+}
+
+pub fn rename(repository: &Path, from: &str, to: &str) -> Done {
+    run(repository, ["branch", "-m", "--end-of-options", from, to])
+}
+
+/// Deletes a branch that is at the given commit. `create` brings it back.
+pub fn delete(repository: &Path, name: &str, expected: &str) -> Done {
+    check_tip(repository, &full(name), expected)?;
+    // What would be lost was shown to the user.
+    run(repository, ["branch", "-D", "--end-of-options", name])
+}
+
+/// Brings the commits of `other` into the branch a worktree has. `rebase` puts
+/// the commits of the branch on top of them, as new ones. If that needs a
+/// decision about a conflict, everything stays as it was.
+///
+/// Returns where the branch was and where it is now.
+pub fn join(tree: &Path, other: &str, rebase: bool) -> Result<(String, String), String> {
+    check_clean(tree)?;
+    let before = tip(tree, "HEAD")?;
+    let other = tip(tree, other)?;
+    let (work, abort) = match rebase {
+        true => (
+            vec!["rebase", "--quiet", "--no-autostash", &other],
+            "rebase",
+        ),
+        false => (vec!["merge", "--quiet", "--no-edit", &other], "merge"),
+    };
+    if let Err(why) = run(tree, work) {
+        // Fails if it had not begun, and then there is nothing to go back from.
+        let _ = run(tree, [abort, "--abort"]);
+        check_tip(tree, "HEAD", &before)?;
+        return Err(format!("Nothing was changed. {why}"));
+    }
+    Ok((before, tip(tree, "HEAD")?))
+}
+
+/// Puts the branch of a worktree back to where it was before `join`.
+pub fn go_back(tree: &Path, now: &str, before: &str) -> Done {
+    check_clean(tree)?;
+    check_tip(tree, "HEAD", now)?;
+    run(tree, ["reset", "--quiet", "--keep", before])
+}
