@@ -7291,6 +7291,7 @@ dependencies = [
  "verso-model",
  "verso-review",
  "verso-syntax",
+ "verso-worktree",
 ]
 
 [[package]]
@@ -7363,6 +7364,15 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-cpp",
  "tree-sitter-rust",
+]
+
+[[package]]
+name = "verso-worktree"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "verso-core",
+ "verso-git",
 ]
 
 [[package]]

@@ -17,6 +17,7 @@ verso-lang = { path = "crates/verso-lang" }
 verso-model = { path = "crates/verso-model" }
 verso-review = { path = "crates/verso-review" }
 verso-syntax = { path = "crates/verso-syntax" }
+verso-worktree = { path = "crates/verso-worktree" }
 tempfile = "3"
 thiserror = "2"
 unicode-width = "0.2"

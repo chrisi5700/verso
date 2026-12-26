@@ -1,0 +1,127 @@
+//! Runs against real repositories created by the user's `git`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use verso_worktree::{Start, Target, add, check_out, remove};
+
+fn git(directory: &Path, args: &[&str]) -> String {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(directory);
+    git.args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"]);
+    let output = git.args(args).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn branch(tree: &Path) -> String {
+    git(tree, &["branch", "--show-current"])
+}
+
+/// `main` and `other`, which both have one file.
+fn sample(directory: &Path) -> PathBuf {
+    let root = directory.join("project");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    std::fs::write(root.join("a.txt"), "a\n").unwrap();
+    std::fs::write(root.join(".gitignore"), "build\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "Start"]);
+    git(&root, &["branch", "other"]);
+    root
+}
+
+#[test]
+fn uncommitted_files_stay_where_they_are() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = sample(directory.path());
+    let other = Target::Branch("other".into());
+    for (file, text) in [("new.txt", "new\n"), ("a.txt", "edited\n")] {
+        std::fs::write(root.join(file), text).unwrap();
+        assert!(
+            check_out(&root, &other)
+                .unwrap_err()
+                .contains("uncommitted")
+        );
+        assert_eq!(branch(&root), "main");
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
+        git(&root, &["stash", "-qu"]);
+    }
+    check_out(&root, &other).unwrap();
+    assert_eq!(branch(&root), "other");
+    let commit = git(&root, &["rev-parse", "HEAD"]);
+    check_out(&root, &Target::Commit(commit)).unwrap();
+    assert_eq!(branch(&root), "");
+    // A name that is not a branch must not be taken for a file or an option.
+    for name in ["a.txt", "--detach", "missing"] {
+        assert!(check_out(&root, &Target::Branch(name.into())).is_err());
+    }
+}
+
+#[test]
+fn a_branch_on_a_remote_gets_one_here() {
+    let directory = tempfile::tempdir().unwrap();
+    let origin = sample(directory.path());
+    let clone = directory.path().join("clone");
+    let paths = [&origin, &clone].map(|path| path.to_str().unwrap());
+    git(directory.path(), &["clone", "-q", paths[0], paths[1]]);
+    let target = Target::Remote {
+        remote: "origin".into(),
+        name: "other".into(),
+    };
+    check_out(&clone, &target).unwrap();
+    let upstream = ["rev-parse", "--abbrev-ref", "other@{upstream}"];
+    assert_eq!(git(&clone, &upstream), "origin/other");
+}
+
+#[test]
+fn worktrees_come_and_go_without_losing_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = sample(directory.path());
+    let commit = git(&root, &["rev-parse", "HEAD"]);
+    let tree = directory.path().join("ä tree");
+    let start = Start::New {
+        name: "feat/new".into(),
+        commit,
+    };
+    add(&root, &tree, &start).unwrap();
+    assert_eq!(branch(&tree), "feat/new");
+    assert!(add(&root, &tree, &start).unwrap_err().contains("exists"));
+    // The same branch cannot be checked out twice.
+    let again = Start::Existing(Target::Branch("feat/new".into()));
+    assert!(add(&root, &directory.path().join("again"), &again).is_err());
+    let main = Target::Branch("main".into());
+    assert!(check_out(&tree, &main).is_err());
+
+    std::fs::write(tree.join("b.txt"), "b\n").unwrap();
+    assert!(remove(&root, &tree).unwrap_err().contains("uncommitted"));
+    git(&tree, &["add", "."]);
+    git(&tree, &["switch", "-q", "--detach"]);
+    git(&tree, &["commit", "-qm", "On no branch"]);
+    assert!(remove(&root, &tree).unwrap_err().contains("no branch"));
+    assert!(tree.join("b.txt").exists());
+
+    git(&tree, &["branch", "kept"]);
+    std::fs::create_dir(tree.join("build")).unwrap();
+    std::fs::write(tree.join("build/output"), "").unwrap();
+    remove(&root, &tree).unwrap();
+    assert!(!tree.exists());
+    assert_eq!(
+        git(&root, &["branch", "--list", "kept", "feat/new"])
+            .lines()
+            .count(),
+        2
+    );
+
+    // One whose folder is gone can still be removed.
+    add(
+        &root,
+        &tree,
+        &Start::Existing(Target::Branch("other".into())),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&tree).unwrap();
+    remove(&root, &tree).unwrap();
+    assert_eq!(git(&root, &["worktree", "list"]).lines().count(), 1);
+    // The one with the repository in it cannot.
+    assert!(remove(&root, &root).is_err());
+}
