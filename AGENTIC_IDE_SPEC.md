@@ -233,6 +233,8 @@ Keep review state separate from Git staging and commit history. Support comparis
 - Draft questions, suggestions, possible bugs, architectural concerns and requested edits inline. Send one ordered batch with source references. Track replies per comment. Allow the reviewer to reopen, resolve or dispute each item.
 - Distinguish a pending feedback batch from the agent's general instruction queue. On a send failure retain drafts. On uncertain delivery, reconcile by batch ID before retrying.
 
+**First version.** Changes can be compared with the last commit, the main branch, any commit on the branch, or the point up to which everything was looked at. That point is kept for each branch and moves on once everything between it and a commit is reviewed. A branch or pull request opens for review without being checked out. Marks belong to the content of a change, so they stay when it is committed, and all worktrees share them. Comments are kept until they are removed, follow their lines, and go to the open chat as one numbered message. Answers are in the chat, not yet beside each comment.
+
 **Acceptance.** Review a 500-line patch, submit three comments and receive a five-line adjustment. The next view highlights only the new delta inside full function context. Untouched reviews stay complete. The user can return to the whole branch diff at any time.
 
 ### Additional tools to implement after the core loop

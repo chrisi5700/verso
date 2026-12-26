@@ -331,6 +331,16 @@ impl AgentPane {
         cx.notify();
     }
 
+    /// Sends something other than the message being written.
+    pub(crate) fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(text) = self.talk.submit(text) {
+            self.deliver(&text, cx);
+        }
+        self.save_soon(cx);
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
+    }
+
     /// Sends the next queued message if it is time for it.
     fn go_on(&mut self, cx: &mut Context<Self>) {
         let edited = self.editing.as_ref().map(|(id, ..)| *id);

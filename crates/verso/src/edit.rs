@@ -160,7 +160,11 @@ pub(crate) fn code_menu(
                 Command::FindReferences,
                 Command::FindCallers,
             ],
-            &[Command::MarkReviewed, Command::AddToMessage],
+            &[
+                Command::CommentOnCode,
+                Command::AddToMessage,
+                Command::MarkReviewed,
+            ],
             &[Command::Undo, Command::Redo, Command::Save],
         ] {
             for &command in group {
@@ -347,6 +351,11 @@ impl CodePane {
             buffer.select(buffer.selection().anchor, at);
         }
         self.reveal_caret(0., window);
+    }
+
+    /// Leaves room for something that opens below the code.
+    pub fn keep_caret_visible(&self, window: &Window) {
+        self.reveal_caret(8., window);
     }
 
     /// Scrolls just enough to see the caret with some lines around it.

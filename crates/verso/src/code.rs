@@ -1,6 +1,7 @@
 //! The code pane: a complete file with its changes marked, and the old code.
 
 use crate::command::{Command, Run};
+use crate::comments::{Note, note_row};
 use crate::document::{Change, Derived, Document};
 use crate::rendered::{Page, is_markdown};
 use crate::reviewed::Reviewed;
@@ -51,6 +52,8 @@ pub(crate) struct CodePane {
     /// Whether the file is shown as formatted text if it is Markdown.
     rendered: bool,
     pub page: Page,
+    /// The comments on this file.
+    pub notes: Vec<Note>,
 }
 
 /// The file was changed by something else while it had unsaved edits.
@@ -113,18 +116,31 @@ impl Default for CodePane {
             matches: Vec::new(),
             rendered: false,
             page: Page::default(),
+            notes: Vec::new(),
         }
     }
 }
 
 impl Listing {
-    fn set(&mut self, document: &Document, view: View<'_>) {
+    fn set(&mut self, document: &Document, view: View<'_>, notes: &[Note]) {
         let before = document.before.shown(Side::Before);
         let after = document.after.shown(Side::After);
-        self.rows = Rc::new(rows(&document.blocks, before, after, view));
+        let mut rows = rows(&document.blocks, before, after, view);
+        if !notes.is_empty() {
+            let with_notes = rows.into_iter().flat_map(|row| {
+                let below = notes.iter().enumerate().filter(move |(_, note)| {
+                    matches!(row, Row::Line { side, line, .. }
+                        if (side, line) == (note.side, note.line))
+                });
+                let below = below.map(|(note, _)| Row::Note { note });
+                std::iter::once(row).chain(below)
+            });
+            rows = with_notes.collect();
+        }
+        self.rows = Rc::new(rows);
         let width = |row: &Row| match *row {
             Row::Line { side, line, .. } => document.side(side).lines[line].columns,
-            Row::Removed { .. } | Row::Heading { .. } => 0,
+            Row::Removed { .. } | Row::Heading { .. } | Row::Note { .. } => 0,
         };
         let widest = self.rows.iter().enumerate().max_by_key(|(_, r)| width(r));
         self.widest = widest.map_or(0, |(index, _)| index);
@@ -456,8 +472,9 @@ impl CodePane {
             Mode::Unfolded => View::Unfolded(&self.unfolded),
             _ => View::Whole(Side::After),
         };
-        self.main.set(document, view);
-        self.old.set(document, View::Whole(Side::Before));
+        self.main.set(document, view, &self.notes);
+        self.old
+            .set(document, View::Whole(Side::Before), &self.notes);
     }
 
     fn reveal(&self) {
@@ -569,6 +586,52 @@ impl CodePane {
             self.main
                 .scroll
                 .scroll_to_item_strict_with_offset(row, ScrollStrategy::Top, LEAD);
+        }
+    }
+
+    /// Puts the caret in a line of either version and shows it.
+    pub fn go_to_line(&mut self, side: Side, line: usize) {
+        self.rendered = false;
+        if self.pane_with(side).is_none() && self.mode == Mode::Below {
+            self.hidden = false;
+        }
+        let blocks = self.document().map_or(&[][..], |d| &d.blocks);
+        let block = blocks.iter().position(|block| {
+            let range = block.side(side);
+            (range.start..range.end()).contains(&line)
+        });
+        if let Some(block) = block.filter(|_| self.mode == Mode::Unfolded && side == Side::Before) {
+            self.unfolded.insert(block);
+            self.lay_out();
+        }
+        self.show_side(side);
+        self.select_line_start(side, line);
+        self.follow_caret();
+        let pane = self.pane_with(side).map(|pane| self.pane(pane));
+        let is_line = |row: &Row| matches!(*row, Row::Line { side: s, line: l, .. } if s == side && l == line);
+        let place = pane.and_then(|pane| Some((pane, pane.rows.iter().position(is_line)?)));
+        if let Some((pane, row)) = place {
+            pane.scroll
+                .scroll_to_item_strict_with_offset(row, ScrollStrategy::Top, OLD_LEAD);
+        }
+    }
+
+    /// Shows comments between the lines, keeping the reader's place.
+    pub fn set_notes(&mut self, notes: Vec<Note>) {
+        if self.notes == notes {
+            return;
+        }
+        self.notes = notes;
+        let place = |listing: &Listing| {
+            let jumps = listing.scroll.0.borrow().deferred_scroll_to_item.is_some();
+            listing.line_near_top(0).filter(|_| !jumps)
+        };
+        let places = [&self.main, &self.old].map(place);
+        self.lay_out();
+        for (listing, place) in [&self.main, &self.old].into_iter().zip(places) {
+            if let Some((side, line, down)) = place {
+                listing.place_line(side, line, down);
+            }
         }
     }
 
@@ -887,8 +950,15 @@ impl CodePane {
                         .text_color(theme::block(kind))
                         .child(state),
                 )
-                .child(muted(size))
+                // Gives way to the buttons in a narrow window.
+                .child(muted(size).flex_shrink(1.).min_w_0().truncate())
                 .child(muted(position))
+                .child(segments().child(command_button(
+                    "Comment",
+                    Command::CommentOnCode,
+                    false,
+                    cx,
+                )))
                 .child(segments().child(command_button(
                     if done { "Reviewed" } else { "Mark reviewed" },
                     Command::MarkReviewed,
@@ -981,6 +1051,9 @@ impl CodePane {
             Row::Line { side, line, .. } => self.overlays(side, line, focused, window),
             _ => Vec::new(),
         };
+        if let Row::Note { note } = row {
+            return Some(note_row(self.notes.get(note)?, index, columns.height, cx));
+        }
         let document = self.document()?;
         Some(code_row(
             document,
@@ -1006,6 +1079,7 @@ fn code_row(
     let block = match row {
         Row::Line { block, .. } => block,
         Row::Removed { block } | Row::Heading { block } => Some(block),
+        Row::Note { .. } => None,
     };
     let kind = block.map(|block| document.blocks[block].kind());
     let base = div()
@@ -1076,6 +1150,8 @@ fn code_row(
             .children(overlays)
             .into_any_element()
         }
+        // Drawn elsewhere.
+        Row::Note { .. } => base.into_any_element(),
         Row::Removed { block } => {
             let lines = count(document.blocks[block].before.len, "line");
             base.cursor_pointer()

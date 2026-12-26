@@ -127,6 +127,8 @@ commands! {
     Agent {
         WriteToAgent "Write to the agent" "mod-i",
         AddToMessage "Add this code to the message" "mod-shift-i",
+        CommentOnCode "Comment on this code" "alt-c",
+        SendComments "Send comments to the agent",
         StopAgent "Stop the agent" "mod-.",
         ChooseModel "Choose the model and effort" "alt-p",
         ChoosePermissions "Choose what the agent may do",

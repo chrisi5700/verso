@@ -82,7 +82,7 @@ Everything below hangs off this, so it comes first.
 - [ ] Fix: reading Claude artifacts does not work.
 - [ ] Show the pictures of chats that are returned to. Only their names are
       shown so far.
-- [ ] Comments on changes, sent together (US15).
+- [x] Comments on changes, sent to the agent together (US15).
 - [x] What changed since the last review.
 - [ ] What changed since the last message.
 - [x] Side chats: fork the open chat to ask something without adding to it
@@ -141,7 +141,9 @@ OpenRouter. Everything must also work without a model.
 - [x] Look at what a single commit changed, from the changes, the map or by
       searching for it, and step to the ones before and after it.
 - [x] Look at several commits at once, and at what is new since the last look.
-- [ ] Comments on lines of code, and answering them.
+- [x] Comments on lines of code, for the agent.
+- [ ] Comments on a pull request on GitHub, and answering those there.
+- [ ] Show the agent's answer beside the comment it is about.
 - [x] Review a branch or pull request without checking it out.
 - [x] Tell a chat when its worktree has another branch than before.
 - [x] Say when an agent out of view stops, fails or asks: as a notification of

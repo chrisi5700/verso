@@ -86,7 +86,7 @@ impl VersoWindow {
         );
     }
 
-    fn show_read(
+    pub(crate) fn show_read(
         &mut self,
         read: impl FnOnce() -> verso_git::Result<CommitChanges> + Send + 'static,
         path: Option<RepoPath>,

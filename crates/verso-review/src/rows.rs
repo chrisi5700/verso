@@ -14,6 +14,8 @@ pub enum Row {
     Removed { block: usize },
     /// Introduces old lines unfolded inside the new file.
     Heading { block: usize },
+    /// Something said about the line above. [`rows`] makes none of these.
+    Note { note: usize },
 }
 
 /// What the code pane shows.
@@ -61,6 +63,7 @@ pub fn row_of_block(rows: &[Row], blocks: &[Block], block: usize) -> usize {
     let shown = rows.iter().position(|row| match *row {
         Row::Line { block: of, .. } => of == Some(block),
         Row::Removed { block: of } | Row::Heading { block: of } => of == block,
+        Row::Note { .. } => false,
     });
     shown.unwrap_or_else(|| {
         let start = |side| blocks.get(block).map_or(0, |b| b.side(side).start);
@@ -101,6 +104,7 @@ mod tests {
             Row::Line { line, .. } => format!("a{line}"),
             Row::Removed { .. } => "-".into(),
             Row::Heading { .. } => "#".into(),
+            Row::Note { .. } => "!".into(),
         };
         rows.iter().map(show).collect::<Vec<_>>().join(" ")
     }

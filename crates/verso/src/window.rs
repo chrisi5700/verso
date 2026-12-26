@@ -6,6 +6,7 @@ use crate::chats::Chats;
 use crate::choices::Panel;
 use crate::code::{CodePane, Pane, check_mark};
 use crate::command::{Command, Group, Run};
+use crate::comments::{Comments, selected_lines};
 use crate::commit::Shown;
 use crate::find::Find;
 use crate::language::Languages;
@@ -154,6 +155,7 @@ pub struct VersoWindow {
     /// Where marks are kept, until they have been read.
     marks: Option<PathBuf>,
     pub(crate) progress: Progress,
+    pub(crate) comments: Comments,
     pub(crate) by_purpose: ByPurpose,
     /// How changes were last shown: as a list or a tree.
     pub(crate) changes_panel: Files,
@@ -198,6 +200,7 @@ impl VersoWindow {
         let reviews = settings::path(cx).and(dirs::data_local_dir());
         let kept = reviews.map(|directory| directory.join("verso"));
         let reviews = kept.as_ref().map(|directory| directory.join("reviewed"));
+        let comments = kept.as_ref().map(|directory| directory.join("comments"));
         let purposes = kept.map(|directory| directory.join("purposes"));
         let chats = Chats::open(&root, window, cx);
         let mut this = Self {
@@ -213,6 +216,7 @@ impl VersoWindow {
             reviewed: Reviewed::default(),
             marks: reviews,
             progress: Progress::default(),
+            comments: Comments::open(comments.as_deref(), &root),
             by_purpose: ByPurpose::open(purposes.as_deref(), &root),
             servers,
             repository: Arc::new(repository),
@@ -572,7 +576,7 @@ impl VersoWindow {
     }
 
     /// Whether the text of a file is on screen.
-    fn reads_code(&self) -> bool {
+    pub(crate) fn reads_code(&self) -> bool {
         self.shows_file() && !self.code().is_rendered()
     }
 
@@ -621,6 +625,8 @@ impl VersoWindow {
                 self.agent().read(cx).talk.side.is_none()
             }
             Command::AddToMessage => self.shows_file(),
+            Command::CommentOnCode => self.can_comment(),
+            Command::SendComments => self.comments.has_drafts(),
             Command::Forward => !self.places_ahead.is_empty(),
             Command::SearchFiles | Command::GoToSymbol => self.snapshot.is_some(),
             Command::MarkReviewed => self.reads_code() && self.code().has_changes(),
@@ -796,6 +802,8 @@ impl VersoWindow {
                     .update(cx, |agent, cx| agent.focus(window, cx));
             }
             Command::AddToMessage => self.add_to_message(window, cx),
+            Command::CommentOnCode => self.comment_on_code(window, cx),
+            Command::SendComments => self.send_comments(None, window, cx),
             Command::StopAgent => self.agent().clone().update(cx, AgentPane::stop),
             Command::NewConversation => self.new_chat(window, cx),
             Command::ForkChat => self.fork_chat(self.chats.current_index(), window, cx),
@@ -885,14 +893,8 @@ impl VersoWindow {
         let Some((file, document)) = self.file().zip(self.code().document()) else {
             return;
         };
-        let buffer = &document.after.buffer;
-        let selected = buffer.selection().range();
-        let first = buffer.line_at(selected.start) + 1;
-        let mut last = buffer.line_at(selected.end) + 1;
-        if last > first && buffer.line_at(selected.end.saturating_sub(1)) + 1 < last {
-            // The caret is at the start of the line after the selection.
-            last -= 1;
-        }
+        let lines = selected_lines(&document.after.buffer);
+        let (first, last) = (lines.start + 1, lines.end);
         let place = match first == last {
             // There are no lines to be seen.
             _ if self.code().is_rendered() => file.path.to_string(),
@@ -1466,6 +1468,7 @@ impl VersoWindow {
                     .then(|| self.code().change_list(&self.reviewed, cx))
                     .flatten(),
             )
+            .children(self.comment_list(cx))
     }
 
     fn tab_strip(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1601,9 +1604,19 @@ impl VersoWindow {
                     self.code_focus.focus(window, cx);
                 }
                 let find = self.find_bar(cx);
+                self.sync_notes();
                 let root = self.repository.root();
-                self.code()
-                    .render(&self.code_focus, find, &self.reviewed, root, window, cx)
+                let code =
+                    self.code()
+                        .render(&self.code_focus, find, &self.reviewed, root, window, cx);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(code)
+                    .children(self.comment_editor(cx))
+                    .into_any_element()
             }
         }
     }
