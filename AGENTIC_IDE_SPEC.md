@@ -198,6 +198,7 @@ As a developer, I want to discover what the IDE can do and change how it looks a
 - Define every command once, with its name, shortcut and availability. The menu bar, context menus, buttons and command search all use that definition, so none of them can disagree.
 - Ctrl+Shift+P searches all commands and shows their shortcuts. Ctrl+P opens files by name in the same popup. Use Cmd on macOS, along with its system menu bar.
 - Hovering over a button shows its name and current shortcut.
+- Themes made for Visual Studio Code are read from the `themes` folder beside the settings file. Mix the shades they leave out, and keep text readable where they do not.
 - Settings cover fonts and sizes, themes, where old code appears, language servers and every shortcut. Keep them in a readable file with a page to edit them, and apply changes at once. Report conflicting shortcuts and invalid values, and keep the last working value.
 - Keep the toolbar for what is used constantly. Anything set once belongs in settings.
 
@@ -207,7 +208,7 @@ As a developer, I want to discover what the IDE can do and change how it looks a
 
 As a developer, I want to see how my branches, worktrees and pull requests relate, and move between them, without remembering Git commands.
 
-- An icon in the sidebar opens a map that fills the window. Main lines of development are large circles, other branches hang off the branch they build on, and dots on the line between them are commits. Below it, every worktree is a tile with its branch and uncommitted files. A panel at the side describes the selected branch.
+- An icon in the sidebar opens a map that fills the window. Main lines of development are large circles, other branches hang off the branch they build on, and dots on the line between them are commits. Below it, every worktree is a tile with its branch and uncommitted files. A panel at the side describes the selected branch. Scrolling zooms around the mouse, dragging moves the map and a double click puts it back. Messages about what went well leave after 30 seconds; those about failures stay.
 - Show checked out branches, open pull requests and branches with recent commits, and say how many are hidden. What a shown branch builds on is always shown. Search by branch, file, commit or comment.
 - Git does not record what a branch was started from. Use the base of its pull request if it has one, and otherwise the commits it contains. Never present a guess as a fact.
 - Predict conflicts with the branch below without changing the working tree, the index or the object database. Say when this could not be determined.

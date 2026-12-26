@@ -4,7 +4,7 @@
 use crate::agent::{AgentPane, action_button};
 use crate::command::Command;
 use crate::theme::{self, rgb, ui};
-use crate::window::{ellipsis, list_row, muted};
+use crate::window::{ellipsis, icon, list_row, muted};
 use gpui::{
     App, Context, KeyBinding, ScrollHandle, SharedString, Window, actions, div, prelude::*, px,
 };
@@ -406,7 +406,7 @@ impl AgentPane {
         let rows = rows.into_iter().enumerate().map(|(index, row)| {
             let code = matches!(row.choice, Choice::Skill(_));
             let mark = (panel != Panel::Skills)
-                .then(|| muted(if row.on { "\u{2713}" } else { "" }).w(ui(12.)));
+                .then(|| icon("check", 14., theme::ACCENT).when(!row.on, |mark| mark.opacity(0.)));
             let line = list_row(("choice", index), index == selected)
                 .h(ui(ROW_HEIGHT))
                 .children(mark)

@@ -8,18 +8,19 @@ use crate::command::Command;
 use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
 use crate::project::{Base, Whole, short as short_name};
 use crate::theme::{self, rgb, ui};
-use crate::window::{count, ellipsis, muted, notice, segment, segments};
+use crate::window::{count, ellipsis, icon, muted, notice, segment, segments};
 use gpui::{
     Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, PromptLevel, Render, ScrollEvent,
-    SharedString, Stateful, Subscription, Task, WeakEntity, Window, canvas, div, point, prelude::*,
-    px,
+    MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point, PromptLevel, Render,
+    ScrollEvent, SharedString, Stateful, Subscription, Task, WeakEntity, Window, canvas, div,
+    point, prelude::*, px,
 };
 use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -37,6 +38,13 @@ const DAYS: u32 = 14;
 const MOST_DOTS: usize = 12;
 /// Files listed on a tile.
 const MOST_FILES: usize = 3;
+
+/// Messages about what went well go away by themselves after this long.
+const MESSAGE_STAYS: Duration = Duration::from_secs(30);
+/// How far the map can be zoomed out and in.
+const ZOOM: std::ops::RangeInclusive<f32> = 0.3..=3.;
+/// How much of the map stays in view, however far it is moved.
+const STAYS: f32 = 90.;
 
 const SIDE_WIDTH: f32 = 420.;
 const TOP_HEIGHT: f32 = 40.;
@@ -94,6 +102,8 @@ struct Message {
     text: SharedString,
     failed: bool,
     undo: Option<git::Undo>,
+    /// Takes the message away. It begins when the message is first drawn.
+    leaving: Option<Task<()>>,
 }
 
 /// Lines added and removed in a file.
@@ -128,6 +138,9 @@ pub(crate) struct MapView {
     /// How far the reader has moved the map.
     moved: Point<Pixels>,
     moving: Option<Point<Pixels>>,
+    zoom: f32,
+    /// Where the map was drawn last.
+    corner: Rc<Cell<Point<Pixels>>>,
     /// The branch being dragged to a worktree.
     dragged: Option<String>,
     /// The worktree this window shows.
@@ -205,6 +218,8 @@ impl MapView {
             busy: false,
             moved: Point::default(),
             moving: None,
+            zoom: 1.,
+            corner: Rc::default(),
             dragged: None,
             occupied: HashMap::new(),
             news: HashMap::new(),
@@ -413,7 +428,28 @@ impl MapView {
             text: text.into(),
             failed,
             undo: None,
+            leaving: None,
         });
+    }
+
+    /// Has a message about what went well leave after a while. One about a
+    /// failure waits for the reader.
+    fn let_message_go(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = &mut self.message else {
+            return;
+        };
+        if message.failed || message.leaving.is_some() {
+            return;
+        }
+        // Another message drops this task with the one it belongs to.
+        message.leaving = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MESSAGE_STAYS).await;
+            // Fails only if the window has closed.
+            let _ = this.update(cx, |this, cx| {
+                this.message = None;
+                cx.notify();
+            });
+        }));
     }
 
     pub(crate) fn check_out(&mut self, branch: &str, path: &Path, cx: &mut Context<Self>) {
@@ -678,16 +714,35 @@ impl MapView {
         let (across, down) = (f32::from(room_x) / scale, f32::from(room_y) / scale);
         // Messages and what the signs mean are at the bottom.
         self.room = (across - 24., down - 60.);
-        let centre = |room: Pixels, size: Pixels, moved: &mut Pixels| {
-            // It can be moved until its edge is well inside.
-            let most = ((size - room) / 2.).max(px(0.)) + ui(60.);
+        let zoom = self.zoom;
+        let centre = |room: Pixels, size: f32, moved: &mut Pixels| {
+            let size = theme::zoomed(size, zoom);
+            let most = ((size + room) / 2. - ui(STAYS)).max(px(0.));
             *moved = (*moved).clamp(-most, most);
             (room - size) / 2. + *moved
         };
         point(
-            centre(room_x, ui(self.layout.width), &mut self.moved.x),
-            centre(room_y, ui(self.layout.height), &mut self.moved.y),
+            centre(room_x, self.layout.width, &mut self.moved.x),
+            centre(room_y, self.layout.height, &mut self.moved.y),
         )
+    }
+
+    /// Zooms so that what is under the mouse stays there.
+    fn zoom_by(&mut self, factor: f32, mouse: Point<Pixels>, cx: &mut Context<Self>) {
+        let zoom = (self.zoom * factor).clamp(*ZOOM.start(), *ZOOM.end());
+        // Without having been moved, the middle of the map is that of the room.
+        let (old, new) = (self.zoom, zoom);
+        let mouse = mouse - self.corner.get();
+        let scale = f32::from(ui(100.)) / 100.;
+        // `room` leaves out what the signs at the bottom take.
+        let middle = point(
+            px((self.room.0 + 24.) * scale / 2.),
+            px((self.room.1 + 60.) * scale / 2.),
+        );
+        let from_middle = mouse - middle - self.moved;
+        self.moved += from_middle * (1. - new / old);
+        self.zoom = zoom;
+        cx.notify();
     }
 
     /// Which branches the text being looked for is about.
@@ -806,7 +861,9 @@ impl MapView {
             return div().into_any_element();
         };
         let spots = &self.layout.spots;
-        let place = |spot: &Spot| point(origin.x + ui(spot.x), origin.y + ui(spot.y));
+        let zoom = self.zoom;
+        let zoomed = |length| theme::zoomed(length, zoom);
+        let place = |spot: &Spot| point(origin.x + zoomed(spot.x), origin.y + zoomed(spot.y));
         let faded = |index| found.as_ref().is_some_and(|found| !found.contains(&index));
         let edges = branches
             .nodes
@@ -818,7 +875,7 @@ impl MapView {
                 let around = |index: usize| {
                     // A line ends at the frame of what is checked out.
                     let framed = branches.tree_with(&branches.nodes[index].name).is_some();
-                    ui(spots[index].radius + if framed { 7. } else { 0. })
+                    zoomed(spots[index].radius + if framed { 7. } else { 0. })
                 };
                 Some(Edge {
                     from: place(&spots[base]),
@@ -828,6 +885,7 @@ impl MapView {
                     on,
                     clash: matches!(node.merge, Merge::Conflicts(_)),
                     faded: faded(index),
+                    zoom,
                 })
             });
         let edges: Vec<_> = edges.collect();
@@ -844,6 +902,7 @@ impl MapView {
             .map(|index| self.branch(index, place(&spots[index]), faded(index), cx))
             .collect();
         let empty = branches.nodes.is_empty();
+        let corner = self.corner.clone();
         div()
             .id("map")
             .flex_1()
@@ -854,7 +913,11 @@ impl MapView {
             .bg(rgb(theme::EDITOR))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count == 2 {
+                        (this.zoom, this.moved) = (1., Point::default());
+                        cx.notify();
+                    }
                     this.moving = Some(event.position - this.moved);
                 }),
             )
@@ -875,12 +938,22 @@ impl MapView {
                 cx.listener(|this, _, _, _| this.moving = None),
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                this.moved += event.delta.pixel_delta(ui(18.));
-                cx.notify();
+                let delta = event.delta.pixel_delta(ui(18.));
+                if delta.x.abs() > delta.y.abs() {
+                    this.moved.x += delta.x;
+                    cx.notify();
+                } else {
+                    // The same way back leads to the same size.
+                    let factor = (f32::from(delta.y) * 0.004).exp();
+                    this.zoom_by(factor, event.position, cx);
+                }
+            }))
+            .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                this.zoom_by((1. + event.delta).max(0.1), event.position, cx);
             }))
             .child(
                 canvas(
-                    |_, _, _| {},
+                    move |bounds, _, _| corner.set(bounds.origin),
                     move |bounds, (), window, _| {
                         for edge in &edges {
                             edge.paint(bounds.origin, window);
@@ -967,6 +1040,10 @@ impl MapView {
                 drag.into_any_element(),
                 "Drag a branch onto a worktree to check it out",
             ))
+            .child(row(
+                icon("zoom-in", 15., theme::MUTED).into_any_element(),
+                "Scroll to zoom, double-click to reset",
+            ))
     }
 
     fn message(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -1031,14 +1108,15 @@ impl MapView {
     ) -> Vec<AnyElement> {
         let (across, down) = (f32::from(base.x - tip.x), f32::from(base.y - tip.y));
         let length = across.hypot(down).max(1.);
-        let from = f32::from(ui(from));
+        let zoomed = |length| f32::from(theme::zoomed(length, self.zoom));
+        let from = zoomed(from);
         // A short line has room for fewer of them.
-        let most = ((length - from - f32::from(ui(18.))) / 4.).max(1.) as usize;
+        let most = ((length - from - zoomed(18.)) / zoomed(4.)).max(1.) as usize;
         let commits = node.commits.iter().take(MOST_DOTS.min(most));
         let shown = commits.len() as f32;
-        let room = length - from - f32::from(ui(52.));
-        let step = (room / shown).clamp(4., f32::from(ui(9.)));
-        let size = ui(7.);
+        let room = length - from - zoomed(52.);
+        let step = (room / shown).clamp(zoomed(4.), zoomed(9.));
+        let size = px(zoomed(7.));
         let dots = commits.enumerate().map(|(index, commit)| {
             let far = from + step * index as f32;
             let middle = point(
@@ -1096,7 +1174,8 @@ impl MapView {
             _ if open => (theme::ACCENT, theme::ACCENT),
             _ => (theme::EDITOR, theme::LINK),
         };
-        let radius = ui(spot.radius);
+        let zoomed = |length| theme::zoomed(length, self.zoom);
+        let radius = zoomed(spot.radius);
         let circle = div()
             .absolute()
             .left(middle.x - radius)
@@ -1106,7 +1185,7 @@ impl MapView {
             .bg(rgb(fill))
             .border_2()
             .border_color(rgb(line));
-        let reach = ui(spot.radius + 7.);
+        let reach = zoomed(spot.radius + 7.);
         let frame = (tree.is_some() || selected).then(|| {
             let colour = match (selected, here) {
                 (true, _) | (_, true) => theme::TEXT,
@@ -1117,7 +1196,7 @@ impl MapView {
                 .left(middle.x - reach)
                 .top(middle.y - reach)
                 .size(reach * 2.)
-                .rounded(if tree.is_some() { ui(7.) } else { reach })
+                .rounded(if tree.is_some() { zoomed(7.) } else { reach })
                 .border(px(if selected { 3. } else { 1.5 }))
                 .border_color(rgb(colour))
         });
@@ -1125,27 +1204,33 @@ impl MapView {
         let badge = (files > 0).then(|| {
             div()
                 .absolute()
-                .left(middle.x + reach - ui(12.))
-                .top(middle.y - reach - ui(6.))
-                .px(ui(4.))
+                .left(middle.x + reach - zoomed(12.))
+                .top(middle.y - reach - zoomed(6.))
+                .px(zoomed(4.))
                 .rounded(px(3.))
                 .bg(rgb(theme::REMOVED))
                 .text_color(rgb(theme::EDITOR))
-                .text_size(ui(11.))
-                .line_height(ui(16.))
+                .text_size(zoomed(11.))
+                .line_height(zoomed(16.))
                 .font_weight(FontWeight::BOLD)
                 .child(files.to_string())
         });
         let working = tree.and_then(|t| self.news.get(&t.path).or(self.occupied.get(&t.path)));
         let (name, note) = &self.labels[index];
         let note = working.map_or(note.clone(), |why| (*why).to_owned());
-        let (width, away) = (ui(spot.label_width + 10.), ui(spot.label_distance()));
-        let half = ui(18.);
+        let (width, away) = (
+            zoomed(spot.label_width + 10.),
+            zoomed(spot.label_distance()),
+        );
+        let half = zoomed(18.);
         let (left, top) = match spot.side {
             Side::Right => (middle.x + away, middle.y - half),
             Side::Left => (middle.x - away - width, middle.y - half),
-            Side::Below => (middle.x - width / 2., middle.y + away - ui(4.)),
-            Side::Above => (middle.x - width / 2., middle.y - away - half * 2. + ui(4.)),
+            Side::Below => (middle.x - width / 2., middle.y + away - zoomed(4.)),
+            Side::Above => (
+                middle.x - width / 2.,
+                middle.y - away - half * 2. + zoomed(4.),
+            ),
         };
         let label = div()
             .absolute()
@@ -1160,16 +1245,17 @@ impl MapView {
                 Side::Above | Side::Below => label.items_center(),
             })
             .whitespace_nowrap()
+            .line_height(half)
             .child(
                 div()
                     .font_family(theme::code_font())
-                    .text_size(ui(12.5))
+                    .text_size(zoomed(12.5))
                     .text_color(rgb(if here { theme::LINK } else { theme::TEXT }))
                     .child(name.clone()),
             )
             .child(
                 div()
-                    .text_size(ui(11.5))
+                    .text_size(zoomed(11.5))
                     .text_color(rgb(match (working.is_some(), clash) {
                         (true, _) => theme::ADDED,
                         (_, true) => theme::CONFLICT,
@@ -2012,6 +2098,29 @@ impl MapView {
     }
 }
 
+#[cfg(test)]
+impl MapView {
+    /// The message on the map, how far it is zoomed, and where the first branch
+    /// is in the window.
+    pub fn shown(&mut self, window: &Window) -> (Option<String>, f32, Point<Pixels>) {
+        let spot = self.layout.spots[0];
+        let zoomed = |length| theme::zoomed(length, self.zoom);
+        let from_origin = point(zoomed(spot.x), zoomed(spot.y));
+        let message = self.message.as_ref().map(|m| m.text.to_string());
+        let corner = self.corner.get();
+        (
+            message,
+            self.zoom,
+            corner + self.origin(window) + from_origin,
+        )
+    }
+
+    pub fn say_for_test(&mut self, failed: bool, cx: &mut Context<Self>) {
+        self.say("said", failed);
+        cx.notify();
+    }
+}
+
 /// A line from a branch to what it builds on.
 struct Edge {
     from: Point<Pixels>,
@@ -2021,6 +2130,7 @@ struct Edge {
     on: bool,
     clash: bool,
     faded: bool,
+    zoom: f32,
 }
 
 impl Edge {
@@ -2054,8 +2164,9 @@ impl Edge {
             return;
         }
         // It ends short of the base, at two bars that do not meet.
-        let (stop, go) = (self.start + ui(10.), self.start + ui(20.));
-        let bar = ui(8.);
+        let zoomed = |length| theme::zoomed(length, self.zoom);
+        let (stop, go) = (self.start + zoomed(10.), self.start + zoomed(20.));
+        let bar = zoomed(8.);
         line(at(self.start, px(0.)), at(stop, px(0.)), theme::ACCENT);
         line(at(stop, -bar), at(stop, bar), theme::ACCENT);
         line(at(go, -bar), at(go, bar), theme::CONFLICT);
@@ -2071,14 +2182,6 @@ fn mark_color(mark: char) -> theme::Color {
         'D' => theme::REMOVED,
         _ => theme::MUTED,
     }
-}
-
-fn icon(name: &str, size: f32, colour: theme::Color) -> gpui::Svg {
-    gpui::svg()
-        .path(format!("icons/{name}.svg"))
-        .flex_none()
-        .size(ui(size))
-        .text_color(rgb(colour))
 }
 
 fn lower(text: &str) -> String {
@@ -2240,6 +2343,9 @@ impl Render for MapView {
             return page.child(notice("Reading the branches"));
         };
         let top = self.top_bar(branches, cx).into_any_element();
+        if !self.busy {
+            self.let_message_go(cx);
+        }
         let map = self.map(window, cx);
         page.flex_col().child(top).child(
             div()

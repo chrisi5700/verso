@@ -6,10 +6,8 @@ use crate::branches::ago;
 use crate::command::Command;
 use crate::project::{Base, ChangedFile, CommitChanges, Neighbours, Whole, short};
 use crate::theme::{self, rgb, ui};
-use crate::window::{VersoWindow, command_icon, ellipsis, hint, icon_segment, muted, warn};
-use gpui::{
-    Context, FontWeight, IntoElement, SharedString, Task, Window, div, prelude::*, px, svg,
-};
+use crate::window::{VersoWindow, command_icon, ellipsis, hint, icon, icon_segment, muted, warn};
+use gpui::{Context, FontWeight, IntoElement, SharedString, Task, Window, div, prelude::*, px};
 use verso_core::RepoPath;
 use verso_git::Commit;
 
@@ -229,10 +227,6 @@ impl VersoWindow {
                 _ => "Uncommitted changes".to_owned(),
             },
         };
-        let icon = |path: &'static str| {
-            let icon = svg().path(path).size(ui(14.)).flex_none();
-            icon.text_color(rgb(theme::MUTED))
-        };
         let choose = div()
             .id("choose-commit")
             .flex_1()
@@ -246,7 +240,7 @@ impl VersoWindow {
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme::HOVERED)))
             .child(ellipsis(label))
-            .child(icon("icons/chevron-down.svg"));
+            .child(icon("chevron-down", 14., theme::MUTED));
         let choose =
             hint(choose, Command::ShowCommit).on_click(cx.listener(|this, _, window, cx| {
                 this.run(Command::ShowCommit, window, cx);

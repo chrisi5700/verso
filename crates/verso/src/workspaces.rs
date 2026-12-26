@@ -510,6 +510,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_map_zooms_where_the_mouse_is_and_messages_leave(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let map = this.read_with(cx, |this, _| this.map.clone());
+        let shown =
+            |cx: &mut VisualTestContext| map.update_in(cx, |map, window, _| map.shown(window));
+        let (_, _, branch) = shown(cx);
+        for (scrolled, larger) in [(60., true), (-150., false)] {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: branch,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(scrolled))),
+                ..Default::default()
+            });
+            settle(cx);
+            let (_, zoom, now) = shown(cx);
+            assert_eq!(zoom > 1., larger);
+            assert!(
+                (now - branch).magnitude() < 1.,
+                "{branch:?} moved to {now:?}"
+            );
+        }
+
+        // What went wrong stays until the reader has seen it.
+        for (failed, left) in [(false, None), (true, Some("said"))] {
+            map.update(cx, |map, cx| map.say_for_test(failed, cx));
+            settle(cx);
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(20));
+            settle(cx);
+            assert_eq!(shown(cx).0.as_deref(), Some("said"));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(11));
+            settle(cx);
+            assert_eq!(shown(cx).0.as_deref(), left);
+        }
+    }
+
+    #[gpui::test]
     fn edits_stay_with_their_worktree(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let (this, cx) = open(directory.path(), cx);

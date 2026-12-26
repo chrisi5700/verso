@@ -18,7 +18,7 @@ use crate::project::{Base, ChangedFile, Snapshot, short};
 use crate::review::Progress;
 use crate::reviewed::Reviewed;
 use crate::search::Search;
-use crate::settings::{self, ThemeChoice};
+use crate::settings;
 use crate::settings_page::SettingsPage;
 use crate::tabs::{FileTab, full_path};
 use crate::theme::{self, rgb, ui};
@@ -166,7 +166,7 @@ pub struct VersoWindow {
     palette: Option<(Entity<Palette>, Subscription)>,
     settings: Option<Entity<SettingsPage>>,
     /// The settings that decide the colours in the open document.
-    colors: (ThemeChoice, Vec<(usize, u32)>),
+    colors: theme::file::Palette,
     servers: String,
     /// Folders the reader closed among the changes, where they start open.
     closed: HashSet<SharedString>,
@@ -239,7 +239,7 @@ impl VersoWindow {
             menu_state: Vec::new(),
             palette: None,
             settings: None,
-            colors: (ThemeChoice::Dark, Vec::new()),
+            colors: theme::current(),
             closed: HashSet::new(),
             opened: HashSet::new(),
             tree: Rc::default(),
@@ -345,7 +345,7 @@ impl VersoWindow {
             self.languages = Arc::new(Languages::new(root, settings.servers()));
             self.servers = settings.servers.clone();
         }
-        let colors = (settings.theme, settings.colors);
+        let colors = theme::current();
         if self.colors != colors {
             self.colors = colors;
             self.refresh_all(cx);
@@ -1343,12 +1343,11 @@ impl VersoWindow {
                 open,
             } => {
                 let target = path.clone();
-                let arrow = if *open { "▾" } else { "▸" };
                 // An open folder shows its changes itself.
                 let hidden = (!open && *changed > 0).then(|| muted(changed.to_string()));
                 list_row(("tree", index), false)
                     .pl(indent(*depth))
-                    .child(muted(arrow).w(ui(10.)))
+                    .child(fold_icon(*open))
                     .child(ellipsis(name.clone()))
                     .children(hidden)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1371,7 +1370,7 @@ impl VersoWindow {
                 let done = change.is_some_and(|file| self.is_done(file));
                 let row = list_row(("tree", index), open)
                     .debug_selector(|| "changed-file".into())
-                    .pl(indent(*depth) + ui(18.))
+                    .pl(indent(*depth) + ui(20.))
                     .child(file_icon(name))
                     .child(ellipsis(name.clone()))
                     .children(done.then(check_mark))
@@ -1490,11 +1489,6 @@ impl VersoWindow {
         for (index, open) in self.tabs.iter().enumerate() {
             let on = self.tab == Tab::Code && self.current == index;
             let id = ElementId::NamedInteger("file".into(), index as u64);
-            let mark = if open.code.is_unsaved() {
-                "\u{25cf}"
-            } else {
-                "\u{d7}"
-            };
             let close = cx.listener(move |this: &mut Self, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.close_tab(index, window, cx);
@@ -1508,7 +1502,7 @@ impl VersoWindow {
             let tab = tab(id, name, icon, on)
                 .children(directory)
                 .children(commit)
-                .child(close_button(mark).on_click(close))
+                .child(close_button(on, open.code.is_unsaved()).on_click(close))
                 .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.is_middle_click() {
                         this.close_tab(index, window, cx);
@@ -1540,7 +1534,7 @@ impl VersoWindow {
                 tab_icon("settings"),
                 self.tab == Tab::Settings,
             )
-            .child(close_button("\u{d7}").on_click(close))
+            .child(close_button(self.tab == Tab::Settings, false).on_click(close))
             .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Settings, cx)));
             tabs.push(settings.into_any_element());
         }
@@ -1839,9 +1833,29 @@ fn path_items(menu: PopupMenu, path: String, full: Option<PathBuf>) -> PopupMenu
     menu.item(copy_full).item(show)
 }
 
+/// An icon from the set that is used everywhere. Text beside one looks right
+/// with an icon a little larger than its letters.
+pub(crate) fn icon(name: &str, size: f32, colour: theme::Color) -> gpui::Svg {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .flex_none()
+        .size(ui(size))
+        .text_color(rgb(colour))
+}
+
+/// Shows whether what is below a row can be seen.
+pub(crate) fn fold_icon(open: bool) -> gpui::Svg {
+    let name = if open {
+        "chevron-down"
+    } else {
+        "chevron-right"
+    };
+    icon(name, 14., theme::LINE_NUMBER)
+}
+
 pub(crate) fn file_icon(name: &str) -> gpui::Svg {
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
-    let (icon, color) = match extension.to_ascii_lowercase().as_str() {
+    let (name, color) = match extension.to_ascii_lowercase().as_str() {
         "rs" | "c" | "cc" | "cpp" | "cxx" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java"
         | "cs" | "swift" | "kt" | "lua" | "rb" | "zig" => ("file-code", theme::ACCENT),
         "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp" => ("file-code", theme::KEYWORD),
@@ -1854,11 +1868,7 @@ pub(crate) fn file_icon(name: &str) -> gpui::Svg {
         _ if name.starts_with('.') => ("file-cog", theme::LINE_NUMBER),
         _ => ("file", theme::LINE_NUMBER),
     };
-    svg()
-        .path(format!("icons/{icon}.svg"))
-        .flex_none()
-        .size(ui(15.))
-        .text_color(rgb(color))
+    icon(name, 15., color)
 }
 
 /// The scrolled part of a row of tabs.
@@ -1904,6 +1914,9 @@ impl TabStrip {
     }
 }
 
+/// The tab under the mouse shows its button to close it.
+const TAB: &str = "tab";
+
 pub(crate) fn tab(
     id: ElementId,
     label: impl IntoElement,
@@ -1914,13 +1927,16 @@ pub(crate) fn tab(
         .id(id)
         .h_full()
         .flex_none()
-        .px(ui(14.))
+        .pl(ui(12.))
+        .pr(ui(8.))
         .flex()
         .items_center()
         .cursor_pointer()
-        .border_r_1()
-        .border_color(rgb(theme::BORDER))
+        .group(TAB)
         .text_color(rgb(if on { theme::TEXT } else { theme::MUTED }))
+        .when(!on, |tab| {
+            tab.hover(|style| style.bg(rgb(theme::HOVERED)).text_color(rgb(theme::TEXT)))
+        })
         .when(on, |tab| {
             tab.bg(rgb(theme::EDITOR)).child(
                 div()
@@ -1938,21 +1954,35 @@ pub(crate) fn tab(
 }
 
 fn tab_icon(name: &str) -> gpui::Svg {
-    svg()
-        .path(format!("icons/{name}.svg"))
-        .flex_none()
-        .size(ui(15.))
-        .mr(ui(6.))
-        .text_color(rgb(theme::LINE_NUMBER))
+    icon(name, 15., theme::LINE_NUMBER).mr(ui(6.))
 }
 
-pub(crate) fn close_button(mark: &'static str) -> Stateful<gpui::Div> {
+/// Closes a tab. It keeps its place while it cannot be seen, so that tabs do
+/// not change their width under the mouse.
+pub(crate) fn close_button(on: bool, unsaved: bool) -> Stateful<gpui::Div> {
+    let mark = match unsaved {
+        true => div()
+            .size(ui(8.))
+            .rounded_full()
+            .bg(rgb(theme::PARTIAL))
+            .into_any_element(),
+        false => icon("x", 13., theme::MUTED).into_any_element(),
+    };
     let button = div()
         .id("close")
-        .ml_2()
-        .px_1()
+        .ml(ui(4.))
+        .size(ui(18.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
         .rounded(px(3.))
         .hover(|style| style.bg(rgb(theme::PRESSED)))
+        .when(!on && !unsaved, |button| {
+            button
+                .opacity(0.)
+                .group_hover(TAB, |style| style.opacity(1.))
+        })
         .child(mark);
     hint(button, Command::CloseTab)
 }
@@ -1999,12 +2029,7 @@ pub(crate) fn icon_segment(id: &'static str, icon: &'static str, on: bool) -> St
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme::HOVERED)))
         .when(on, |button| button.bg(rgb(theme::PRESSED)))
-        .child(
-            svg()
-                .path(format!("icons/{icon}.svg"))
-                .size(ui(16.))
-                .text_color(rgb(colour)),
-        )
+        .child(self::icon(icon, 16., colour))
 }
 
 /// A frame around buttons of which one is on.
@@ -2114,6 +2139,13 @@ pub(crate) fn line_count(file: &ChangedFile) -> impl IntoElement {
 pub(crate) fn count(number: usize, noun: &str) -> String {
     let plural = if number == 1 { "" } else { "s" };
     format!("{number} {noun}{plural}")
+}
+
+#[cfg(test)]
+impl VersoWindow {
+    pub(crate) fn settings_page(&self) -> Option<Entity<SettingsPage>> {
+        self.settings.clone()
+    }
 }
 
 #[cfg(test)]
@@ -2284,7 +2316,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
         let go_to_file =
-            |cx: &mut VisualTestContext| cx.update(|window, _| Command::GoToFile.shortcut(window));
+            |cx: &mut VisualTestContext| cx.update(|_, cx| Command::GoToFile.shortcut(cx));
         assert_eq!(go_to_file(cx).as_deref(), Some("Ctrl+P"));
         cx.update(|_, cx| {
             settings::set(Some("shortcuts"), "go-to-file", Some("ctrl-j".into()), cx);

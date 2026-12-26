@@ -301,7 +301,6 @@ impl AgentPane {
     pub(crate) fn explanation(&self, index: usize, tool: &Tool) -> Option<AnyElement> {
         let frame = |color| {
             div()
-                .mx_2()
                 .my_1()
                 .pl_3()
                 .py_1()
@@ -342,7 +341,7 @@ fn corner(child: impl IntoElement) -> AnyElement {
     div()
         .absolute()
         .top(ui(8.))
-        .right(ui(16.))
+        .right(ui(8.))
         .text_size(ui(12.))
         .child(child)
         .into_any_element()

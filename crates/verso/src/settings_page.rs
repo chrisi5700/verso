@@ -2,12 +2,12 @@
 
 use crate::command::{self, Command};
 use crate::model_settings::ModelSettings;
-use crate::settings::{self, CHANGES, FONT_SIZES, NOTIFY, OLD_CODE, THEMES};
+use crate::settings::{self, CHANGES, FONT_SIZES, NOTIFY, OLD_CODE, THEMES, ThemeChoice};
 use crate::theme::{self, rgb, ui};
-use crate::window::{list_row, muted, segment, segments};
+use crate::window::{icon_segment, list_row, muted, segment, segments};
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, SharedString, Subscription, Window, div,
-    prelude::*,
+    prelude::*, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -90,9 +90,53 @@ impl SettingsPage {
         segments().children(buttons).into_any_element()
     }
 
+    /// The built-in themes and those from files, and where files belong.
+    fn themes(&self, current: &ThemeChoice, cx: &mut Context<Self>) -> AnyElement {
+        let button = |label: String, name: String, on: bool| {
+            segment(label, on).on_click(move |_, _, cx| {
+                settings::set(None, "theme", Some(name.clone().into()), cx);
+            })
+        };
+        let own = THEMES.iter().map(|(name, theme)| {
+            let mut label = (*name).to_owned();
+            label[..1].make_ascii_uppercase();
+            button(label, (*name).to_owned(), theme == current)
+        });
+        let files = settings::themes(cx).iter().map(|theme| {
+            let on = matches!(current, ThemeChoice::File(name) if *name == theme.name);
+            let button = button(theme.name.clone(), theme.name.clone(), on);
+            button
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(theme::CONTROL_LINE))
+        });
+        let files: Vec<_> = files.collect();
+        let folder = settings::themes_folder(cx).map(|folder| {
+            let note = "Visual Studio Code themes (.json) are read from";
+            muted(format!("{note} {}", folder.display())).text_size(ui(12.))
+        });
+        div()
+            .flex_1()
+            .min_w_0()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(segments().children(own))
+                    .children(files),
+            )
+            .children(folder)
+            .into_any_element()
+    }
+
     fn size(&self, key: &'static str, size: f32, cx: &mut Context<Self>) -> AnyElement {
-        let step = |label: &'static str, to: f32, cx: &mut Context<Self>| {
-            segment(label, false).on_click(cx.listener(move |_, _, _, cx| {
+        let step = |icon: &'static str, to: f32, cx: &mut Context<Self>| {
+            icon_segment(icon, icon, false).on_click(cx.listener(move |_, _, _, cx| {
                 if FONT_SIZES.contains(&to) {
                     settings::set(Some("font"), key, Some(f64::from(to).into()), cx);
                 }
@@ -103,9 +147,9 @@ impl SettingsPage {
             .flex()
             .items_center()
             .gap_2()
-            .child(segments().child(step("\u{2212}", size - 1., cx)))
-            .child(format!("{size}"))
-            .child(segments().child(step("+", size + 1., cx)))
+            .child(segments().child(step("minus", size - 1., cx)))
+            .child(div().min_w(ui(18.)).text_center().child(format!("{size}")))
+            .child(segments().child(step("plus", size + 1., cx)))
             .into_any_element()
     }
 
@@ -126,18 +170,15 @@ impl SettingsPage {
             .into_any_element()
     }
 
-    fn shortcut_row(
-        &self,
-        command: Command,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    fn shortcut_row(&self, command: Command, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let recording = self.recording.as_ref().is_some_and(|(c, _)| *c == command);
         let changed = settings::get(cx).shortcuts.contains_key(command.id());
-        let shortcut = match command.shortcut(window) {
-            _ if recording => "Press the new shortcut, or Escape".into(),
-            Some(keys) => keys,
-            None => "None".into(),
+        let keys = command.shortcut(cx);
+        let has_keys = keys.is_some();
+        let shortcut = match keys {
+            _ if recording => muted("Press the new shortcut, or Escape"),
+            Some(keys) => div().child(keys),
+            None => muted("None"),
         };
         let action = |label: &'static str| {
             div()
@@ -154,7 +195,7 @@ impl SettingsPage {
                     this.record(command, cx);
                 }))
             }))
-            .children((!recording && command.shortcut(window).is_some()).then(|| {
+            .children((!recording && has_keys).then(|| {
                 action("Remove").on_click(move |_, _, cx| {
                     settings::set(Some("shortcuts"), command.id(), Some("".into()), cx);
                 })
@@ -188,12 +229,12 @@ pub(crate) fn heading(title: &'static str) -> impl IntoElement {
 }
 
 impl Render for SettingsPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let values = settings::get(cx).clone();
         let problems = settings::problems(cx).to_vec();
         let shortcuts = Command::ALL.iter();
         let shortcuts: Vec<_> = shortcuts
-            .map(|&command| self.shortcut_row(command, window, cx))
+            .map(|&command| self.shortcut_row(command, cx))
             .collect();
         div()
             .id("settings")
@@ -209,10 +250,7 @@ impl Render for SettingsPage {
                     .child(SharedString::from(problem))
             }))
             .child(heading("Look"))
-            .child(setting(
-                "Theme",
-                self.choices("theme", &THEMES, values.theme, cx),
-            ))
+            .child(setting("Theme", self.themes(&values.theme, cx)))
             .child(setting(
                 "Interface font",
                 self.font(&self.ui_font, &values.ui_font),
@@ -246,5 +284,38 @@ impl Render for SettingsPage {
             .child(self.models.clone())
             .child(heading("Shortcuts"))
             .children(shortcuts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::code::tests::{open, settle};
+    use crate::command::Command;
+    use crate::settings;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn shortcuts_for_text_are_recorded_and_shown(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        view.update_in(cx, |view, window, cx| {
+            view.run(Command::OpenSettings, window, cx);
+        });
+        settle(cx);
+        let page = view.read_with(cx, |view, _| view.settings_page().unwrap());
+        // This one only works in code, where the focus is not now.
+        for (keys, shown) in [("ctrl-shift-y", "Ctrl+Shift+Y"), ("ctrl-z", "Ctrl+Z")] {
+            page.update(cx, |page, cx| page.record(Command::Undo, cx));
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+            cx.update(|_, cx| {
+                assert_eq!(settings::get(cx).shortcuts["undo"], keys);
+                assert_eq!(Command::Undo.shortcut(cx).as_deref(), Some(shown));
+            });
+        }
+        cx.update(|_, cx| {
+            settings::set(Some("shortcuts"), "undo", Some("".into()), cx);
+            assert_eq!(Command::Undo.shortcut(cx), None);
+        });
     }
 }

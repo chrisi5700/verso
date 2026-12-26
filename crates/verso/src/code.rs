@@ -8,7 +8,7 @@ use crate::rendered::{Page, is_markdown};
 use crate::reviewed::Reviewed;
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
-    Mode, VersoWindow, command_button, command_icon, count, ellipsis, icon_segment, list_row,
+    Mode, VersoWindow, command_button, command_icon, count, ellipsis, icon, icon_segment, list_row,
     muted, notice, panel_heading, segment, segments,
 };
 use gpui::{
@@ -1211,11 +1211,8 @@ fn is_reviewed(change: &Change, reviewed: &Reviewed) -> bool {
         .is_some_and(|change| reviewed.contains(change))
 }
 
-pub(crate) fn check_mark() -> gpui::Div {
-    div()
-        .flex_none()
-        .text_color(rgb(theme::ADDED))
-        .child("\u{2713}")
+pub(crate) fn check_mark() -> gpui::Svg {
+    icon("check", 14., theme::ADDED)
 }
 
 fn function_heading(name: SharedString) -> AnyElement {

@@ -366,7 +366,7 @@ impl Palette {
         }
     }
 
-    fn row(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+    fn row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let row = list_row(("result", index), index == self.selected)
             .debug_selector(|| format!("result-{index}"))
             .h(ui(ROW_HEIGHT))
@@ -386,7 +386,7 @@ impl Palette {
             Found::Command(command) => row
                 .child(muted(format!("{:?}", command.group())).w(ui(40.)))
                 .child(ellipsis(command.name()))
-                .children(command.shortcut(window).map(muted)),
+                .children(command.shortcut(cx).map(muted)),
             Found::Chat(chat) => row
                 .child(ellipsis(chat.title.clone()))
                 .children(chat.fork.then(|| muted("fork")))
@@ -446,8 +446,8 @@ impl Render for Palette {
                 uniform_list(
                     "results",
                     self.results.len(),
-                    cx.processor(|this, range: Range<usize>, window, cx| {
-                        range.map(|index| this.row(index, window, cx)).collect()
+                    cx.processor(|this, range: Range<usize>, _, cx| {
+                        range.map(|index| this.row(index, cx)).collect()
                     }),
                 )
                 .track_scroll(&self.scroll)

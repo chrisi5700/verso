@@ -3,7 +3,7 @@
 //! ones stay in force.
 
 use crate::command::{self, Command};
-use crate::theme::{self, COLORS, Look};
+use crate::theme::{self, COLORS, Look, file::Theme};
 use crate::window::{Files, Mode};
 use gpui::{App, Global, Keystroke, WindowAppearance};
 use std::collections::BTreeMap;
@@ -15,11 +15,13 @@ use verso_model::OpenRouter;
 
 pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=32.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThemeChoice {
     Dark,
     Light,
     System,
+    /// A file in the folder of themes, by its name.
+    File(String),
 }
 
 /// The projects whose code may be sent to models. The agent is not meant.
@@ -128,7 +130,7 @@ pub const NOTIFY: [(&str, bool); 2] = [("on", true), ("off", false)];
 
 impl Settings {
     /// Reads the file, keeping what `last` says wherever it cannot be used.
-    fn parse(document: &DocumentMut, last: &Self) -> (Self, Vec<String>) {
+    fn parse(document: &DocumentMut, last: &Self, themes: &[Theme]) -> (Self, Vec<String>) {
         let mut reader = Reader {
             problems: Vec::new(),
         };
@@ -136,7 +138,7 @@ impl Settings {
         for (key, item) in document.iter() {
             let last = last.clone();
             match key {
-                "theme" => settings.theme = reader.choice(key, item, &THEMES, last.theme),
+                "theme" => settings.theme = reader.theme(key, item, themes, last.theme),
                 "old-code" => {
                     settings.old_code = reader.choice(key, item, &OLD_CODE, last.old_code);
                 }
@@ -344,6 +346,32 @@ impl Reader {
         }
     }
 
+    fn theme(
+        &mut self,
+        name: &str,
+        item: &Item,
+        themes: &[Theme],
+        last: ThemeChoice,
+    ) -> ThemeChoice {
+        let text = item.as_str().unwrap_or_default();
+        if let Some((_, theme)) = THEMES.into_iter().find(|(known, _)| *known == text) {
+            return theme;
+        }
+        if themes.iter().any(|theme| theme.name == text) {
+            return ThemeChoice::File(text.to_owned());
+        }
+        let own = THEMES.iter().map(|(name, _)| *name);
+        let names: Vec<_> = own.chain(themes.iter().map(|t| &*t.name)).collect();
+        self.problem(name, &format!("should be one of {}", names.join(", ")));
+        // The file it was in may be gone.
+        match last {
+            ThemeChoice::File(last) if !themes.iter().any(|theme| theme.name == last) => {
+                ThemeChoice::Dark
+            }
+            last => last,
+        }
+    }
+
     fn text(&mut self, name: &str, item: &Item, last: String) -> String {
         match item.as_str() {
             Some(text) if !text.trim().is_empty() => text.to_owned(),
@@ -398,6 +426,16 @@ struct Store {
     /// `None` keeps everything in memory, for tests.
     path: Option<PathBuf>,
     modified: Option<SystemTime>,
+    themes: Themes,
+}
+
+/// The themes in the folder beside the settings file.
+#[derive(Default)]
+struct Themes {
+    all: Vec<Theme>,
+    problems: Vec<String>,
+    /// The files they were read from, and when those were changed.
+    files: Vec<(PathBuf, Option<SystemTime>)>,
 }
 
 impl Global for Store {}
@@ -414,6 +452,7 @@ pub fn init(path: Option<PathBuf>, cx: &mut App) {
         document: DocumentMut::new(),
         path,
         modified: None,
+        themes: Themes::default(),
     });
     apply(cx);
     reload(cx);
@@ -431,14 +470,56 @@ pub fn path(cx: &App) -> Option<PathBuf> {
     cx.global::<Store>().path.clone()
 }
 
-/// Reads the file again if it was edited.
+/// The themes that are not built in.
+pub fn themes(cx: &App) -> &[Theme] {
+    &cx.global::<Store>().themes.all
+}
+
+/// Where themes are looked for.
+pub fn themes_folder(cx: &App) -> Option<PathBuf> {
+    Some(path(cx)?.parent()?.join("themes"))
+}
+
+/// Reads the themes again if a file was added, removed or edited. Returns
+/// whether that was so.
+fn reload_themes(cx: &mut App) -> bool {
+    let files = themes_folder(cx).map(|folder| theme::file::files_in(&folder));
+    let files = files.into_iter().flatten().map(|path| {
+        let modified = path.metadata().and_then(|data| data.modified()).ok();
+        (path, modified)
+    });
+    let files: Vec<_> = files.collect();
+    if files == cx.global::<Store>().themes.files {
+        return false;
+    }
+    let mut themes = Themes::default();
+    for (path, _) in &files {
+        match theme::file::read(path) {
+            Ok(theme) => themes.all.push(theme),
+            Err(why) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                themes.problems.push(format!("The theme {name} {why}"));
+            }
+        }
+    }
+    themes.files = files;
+    cx.global_mut::<Store>().themes = themes;
+    true
+}
+
+/// Reads the file and the themes again if they were edited.
 pub fn reload(cx: &mut App) {
+    let new_themes = reload_themes(cx);
     let store = cx.global::<Store>();
     let Some(path) = &store.path else {
         return;
     };
     let modified = path.metadata().and_then(|data| data.modified()).ok();
     if modified == store.modified {
+        if new_themes {
+            use_document(cx);
+            apply(cx);
+        }
         return;
     }
     let text = match std::fs::read_to_string(path) {
@@ -459,6 +540,9 @@ pub fn reload(cx: &mut App) {
         Ok(document) => {
             store.document = document;
             use_document(cx);
+            if new_themes {
+                apply(cx);
+            }
         }
         Err(error) => {
             store.problems = vec![format!("The settings file has a mistake: {error}")];
@@ -518,8 +602,9 @@ fn write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 fn use_document(cx: &mut App) {
     let store = cx.global_mut::<Store>();
-    let (settings, problems) = Settings::parse(&store.document, &store.settings);
+    let (settings, problems) = Settings::parse(&store.document, &store.settings, &store.themes.all);
     store.problems = problems;
+    store.problems.extend(store.themes.problems.iter().cloned());
     if settings != store.settings {
         store.settings = settings;
         apply(cx);
@@ -529,7 +614,12 @@ fn use_document(cx: &mut App) {
 /// Also called when the system switches between light and dark.
 pub fn apply(cx: &mut App) {
     let settings = get(cx).clone();
+    let theme = match &settings.theme {
+        ThemeChoice::File(name) => themes(cx).iter().find(|theme| theme.name == *name),
+        _ => None,
+    };
     let dark = match settings.theme {
+        ThemeChoice::File(_) => theme.is_none_or(|theme| theme.dark),
         ThemeChoice::Dark => true,
         ThemeChoice::Light => false,
         ThemeChoice::System => matches!(
@@ -539,6 +629,7 @@ pub fn apply(cx: &mut App) {
     };
     let look = Look {
         dark,
+        theme: theme.map(|theme| theme.colors),
         colors: settings.colors.clone(),
         ui_font: settings.ui_font.clone(),
         code_font: settings.code_font.clone(),
@@ -565,7 +656,7 @@ mod tests {
     use gpui::TestAppContext;
 
     fn parse(text: &str) -> (Settings, Vec<String>) {
-        Settings::parse(&text.parse().unwrap(), &Settings::default())
+        Settings::parse(&text.parse().unwrap(), &Settings::default(), &[])
     }
 
     #[test]
@@ -641,6 +732,33 @@ mod tests {
             init(None, cx);
         });
         assert_eq!(read(), "theme = ");
+    }
+
+    #[gpui::test]
+    fn themes_are_found_beside_the_settings(cx: &mut TestAppContext) {
+        let _alone = theme::for_one_test();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let folder = directory.path().join("themes");
+        std::fs::create_dir(&folder).unwrap();
+        let theme = r##"{ "colors": { "editor.background": "#010203" } }"##;
+        std::fs::write(folder.join("Night.json"), theme).unwrap();
+        std::fs::write(folder.join("broken.json"), "{").unwrap();
+        std::fs::write(&path, "theme = \"Night\"\n").unwrap();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            init(Some(path.clone()), cx);
+            assert_eq!(get(cx).theme, ThemeChoice::File("Night".into()));
+            assert_eq!(theme::rgb(theme::EDITOR), gpui::rgb(0x010203));
+            assert!(matches!(problems(cx), [one] if one.contains("broken.json")));
+
+            // It goes away while it is in use.
+            std::fs::remove_file(folder.join("Night.json")).unwrap();
+            reload(cx);
+            assert_eq!(get(cx).theme, ThemeChoice::Dark);
+            assert_eq!(problems(cx).len(), 2);
+            init(None, cx);
+        });
     }
 
     #[test]

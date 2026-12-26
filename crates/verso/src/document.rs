@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(styled[0].text, "    let ñ = 1;");
         assert_eq!(
             pieces(&styled),
-            [vec!["*let", "* ñ"], vec!["/* a"], vec![" b */"]]
+            [vec!["*let", "* ñ", "1"], vec!["/* a"], vec![" b */"]]
         );
     }
 

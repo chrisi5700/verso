@@ -1,7 +1,11 @@
 //! Colours, fonts and sizes. They come from the settings and are read while
 //! drawing and by background threads, so they are kept outside the app state.
 
+pub mod file;
+
+use file::Palette;
 use gpui::{App, Hsla, Pixels, Rgba, SharedString, Window, px};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, RwLock};
 use verso_review::BlockKind;
@@ -20,7 +24,8 @@ macro_rules! colors {
     ($($constant:ident $name:literal $dark:literal $light:literal,)+) => {
         colors!(@constants 0usize; $($constant)+);
         /// The name in the settings file, and the dark and light values.
-        pub const COLORS: &[(&str, u32, u32)] = &[$(($name, $dark, $light)),+];
+        pub const COLORS: [(&str, u32, u32); [$($name),+].len()] =
+            [$(($name, $dark, $light)),+];
     };
     (@constants $index:expr; $constant:ident $($rest:ident)*) => {
         pub const $constant: Color = Color($index);
@@ -62,6 +67,9 @@ colors! {
     KEYWORD "keyword" 0xc99be8 0x8a3fb5,
     TYPE "type" 0x79c0cf 0x1c7a8c,
     LITERAL "literal" 0xc7b07a 0x8a6a12,
+    COMMENT "comment" 0x858c97 0x68717d,
+    NUMBER "number" 0xe39a78 0xa84a1f,
+    FUNCTION "function" 0x86b4f2 0x2a5db0,
 }
 
 static CURRENT: [AtomicU32; COLORS.len()] = {
@@ -98,6 +106,17 @@ fn fonts() -> std::sync::RwLockReadGuard<'static, Fonts> {
 
 pub fn rgb(color: Color) -> Rgba {
     gpui::rgb(CURRENT[color.0].load(Ordering::Relaxed))
+}
+
+/// The colours in force.
+pub fn current() -> Palette {
+    std::array::from_fn(|index| CURRENT[index].load(Ordering::Relaxed))
+}
+
+/// A length on something that can be zoomed. It is not rounded, so that things
+/// keep their distances on the way.
+pub fn zoomed(length: f32, zoom: f32) -> Pixels {
+    px(length * zoom * fonts().ui_size / DEFAULT_UI_SIZE)
 }
 
 /// A length in the interface, which grows and shrinks with its font.
@@ -137,6 +156,9 @@ pub fn token(token: Token) -> Rgba {
         Token::Keyword => KEYWORD,
         Token::Type => TYPE,
         Token::Literal => LITERAL,
+        Token::Comment => COMMENT,
+        Token::Number => NUMBER,
+        Token::Function => FUNCTION,
     })
 }
 
@@ -144,6 +166,8 @@ pub fn token(token: Token) -> Rgba {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub dark: bool,
+    /// The colours of a theme from a file.
+    pub theme: Option<Palette>,
     /// Colours that replace those of the theme, by position in [`COLORS`].
     pub colors: Vec<(usize, u32)>,
     pub ui_font: String,
@@ -153,9 +177,9 @@ pub struct Look {
 }
 
 pub fn apply(look: &Look, cx: &mut App) {
-    for (current, (_, dark, light)) in CURRENT.iter().zip(COLORS) {
-        let color = if look.dark { dark } else { light };
-        current.store(*color, Ordering::Relaxed);
+    let own = COLORS.map(|(_, dark, light)| if look.dark { dark } else { light });
+    for (current, color) in CURRENT.iter().zip(look.theme.unwrap_or(own)) {
+        current.store(color, Ordering::Relaxed);
     }
     for &(index, color) in &look.colors {
         CURRENT[index].store(color, Ordering::Relaxed);
@@ -192,6 +216,16 @@ pub fn apply(look: &Look, cx: &mut App) {
         theme.caret = color(TEXT);
         theme.selection = color(SELECTED);
         theme.muted = color(CHROME);
+        theme.input = color(CONTROL_LINE);
+        theme.ring = color(ACCENT);
+        theme.secondary = color(CHROME);
+        theme.secondary_hover = color(HOVERED);
+        theme.secondary_active = color(PRESSED);
+        theme.secondary_foreground = color(TEXT);
+        theme.button_foreground = color(TEXT);
+        theme.button_secondary_foreground = color(TEXT);
+        theme.scrollbar_thumb = color(CONTROL_LINE);
+        theme.scrollbar_thumb_hover = color(LINE_NUMBER);
         theme.link = color(LINK);
         theme.link_hover = color(LINK);
         theme.table = color(EDITOR);
@@ -199,6 +233,26 @@ pub fn apply(look: &Look, cx: &mut App) {
         theme.table_hover = color(PANEL);
         theme.table_head = color(CHROME);
         theme.table_head_foreground = color(TEXT);
+        // Code in answers looks like code in files.
+        let style = |color: Color| {
+            let value = CURRENT[color.0].load(Ordering::Relaxed);
+            serde_json::json!({ "color": format!("#{value:06x}") })
+        };
+        let syntax = serde_json::json!({
+            "keyword": style(KEYWORD),
+            "boolean": style(KEYWORD),
+            "type": style(TYPE),
+            "string": style(LITERAL),
+            "comment": style(COMMENT),
+            "comment_doc": style(COMMENT),
+            "number": style(NUMBER),
+            "function": style(FUNCTION),
+        });
+        if let Ok(syntax) = serde_json::from_value(syntax) {
+            let mut highlight = (*theme.highlight_theme).clone();
+            highlight.style.syntax = syntax;
+            theme.highlight_theme = highlight.into();
+        }
     });
 }
 

@@ -7,11 +7,11 @@ use crate::project::{ChangedFile, CommitChanges, Whole, short};
 use crate::reviewed::Fingerprint;
 use crate::theme::{self, rgb, ui};
 use crate::window::{
-    VersoWindow, command_button, ellipsis, list_row, muted, segment, segments, warn,
+    VersoWindow, command_button, ellipsis, icon, list_row, muted, segment, segments, warn,
 };
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, MouseButton, SharedString, Subscription, Window,
-    div, prelude::*, svg,
+    div, prelude::*,
 };
 use gpui_component::input::{Enter, Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
@@ -584,16 +584,12 @@ impl VersoWindow {
 }
 
 fn bubble(sent: bool) -> gpui::Svg {
-    let icon = match sent {
-        true => "icons/message-square-check.svg",
-        false => "icons/message-square.svg",
+    let name = match sent {
+        true => "message-square-check",
+        false => "message-square",
     };
     let color = if sent { theme::MUTED } else { theme::ACCENT };
-    svg()
-        .path(icon)
-        .size(ui(14.))
-        .flex_none()
-        .text_color(rgb(color))
+    icon(name, 14., color)
 }
 
 /// A comment below its line. A click opens it.

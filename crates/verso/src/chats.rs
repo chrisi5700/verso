@@ -497,7 +497,7 @@ impl VersoWindow {
                 .text_color(rgb(theme::AGENT));
             let can_close = self.chats.len() > 1 || !pane.talk.is_blank();
             let close = can_close.then(|| {
-                close_button("\u{d7}").on_click(cx.listener(
+                close_button(index == self.chats.current, false).on_click(cx.listener(
                     move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.close_chat(index, window, cx);

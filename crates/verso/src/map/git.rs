@@ -143,6 +143,7 @@ impl MapView {
                             text: text.into(),
                             failed: false,
                             undo,
+                            leaving: None,
                         });
                     }
                     Err(why) => {

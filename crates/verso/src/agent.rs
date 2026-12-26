@@ -9,7 +9,7 @@ use crate::markdown;
 use crate::rendered::follow_link;
 use crate::settings;
 use crate::theme::{self, rgb, ui};
-use crate::window::{count, ellipsis, hint, muted, segment};
+use crate::window::{count, ellipsis, fold_icon, hint, icon, muted, segment};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -21,7 +21,7 @@ use gpui_component::input::{Enter, InputEvent, Paste, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use verso_agent::{
     Ask, Conversation, Entry, Event, Item, Launch, Question, Queued, Reply, Session, Tool,
@@ -34,6 +34,15 @@ const MAX_BATCH: usize = 512;
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// Items above and below the visible ones that are kept laid out.
 const OVERDRAW: f32 = 600.;
+/// Lines longer than this are hard to follow, however wide the window is.
+const COLUMN: f32 = 860.;
+const LINE: f32 = 22.;
+/// The icon of a step and the space after it. What belongs to the step lines
+/// up with its name.
+const STEP_ICON: f32 = 14.;
+const STEP_GAP: f32 = 8.;
+/// The row under the mouse shows what can be done with its step.
+const STEP: &str = "step-row";
 
 pub(crate) struct AgentPane {
     pub(crate) root: PathBuf,
@@ -646,17 +655,18 @@ impl AgentPane {
         let Some(item) = self.talk.items().get(index) else {
             return div().into_any_element();
         };
-        let row = div().w_full().px_4().py(ui(5.));
-        match item {
+        let above = index
+            .checked_sub(1)
+            .and_then(|above| self.talk.items().get(above));
+        let row = div().w_full();
+        let item = match item {
             Item::User(text) => row
                 .child(
                     div()
                         .px_3()
-                        .py_2()
-                        .rounded(px(6.))
+                        .py(ui(10.))
+                        .rounded(px(8.))
                         .bg(rgb(theme::CHROME))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER))
                         .child(selectable(("user-text", index), text.clone()))
                         .children(self.sent_images(index, text)),
                 )
@@ -675,6 +685,7 @@ impl AgentPane {
             }
             Item::Tool(tool) => self.tool(index, tool, window, cx),
             Item::Note(text) => row
+                .text_size(ui(12.5))
                 .text_color(rgb(theme::MUTED))
                 .child(SharedString::from(text.clone()))
                 .into_any_element(),
@@ -687,7 +698,10 @@ impl AgentPane {
                         .child(SharedString::from(text.clone())),
                 )
                 .into_any_element(),
-        }
+        };
+        column(item)
+            .pt(ui(space_above(above, &self.talk.items()[index])))
+            .into_any_element()
     }
 
     /// Draws a step again, which may be higher now.
@@ -709,6 +723,8 @@ impl AgentPane {
             !entry.runs && Some(step.session) == self.session() && step.id == tool.id
         };
         let waits = self.waits && builds::queue(cx).entries().iter().any(waits);
+        let runs = tool.state == ToolState::Running && !waits;
+        let failed = tool.state == ToolState::Failed;
         let state = match tool.state {
             ToolState::Running if waits => Some(("waiting", theme::MUTED)),
             ToolState::Running => Some(("running", theme::MUTED)),
@@ -716,35 +732,65 @@ impl AgentPane {
             ToolState::Failed => Some(("failed", theme::REMOVED)),
             ToolState::Stopped => Some(("stopped", theme::MUTED)),
         };
-        let line = div()
-            .id(("step", index))
-            .px_2()
-            .h(ui(26.))
-            .flex()
-            .items_center()
-            .gap_2()
-            .rounded(px(4.))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::HOVERED)))
-            .child(muted(if open { "\u{25be}" } else { "\u{25b8}" }))
-            .child(
-                div()
-                    .flex_none()
-                    .child(SharedString::from(tool.name.clone())),
-            )
-            .child(
-                ellipsis(tool.summary.clone())
-                    .font_family(theme::code_font())
-                    .text_size(ui(12.))
-                    .text_color(rgb(theme::MUTED)),
-            )
-            .children(state.map(|(label, colour)| muted(label).text_color(rgb(colour))))
-            .children(tool.path.clone().map(|path| {
-                segment("Open", false).on_click(cx.listener(move |_, _, _, cx| {
+        let sign = match tool.state {
+            _ if runs => theme::ACCENT,
+            _ if failed => theme::REMOVED,
+            _ => theme::LINE_NUMBER,
+        };
+        let to_file = tool.path.clone().map(|path| {
+            div()
+                .id("open")
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .hover(|style| style.bg(rgb(theme::PRESSED)))
+                .opacity(0.)
+                .group_hover(STEP, |style| style.opacity(1.))
+                .child(icon("square-arrow-out-up-right", 13., theme::TEXT))
+                .tooltip(|window, cx| Tooltip::new("Open the file").build(window, cx))
+                .on_click(cx.listener(move |_, _, _, cx| {
                     cx.stop_propagation();
                     cx.emit(AgentEvent::Open(path.clone()));
                 }))
-            }))
+        });
+        let line = div()
+            .id(("step", index))
+            .group(STEP)
+            // Its icon, not its background, lines up with the text around it.
+            .mx(ui(-8.))
+            .px(ui(8.))
+            .h(ui(26.))
+            .flex()
+            .items_center()
+            .gap(ui(STEP_GAP))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_size(ui(12.5))
+            .hover(|style| style.bg(rgb(theme::HOVERED)))
+            .child(icon(step_icon(&tool.name), STEP_ICON, sign))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if runs || open {
+                        theme::TEXT
+                    } else {
+                        theme::MUTED
+                    }))
+                    .child(step_name(&tool.name)),
+            )
+            .child(
+                ellipsis(without_folder(&tool.summary, &self.root).to_owned())
+                    .font_family(theme::code_font())
+                    .text_size(ui(12.))
+                    .text_color(rgb(theme::LINE_NUMBER)),
+            )
+            .children(state.map(|(label, colour)| muted(label).text_color(rgb(colour))))
+            // Kept free in every row, so that the states line up.
+            .child(div().size(ui(20.)).flex_none().children(to_file))
+            .child(fold_icon(open))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.unfolded.remove(&index) {
                     this.unfolded.insert(index);
@@ -761,14 +807,18 @@ impl AgentPane {
                 div().relative().child(detail).children(button)
             });
             div()
+                .pl(ui(STEP_ICON + STEP_GAP))
+                .pt_1()
+                .pb_2()
                 .children(detail)
                 .children(self.explanation(index, tool))
-                .children(part(1, &tool.output))
+                .children(
+                    part(1, &tool.output)
+                        .map(|output| div().text_color(rgb(theme::MUTED)).child(output)),
+                )
         });
         div()
             .w_full()
-            .px_2()
-            .py(px(1.))
             .child(line)
             .children(details)
             .into_any_element()
@@ -842,10 +892,10 @@ impl AgentPane {
             .map(|(row, (label, about))| {
                 let on = chosen.is_some_and(|chosen| chosen.contains(label));
                 let mark = match (several, on) {
-                    (true, true) => "\u{2611}",
-                    (true, false) => "\u{2610}",
-                    (false, true) => "\u{25c9}",
-                    (false, false) => "\u{25cb}",
+                    (true, true) => "square-check",
+                    (true, false) => "square",
+                    (false, true) => "circle-dot",
+                    (false, false) => "circle",
                 };
                 let option = label.clone();
                 div()
@@ -857,7 +907,14 @@ impl AgentPane {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::HOVERED)))
-                    .child(muted(mark))
+                    .child(
+                        // As high as the first line of the text beside it.
+                        div().h(ui(LINE)).flex().items_center().child(icon(
+                            mark,
+                            15.,
+                            if on { theme::ACCENT } else { theme::MUTED },
+                        )),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1009,6 +1066,67 @@ pub(crate) fn framed(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::
         .border_color(rgb(theme::CONTROL_LINE))
 }
 
+/// Keeps a row to a width that is good to read, in the middle of the pane.
+fn column(row: impl IntoElement) -> gpui::Div {
+    div()
+        .w_full()
+        .px_4()
+        .flex()
+        .justify_center()
+        .child(div().w_full().min_w_0().max_w(ui(COLUMN)).child(row))
+}
+
+/// The space above an item. What belongs together is close together, and every
+/// message of the reader begins something new.
+fn space_above(above: Option<&Item>, item: &Item) -> f32 {
+    match (above, item) {
+        (None, _) => 4.,
+        (Some(Item::Tool(_)), Item::Tool(_)) => 0.,
+        (_, Item::User(_)) => 28.,
+        (Some(Item::User(_)), _) => 14.,
+        _ => 10.,
+    }
+}
+
+fn step_icon(tool: &str) -> &'static str {
+    match tool {
+        "Bash" | "BashOutput" | "KillShell" => "terminal",
+        "Read" => "file-text",
+        "Edit" | "MultiEdit" | "Write" => "file-pen",
+        "NotebookEdit" => "notebook-pen",
+        "Grep" | "Glob" | "ToolSearch" => "search",
+        "WebSearch" | "WebFetch" => "globe",
+        "Agent" | "Task" => "bot",
+        "Skill" => "book-open",
+        "TodoWrite" => "list-todo",
+        _ => "wrench",
+    }
+}
+
+/// Tools of other programs are called `mcp__program__what_it_does`.
+fn step_name(tool: &str) -> SharedString {
+    match tool
+        .strip_prefix("mcp__")
+        .and_then(|tool| tool.split_once("__"))
+    {
+        Some((_, what)) => what.replace('_', " ").into(),
+        None => tool.to_owned().into(),
+    }
+}
+
+/// Leaves out that a command first goes to the folder the chat is about, as
+/// many do. What they are for would often be cut off.
+fn without_folder<'a>(summary: &'a str, root: &Path) -> &'a str {
+    let rest = summary.strip_prefix("cd ");
+    let rest = rest.and_then(|rest| rest.strip_prefix(&*root.to_string_lossy()));
+    let rest = rest.map(|rest| rest.trim_start_matches('/').trim_start());
+    let rest = rest.and_then(|rest| rest.strip_prefix("&&").or(rest.strip_prefix(';')));
+    match rest.map(str::trim_start) {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => summary,
+    }
+}
+
 /// Plain text to select with the mouse, together with the answers around it.
 fn selectable(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
     SelectableText::new(id, text)
@@ -1019,15 +1137,18 @@ fn selectable(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement 
 fn preformatted(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
     div()
         .id(id)
-        .mx_2()
         .my_1()
-        .p_2()
+        .px_3()
+        .py_2()
         .max_h(ui(260.))
         .overflow_y_scroll()
-        .rounded(px(4.))
-        .bg(rgb(theme::CHROME))
+        .rounded(px(6.))
+        .bg(rgb(theme::PANEL))
+        .border_1()
+        .border_color(rgb(theme::ROW_LINE))
         .font_family(theme::code_font())
         .text_size(ui(12.))
+        .line_height(ui(18.))
         .child(selectable("text", text))
 }
 
@@ -1053,7 +1174,7 @@ impl Render for AgentPane {
             let items = list(self.list.clone(), cx.processor(Self::item)).size_full();
             div()
                 .size_full()
-                .py_2()
+                .py_3()
                 .child(items)
                 .vertical_scrollbar(&self.list)
                 .into_any_element()
@@ -1077,12 +1198,9 @@ impl Render for AgentPane {
                 .text_color(rgb(theme::MUTED))
         });
         let message = div()
-            .p_3()
             .flex()
             .flex_col()
             .gap_2()
-            .border_t_1()
-            .border_color(rgb(theme::BORDER))
             .children(self.side(cx))
             .children(self.turn_in_queue(cx))
             .children(state)
@@ -1098,6 +1216,10 @@ impl Render for AgentPane {
                     .children(stop)
                     .child(send),
             );
+        let message = column(message)
+            .py_3()
+            .border_t_1()
+            .border_color(rgb(theme::BORDER));
         let composer = div()
             .flex_none()
             // The message reports this key and passes it on. Unclaimed, it
@@ -1121,7 +1243,7 @@ impl Render for AgentPane {
             .flex()
             .flex_col()
             .text_size(ui(14.))
-            .line_height(ui(21.))
+            .line_height(ui(LINE))
             .child(div().flex_1().min_h_0().relative().child(conversation))
             .children(ask)
             .children(self.queue(cx))
@@ -1266,7 +1388,8 @@ mod tests {
         cx.simulate_mouse_down(from + gpui::point(px(5.), px(5.)), left, none);
         settle(cx);
         // Beginning beside the text is fine if the way leads over it.
-        for at in [from + gpui::point(px(60.), px(22.)), to] {
+        let middle = gpui::point(px(120.), px(26.));
+        for at in [from + middle, to] {
             cx.simulate_mouse_move(at, left, none);
             settle(cx);
         }
@@ -1276,6 +1399,24 @@ mod tests {
         let copied = copied.unwrap_or_default();
         let lines: Vec<_> = copied.lines().filter(|line| !line.is_empty()).collect();
         assert_eq!(lines, ["question", "first part", "second part"]);
+    }
+
+    #[test]
+    fn steps_say_what_they_are_for() {
+        let short = |summary| without_folder(summary, Path::new("/code/a"));
+        assert_eq!(short("cd /code/a && cargo test"), "cargo test");
+        assert_eq!(short("cd /code/a; ls"), "ls");
+        assert_eq!(short("cd /code/a/ && ls"), "ls");
+        for whole in [
+            "cd /code/ab && ls",
+            "cd /code/a/b && ls",
+            "cd /code/a",
+            "ls",
+        ] {
+            assert_eq!(short(whole), whole);
+        }
+        assert_eq!(step_name("mcp__docs__read_file"), "read file");
+        assert_eq!(step_name("Bash"), "Bash");
     }
 
     #[test]

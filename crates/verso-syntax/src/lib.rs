@@ -13,8 +13,12 @@ use tree_sitter::{Node, Parser};
 pub enum Token {
     Keyword,
     Type,
-    /// A string, character or comment.
+    /// A string or character.
     Literal,
+    Comment,
+    Number,
+    /// The name of a function or macro, where it is defined or called.
+    Function,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +83,9 @@ impl Language {
 
         let mut syntax = Syntax::default();
         let mut cursor = tree.walk();
+        // The nodes around the current one. Asking a node for its parent
+        // searches from the root each time.
+        let mut around: Vec<(&str, Option<&str>)> = Vec::new();
         loop {
             let node = cursor.node();
             if let Some(name) = self.function_name(node, text) {
@@ -87,18 +94,24 @@ impl Language {
                     bytes: node.byte_range(),
                 });
             }
-            let token = token(node);
+            let token = token(node).or_else(|| {
+                let is_name = matches!(node.kind(), "identifier" | "field_identifier");
+                (is_name && names_function(cursor.field_name(), &around)).then_some(Token::Function)
+            });
             if let Some(token) = token {
                 syntax.tokens.push((node.byte_range(), token));
             }
             // A classified node is coloured as a whole.
+            let place = (node.kind(), cursor.field_name());
             if token.is_none() && cursor.goto_first_child() {
+                around.push(place);
                 continue;
             }
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
                     return syntax;
                 }
+                around.pop();
             }
         }
     }
@@ -144,11 +157,35 @@ fn cpp_name(function: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+/// Whether a name in this field is that of a function or macro. `around` are the
+/// kinds and fields of the nodes it is in, the innermost last.
+fn names_function<'a>(mut field: Option<&'a str>, around: &[(&str, Option<&'a str>)]) -> bool {
+    for &(kind, own) in around.iter().rev() {
+        match (kind, field) {
+            ("function_item" | "function_signature_item", Some("name"))
+            | ("macro_definition", Some("name"))
+            | ("macro_invocation", Some("macro"))
+            | ("function_declarator", Some("declarator"))
+            | ("call_expression", Some("function")) => return true,
+            // The last part of a longer name, such as `b` in `a::b` or `a.b`.
+            ("scoped_identifier" | "qualified_identifier" | "template_function", Some("name"))
+            | ("template_method", Some("name"))
+            | ("field_expression", Some("field"))
+            | ("generic_function", Some("function")) => field = own,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn token(node: Node<'_>) -> Option<Token> {
     let kind = node.kind();
     match kind {
-        "line_comment" | "block_comment" | "comment" | "string_literal" | "raw_string_literal"
-        | "char_literal" | "system_lib_string" => Some(Token::Literal),
+        "line_comment" | "block_comment" | "comment" => Some(Token::Comment),
+        "string_literal" | "raw_string_literal" | "char_literal" | "system_lib_string" => {
+            Some(Token::Literal)
+        }
+        "integer_literal" | "float_literal" | "number_literal" => Some(Token::Number),
         "type_identifier" | "namespace_identifier" => Some(Token::Type),
         "primitive_type" | "boolean_literal" | "self" | "super" | "crate" | "this" | "auto"
         | "true" | "false" | "mutable_specifier" => Some(Token::Keyword),
@@ -216,7 +253,7 @@ mod tests {
                 ("let", Token::Keyword),
                 ("Foo", Token::Type),
                 ("\"a b\"", Token::Literal),
-                ("// c", Token::Literal)
+                ("// c", Token::Comment)
             ]
         );
         let cpp = tokens(Language::Cpp, "#include <a.h>\nconst Mesh m = nullptr;");
@@ -224,6 +261,23 @@ mod tests {
         assert!(cpp.contains(&("const", Token::Keyword)));
         assert!(cpp.contains(&("Mesh", Token::Type)));
         assert!(cpp.contains(&("nullptr", Token::Keyword)));
+    }
+
+    #[test]
+    fn functions_are_told_from_other_names() {
+        let functions = |language, text| {
+            let tokens = tokens(language, text).into_iter();
+            let names = tokens.filter(|(_, token)| *token == Token::Function);
+            names.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        let rust = "fn a(x: u8) { b(x); c::d(1); x.e.f(); g::<u8>(); h!(y); let i = x.j; }";
+        assert_eq!(
+            functions(Language::Rust, rust),
+            ["a", "b", "d", "f", "g", "h"]
+        );
+        let cpp = "int A::b(int x) { c(x); d.e(); f::g(2); h->i(); int j = d.k; }";
+        assert_eq!(functions(Language::Cpp, cpp), ["b", "c", "e", "g", "i"]);
+        assert!(tokens(Language::Cpp, "int a = 12;").contains(&("12", Token::Number)));
     }
 
     #[test]

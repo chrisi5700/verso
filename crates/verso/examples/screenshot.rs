@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     }
 
-    let steps: [(&str, Command); 12] = [
+    let steps: [(&str, Command); 13] = [
         ("1-start", Command::LayoutCode),
         ("2-next", Command::NextChange),
         ("3-in-place", Command::OldCodeInPlace),
@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("10-map", Command::ShowBranches),
         ("11-go-to-file", Command::GoToFile),
         ("12-commands", Command::SearchCommands),
+        ("13-agent", Command::LayoutBoth),
     ];
     for (name, command) in steps {
         window.update(&mut cx, |view, window, cx| view.run(command, window, cx))?;

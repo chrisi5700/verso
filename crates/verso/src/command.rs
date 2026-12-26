@@ -1,9 +1,9 @@
 //! Every command, defined once. Menus, buttons, hints and the command search
 //! all read from here.
 
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 use gpui::{
-    Action, App, Global, KeyBinding, KeyBindingContextPredicate, OperatingSystem, Unbind, Window,
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem, Unbind,
 };
 use gpui_component::kbd::Kbd;
 use std::sync::LazyLock;
@@ -227,12 +227,16 @@ impl Command {
         text.then_some("Code")
     }
 
-    /// The current shortcut, as shown to the user.
-    pub fn shortcut(self, window: &Window) -> Option<String> {
-        let binding = window.highest_precedence_binding_for_action(&Run(self))?;
-        let keys = binding.keystrokes().iter();
-        let keys: Vec<_> = keys.map(|key| Kbd::format(key.inner())).collect();
-        Some(keys.join(" "))
+    /// The current shortcut, as shown to the user. It comes from the settings
+    /// and not from the window, which knows only those that work where the
+    /// focus is.
+    pub fn shortcut(self, cx: &App) -> Option<String> {
+        let keys = settings::get(cx).shortcut(self)?;
+        let keys = keys.split_whitespace().map(|key| {
+            let key = Keystroke::parse_with_os(key, current_os()).ok()?;
+            Some(Kbd::format(&key))
+        });
+        Some(keys.collect::<Option<Vec<_>>>()?.join(" "))
     }
 }
 

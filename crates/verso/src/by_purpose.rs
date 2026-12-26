@@ -8,7 +8,8 @@ use crate::purpose::{self, Change, Changes, Group, Known, Models, Outcome, Purpo
 use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::window::{
-    Files, VersoWindow, command_icon, count, ellipsis, file_icon, hint, list_row, muted, segment,
+    Files, VersoWindow, command_icon, count, ellipsis, file_icon, fold_icon, hint, list_row, muted,
+    segment,
 };
 use gpui::{
     AnyElement, Context, Entity, KeyDownEvent, MouseButton, SharedString, Stateful, Subscription,
@@ -393,12 +394,8 @@ impl VersoWindow {
                 "Changes that clearly serve none of the purposes above".into(),
             ),
         };
-        let arrow = match view.closed.contains(&group) {
-            true => "\u{25b8}",
-            false => "\u{25be}",
-        };
         let line = list_row(("purpose", row), false)
-            .child(muted(arrow).w(ui(10.)))
+            .child(fold_icon(!view.closed.contains(&group)))
             .child(ellipsis(name).font_weight(gpui::FontWeight::SEMIBOLD))
             .child(muted(changes.to_string()))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -529,10 +526,9 @@ impl VersoWindow {
                     .id(("open", row))
                     .w(ui(14.))
                     .flex_none()
-                    .text_color(rgb(theme::MUTED))
                     .when(several, |arrow| {
                         arrow
-                            .child(if open { "\u{25be}" } else { "\u{25b8}" })
+                            .child(fold_icon(open))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 let opened = &mut this.by_purpose.opened;
