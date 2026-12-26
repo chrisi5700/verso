@@ -458,8 +458,8 @@ impl Render for ModelSettings {
                 .text_color(rgb(theme::REMOVED))
                 .child(text)
         };
-        let note = "Nothing uses these yet. Features to come, such as questions about code, will \
-                    call models through OpenRouter. The agent has its own connection, which \
+        let note = "Nothing uses these yet. Features to come, such as sorting changes by purpose, \
+                    will call models through OpenRouter. The agent has its own connection, which \
                     nothing here affects.";
         div()
             .child(heading("Models"))

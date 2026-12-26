@@ -35,10 +35,16 @@ As a reviewer, I want to find the core implementation and follow its consequence
 - Provide logical and file-tree views over the same change set. Show the total file count and counts for collapsed groups. Every original hunk remains reachable in raw view.
 - Group translations, tests and generated files using editable path rules. Match Qt translations by project path, e.g. `languages/df_*.ts`. Never classify all `.ts` files as translations.
 - Classify individual changes within files. Pair matching C++ declarations and definitions. Show repeated signature edits once with both locations accessible. Surface header-only differences such as default arguments, qualifiers, access changes, member layout and inline logic.
+- Offer a view by purpose, as in “tabs for chats” or “store the key”, for change sets that serve several. A model that writes proposes a few categories, each with a name and one sentence, from the text of the chats open in this workspace and a list of the changes. A model that decides then puts every change into one of them.
+  - Take what the user and the agents wrote, not the output of tools. Include changes no chat mentions, such as the user's own edits.
+  - Put a change without a clear answer into Unsorted instead of guessing. A change appears once, and the counts add up to the whole change set.
+  - Keep categories stable. New changes are sorted into the existing ones, and new categories are proposed only on request. The user can rename and merge them and move changes, and sorting again keeps those decisions.
+  - Categories only arrange. They never hide a change or mark it reviewed.
+  - Chats quote code, so this needs the same permission as sending code. Without it, or without a model, the list and file tree remain.
 - Offer an ordered path from a changed signature to updated calls, new member uses, declarations and initialization. Label compiler-resolved relationships separately from inferred reasons. Support cycles, multiple parents and unlinked changes. Count each change once.
 - Allow users to suppress one change, equivalent transformations, associated declaration updates or a symbol until it changes again. Preview the affected count, allow undo and provide Show all. Suppression never marks code reviewed.
 
-**Acceptance.** In the mesh fixture, reach both core functions without opening any of the seven translation files. Expanding everything accounts for all 24 files. A new member in a header remains visible when a redundant declaration is folded.
+**Acceptance.** In the mesh fixture, reach both core functions without opening any of the seven translation files. With two unrelated changes made in two chats, the view by purpose separates them, and an edit made by hand is in a fitting category or in Unsorted. Expanding everything accounts for all 24 files. A new member in a header remains visible when a redundant declaration is folded.
 
 ### US02 · Read a diff at normal font size
 
@@ -62,15 +68,19 @@ As a reviewer, I want to recognize existing code after moves, wrapping and extra
 
 **Acceptance.** In the mass fixture, the reviewer sees the new combined calculation, the guard around the old individual path and the change in where parts come from. Extracting a row-building lambda exposes changed captures and arguments even when its body matches.
 
-### US04 · Ask questions about the code in view
+### US04 · Ask on the side with everything the agent knows
 
-As a reviewer, I want to ask “Why are we passing parts directly now?” without assembling context or interrupting the main agent.
+As a developer, I want to ask something for my own understanding, such as “How do these two APIs differ for what we are building?”, and get an answer from an agent that knows our work, without the question ending up in the main conversation.
 
-- Capture the active side, revision, selection, symbol, surrounding function and before/after change at send time. Retrieve relevant callers, callees, issue text and recent review context within a budget. Keep this question separate from the implementation conversation.
-- Provide an inspector for attached inputs, source locations, revision freshness and estimated usage. Distinguish IDE-provided inputs from provider-reported information. Label unavailable context.
-- Test short prose, linked excerpts, a relationship view and direct navigation using the same questions. Ground factual answers in clickable source ranges. State when the reason is inferred or evidence is missing.
+- Fork the open chat. The fork starts with everything the main agent has read and said so far, uses the same model and opens in its own tab, marked as a side chat of the original. An agent that starts from nothing remains a separate action.
+- Nothing said in the fork reaches the main chat unless the user sends it there. The main agent keeps working and its context does not grow.
+- A fork is for talking and reading. It shares the working folder with the main agent, so it does not edit files or run commands that change them. Offer to turn it into an ordinary chat instead of quietly allowing it.
+- Attach the code in view, with its file, lines and side of the comparison, when the user asks about it. Fix it at the moment of sending, so that navigating away does not change what the question is about.
+- While the main agent is in the middle of a turn, say from which point the fork knows the conversation. Later work is not in it.
+- Show what the fork has used. It carries the whole conversation, so its first answer can cost more than that of an empty chat.
+- Closing a side chat is one action and leaves the main chat where it was.
 
-**Acceptance.** The answer links to the caller collecting parts across bodies. Navigating away while it streams does not silently change the question's target.
+**Acceptance.** In a chat that has settled on a library, ask on the side why the alternative was rejected. The answer refers to reasons given only in the main chat. Afterwards the main chat has no new messages, its context is the same size, and no file has changed.
 
 ### US05 · Find and reference symbols
 
@@ -126,6 +136,7 @@ As a developer, I want to know whether an opaque shell invocation edits code, bu
 
 As a developer, I want a temporary conversation with the parent context up to a chosen message.
 
+- Build on the side chats of US04, and add starting from an earlier message instead of the latest.
 - Default to discussion in the existing workspace without creating a branch. Preserve model and inherited context where supported. Explicitly label a context reconstructed from visible messages and disclose any truncation or model change.
 - Keep later turns independent. Let the user send selected findings back, return to the parent in one action, dismiss the tangent or retain it. Keep dismissed tangents out of the active list.
 - A discussion fork must not silently edit the parent workspace. Offer a conversation-only mode where supported, or require an isolated workspace before enabling experimental execution.
@@ -241,7 +252,7 @@ Keep the first version in one application with testable modules. Only the machin
 | Review | Comparison, marks, anchors, filters, feedback and navigation | Full current source on an ambiguous match |
 | Agent adapter | Session lifecycle, provider events, message queue, capabilities and attachments | Terminal with unavailable integrations clearly marked |
 | Execution | Admission, job state, process trees, output streams and artifacts | Observe only when launch control is unavailable |
-| Semantic services | Optional ranking, relevance, command interpretation and contextual questions | Deterministic results and explicit unknowns |
+| Semantic services | Optional ranking, relevance, change categories and command interpretation | Deterministic results and explicit unknowns |
 
 For C++, begin with syntax ranges and add compiler-resolved references using the project's build configuration. Keep indexes separate by worktree, revision and compilation settings. Record unresolved macros, overloads and configurations. Do not equate name matching with a resolved call. Use known agent interfaces and provider-managed authentication. Test one adapter first, then evaluate Codex, Claude Code and Gemini CLI against the same capability suite. Provider terms and deployment eligibility need verification before distribution.
 
@@ -266,7 +277,7 @@ A raw hunk may span several symbols. A symbol may span multiple files. Use many-
 
 Treat Jev as a candidate for bounded classification and ranking. Keep the model replaceable. Retrieve candidate relationships locally before asking about relevance. Use a generative model for explanations when text generation is needed.
 
-- Start with change relevance, context selection and shell classification. Evaluate optional continuous review against issue requirements later. Avoid an autonomous supervision or enforcement layer.
+- Start with sorting changes by purpose (US01), then change relevance and shell classification. Questions go to a fork of the agent (US04), which already has the context. Evaluate optional continuous review against issue requirements later. Avoid an autonomous supervision or enforcement layer.
 - Key cached results by input content, relevant context, model and prompt/schema version. Debounce edits, cancel obsolete requests and validate returned IDs. A model may rank a source reference only if the IDE can resolve it.
 - Track latency, actual billed usage, unnecessary folds, missed significant changes and heavyweight jobs incorrectly labeled light. Compare against deterministic rules on F1–F6. Treat earlier cost estimates as hypotheses.
 - Permit local-only operation. Before enabling external analysis for company code, determine which source, command and log data may be transmitted. Exclude credentials and avoid forwarding raw environment dumps.
@@ -274,7 +285,7 @@ Treat Jev as a candidate for bounded classification and ranking. Keep the model 
 ## 7. Release sequence and open experiments
 
 1. **Review loop.** Ship the end-to-end pass in section 2 with US01–02 basics, US05 file and symbol search, US06–07, US13–15, review checkpoints and batched feedback. Use one workspace and one provider.
-2. **Understanding and execution.** Add US03–04, US08–09 and US12. Validate old-revision navigation, logical ordering, hidden subprocess handling and resource controls.
+2. **Understanding and execution.** Add side chats (US04), changes by purpose (US01), US03, US08–09 and US12. Validate old-revision navigation, logical ordering, hidden subprocess handling and resource controls.
 3. **Parallel work.** Add US10–11, stacked PR support and counterfactual review. Require working queue coverage for managed parallel build tests.
 4. **Refinement.** Complete semantic zoom, artifact browsing, build estimates, benchmark integration and additional providers.
 

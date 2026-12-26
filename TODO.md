@@ -74,11 +74,16 @@ Everything below hangs off this, so it comes first.
 - [x] Select text across messages with the mouse.
 - [x] Pictures in messages, pasted or dropped, shown small above the text.
 - [x] Several chats at once, each in a tab apart from the files.
+- [ ] Ctrl+S in the message box puts the text aside as a draft, and Ctrl+S
+      again brings it back, as in Claude Code's terminal interface. Elsewhere
+      Ctrl+S still saves.
 - [ ] Show the pictures of chats that are returned to. Only their names are
       shown so far.
 - [ ] Comments on changes, sent together (US15).
 - [ ] What changed since the last message or review.
-- [ ] Side questions that do not interrupt the agent (US04).
+- [ ] Side chats: fork the open chat to ask something without adding to it
+      (US04). Find out what a fork knows while a turn is running, and how to
+      keep it from editing.
 - [ ] What helper agents are doing (US08). Their steps are left out for now.
 - [ ] A second agent, such as Codex.
 
@@ -91,7 +96,8 @@ OpenRouter. Everything must also work without a model.
       and one that decides, and which projects' code may be sent.
 - [ ] The calls themselves: write text, and decide between given answers.
 - [ ] Show what they cost.
-- [ ] Questions about the code in view (US04).
+- [ ] Changes by purpose: one model proposes categories from the open chats,
+      the other sorts the changes into them (US01).
 - [ ] Rank changes by relevance and role (US01).
 
 ## Checks still to do
