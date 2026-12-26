@@ -47,7 +47,7 @@ use verso_git::Repository;
 pub(crate) const REFRESH: Duration = Duration::from_secs(2);
 
 /// The same when the system reports changes, in case it missed one.
-const RARE_REFRESH: Duration = Duration::from_secs(30);
+const RARE_REFRESH: Duration = Duration::from_secs(10);
 
 /// Several files are often written together.
 const GATHER: Duration = Duration::from_millis(100);

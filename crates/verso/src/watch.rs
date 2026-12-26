@@ -50,6 +50,12 @@ impl Watch {
         } else {
             watch.watcher.watch(root, RecursiveMode::Recursive)?;
         }
+        // A linked worktree keeps its index and HEAD in the repository's own
+        // folder, and shares the branches there.
+        if let Some((own, shared)) = linked_folders(root) {
+            watch.add(own);
+            watch.add(shared.join("refs/heads"));
+        }
         Ok((watch, receiver))
     }
 
@@ -89,6 +95,17 @@ impl Watch {
             }
         }
     }
+}
+
+/// Where Git keeps what belongs to a linked worktree, and what all of them
+/// share. `.git` is a file there that names the first.
+fn linked_folders(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let link = std::fs::read_to_string(root.join(".git")).ok()?;
+    let own = root.join(link.strip_prefix("gitdir:")?.trim());
+    let shared = std::fs::read_to_string(own.join("commondir")).ok()?;
+    let shared = own.join(shared.trim());
+    // Without the dots, so that paths reported there can be read.
+    Some((own.canonicalize().ok()?, shared.canonicalize().ok()?))
 }
 
 /// Git's own working files change even when nothing did, and looking at the
@@ -149,5 +166,31 @@ mod tests {
         quiet();
         std::fs::write(root.join(".git/index.lock"), "x").unwrap();
         assert!(noticed.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn commits_in_a_linked_worktree_are_noticed() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (tree, git) = (root.join("tree"), root.join("main/.git"));
+        let own = git.join("worktrees/tree");
+        for folder in [&tree, &own, &git.join("refs/heads")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let link = format!("gitdir: {}\n", own.display());
+        std::fs::write(tree.join(".git"), link).unwrap();
+        std::fs::write(own.join("commondir"), "../..\n").unwrap();
+        let (_watch, mut receiver) = Watch::new(&tree).unwrap();
+        // Its index and HEAD, and the branches, which all worktrees share.
+        for file in [own.join("index"), git.join("refs/heads/topic")] {
+            std::thread::sleep(Duration::from_millis(150));
+            while receiver.try_recv().is_ok() {}
+            std::fs::write(&file, "x").unwrap();
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            while receiver.try_recv().is_err() {
+                assert!(std::time::Instant::now() < end, "{}", file.display());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
