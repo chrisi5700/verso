@@ -222,12 +222,10 @@ fn trees(files: &[ChangedFile], all: Vec<RepoPath>) -> (Folder, Folder) {
     (changed_tree(files), Folder::new(full))
 }
 
+/// Only what is not yet committed, unless the main branch was asked for.
 fn choose_base(preferred: Option<&Base>, head: Oid, fork: Option<&Oid>) -> (Base, Oid) {
     match (preferred, fork) {
         (Some(Base::MainBranch), Some(fork)) => (Base::MainBranch, fork.clone()),
-        (None | Some(Base::Branch { .. }), Some(fork)) if *fork != head => {
-            (Base::MainBranch, fork.clone())
-        }
         _ => (Base::LastCommit, head),
     }
 }
@@ -377,5 +375,48 @@ impl ChangedFile {
             Some((directory, name)) => (name.to_owned(), directory.to_owned()),
             None => (path, String::new()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_shows_its_commits_only_when_compared_with_main() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(directory.path())
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        let commit = |name: &str| {
+            std::fs::write(directory.path().join(name), name).unwrap();
+            git(&["add", name]);
+            git(&["commit", "-qm", name]);
+        };
+        git(&["init", "-qb", "main"]);
+        commit("first");
+        git(&["switch", "-qc", "topic"]);
+        commit("second");
+        let repository = Repository::discover(directory.path()).unwrap();
+        let read = |base| Snapshot::read(&repository, base).unwrap();
+
+        let snapshot = read(None);
+        assert_eq!(snapshot.base, Base::LastCommit);
+        assert!(snapshot.files.is_empty());
+        let snapshot = read(Some(Base::MainBranch));
+        assert_eq!(snapshot.base, Base::MainBranch);
+        assert_eq!(snapshot.files.len(), 1);
     }
 }
