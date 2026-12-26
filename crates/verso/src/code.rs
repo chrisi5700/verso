@@ -16,6 +16,7 @@ use gpui::{
 };
 use gpui_component::scroll::{ScrollableElement, ScrollbarAxis};
 use gpui_component::tooltip::Tooltip;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -82,12 +83,16 @@ pub(crate) struct Listing {
     /// The row that sets how far the list scrolls sideways.
     widest: usize,
     pub scroll: UniformListScrollHandle,
+    /// How high the rows were when last drawn, which depends on the display.
+    height: Cell<gpui::Pixels>,
 }
 
 pub(crate) struct Columns {
     pub visible: std::ops::Range<usize>,
     /// The width of one column.
     pub width: gpui::Pixels,
+    /// The height of a row.
+    pub height: gpui::Pixels,
 }
 
 impl Default for CodePane {
@@ -138,7 +143,13 @@ impl Listing {
         Columns {
             visible: column(left).saturating_sub(20)..column(right),
             width,
+            height: line_height(window),
         }
+    }
+
+    /// Zero until drawn, when nothing has been scrolled either.
+    fn row_height(&self) -> gpui::Pixels {
+        self.height.get().max(px(1.))
     }
 
     fn reveal(&self, blocks: &[Block], block: usize, lead: usize) {
@@ -154,7 +165,7 @@ impl Listing {
         }
         let row = row_of_block(&self.rows, blocks, block);
         let state = self.scroll.0.borrow();
-        let down = line_height() * row as f32 + state.base_handle.offset().y;
+        let down = self.row_height() * row as f32 + state.base_handle.offset().y;
         let height = state.base_handle.bounds().size.height;
         (down >= px(0.) && down < height).then_some(down)
     }
@@ -170,7 +181,7 @@ impl Listing {
         let mut state = self.scroll.0.borrow_mut();
         state.deferred_scroll_to_item = None;
         let x = state.base_handle.offset().x;
-        let y = (down - line_height() * row as f32).min(px(0.));
+        let y = (down - self.row_height() * row as f32).min(px(0.));
         state.base_handle.set_offset(point(x, y));
     }
 
@@ -178,12 +189,12 @@ impl Listing {
     /// below the top it is.
     fn line_near_top(&self, lead: usize) -> Option<(Side, usize, gpui::Pixels)> {
         let offset = self.scroll.0.borrow().base_handle.offset().y;
-        let top = (-offset / line_height()).max(0.) as usize;
+        let top = (-offset / self.row_height()).max(0.) as usize;
         (top + lead..self.rows.len())
             .chain((0..self.rows.len()).rev())
             .find_map(|index| match self.rows[index] {
                 Row::Line { side, line, .. } => {
-                    Some((side, line, line_height() * index as f32 + offset))
+                    Some((side, line, self.row_height() * index as f32 + offset))
                 }
                 _ => None,
             })
@@ -917,6 +928,8 @@ impl CodePane {
     ) -> gpui::Div {
         let listing = self.pane(pane);
         let columns = listing.visible_columns(window, cx);
+        listing.height.set(columns.height);
+        let height = columns.height;
         let first = listing.rows.first();
         let old = matches!(first, Some(Row::Line { side, .. }) if *side == Side::Before);
         let id = match pane {
@@ -949,7 +962,7 @@ impl CodePane {
             .bg(rgb(if old { theme::OLD_CODE } else { theme::EDITOR }))
             .font_family(theme::code_font())
             .text_size(theme::code_size())
-            .line_height(line_height())
+            .line_height(height)
             .child(list)
             .scrollbar(&listing.scroll, ScrollbarAxis::Both)
     }
@@ -997,7 +1010,7 @@ fn code_row(
     let kind = block.map(|block| document.blocks[block].kind());
     let base = div()
         .id(index)
-        .h(line_height())
+        .h(columns.height)
         .w_full()
         .flex()
         .whitespace_nowrap()
@@ -1159,7 +1172,7 @@ pub(crate) mod tests {
     /// The row at the top of the main listing, and the text of line `down`.
     fn visible(view: &VersoWindow, down: usize) -> String {
         let offset = view.code().main.scroll.0.borrow().base_handle.offset().y;
-        let top = (-offset / line_height()).round() as usize;
+        let top = (-offset / view.code().main.row_height()).round() as usize;
         match view.code().main.rows[top + down] {
             Row::Line { side, line, .. } => {
                 let document = view.code().document().unwrap();

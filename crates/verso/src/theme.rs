@@ -117,8 +117,11 @@ pub fn code_size() -> Pixels {
     px(fonts().code_size)
 }
 
-pub fn line_height() -> Pixels {
-    px((fonts().code_size * 1.5).round())
+/// The height of a line of code, as it is drawn. Heights are whole pixels of
+/// the display, which on a scaled one is not what was asked for, and the
+/// difference adds up over the lines of a file.
+pub fn line_height(window: &Window) -> Pixels {
+    window.pixel_snap(px((fonts().code_size * 1.5).round()))
 }
 
 pub fn block(kind: BlockKind) -> Rgba {

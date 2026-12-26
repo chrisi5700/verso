@@ -272,7 +272,7 @@ impl CodePane {
         let listing = self.pane(pane);
         let handle = listing.scroll.0.borrow().base_handle.clone();
         let from = at - handle.bounds().origin - handle.offset();
-        let row = (from.y / line_height()).max(0.) as usize;
+        let row = (from.y / line_height(window)).max(0.) as usize;
         let row = row.min(listing.rows.len().checked_sub(1)?);
         let is_wanted = |row: &Row| match *row {
             Row::Line { side: of, line, .. } if side.is_none_or(|side| side == of) => {
@@ -363,7 +363,7 @@ impl CodePane {
         let mut state = listing.scroll.0.borrow_mut();
         state.deferred_scroll_to_item = None;
         let (view, offset) = (state.base_handle.bounds().size, state.base_handle.offset());
-        let height = line_height();
+        let height = line_height(window);
         let top = height * row as f32;
         // Shrinks in a pane too low for the margin.
         let margin = (height * margin)
@@ -467,7 +467,9 @@ impl VersoWindow {
             let height = pane.map_or(px(0.), |pane| {
                 pane.scroll.0.borrow().base_handle.bounds().size.height
             });
-            ((height / line_height()) as usize).saturating_sub(2).max(1)
+            ((height / line_height(window)) as usize)
+                .saturating_sub(2)
+                .max(1)
         };
         if what == Do::Escape && self.find.is_some() {
             self.close_find(window, cx);
@@ -745,10 +747,10 @@ impl EntityInputHandler for VersoWindow {
         let row = listing.rows.iter().position(is_line)?;
         let handle = listing.scroll.0.borrow().base_handle.clone();
         let x = text_left() + code.x_of(side, line, at, window);
-        let within = point(x, line_height() * row as f32);
+        let within = point(x, line_height(window) * row as f32);
         Some(Bounds::new(
             handle.bounds().origin + handle.offset() + within,
-            size(px(2.), line_height()),
+            size(px(2.), line_height(window)),
         ))
     }
 
@@ -795,9 +797,44 @@ mod tests {
             let handle = view.code().pane(pane).scroll.0.borrow().base_handle.clone();
             let width = shape("0".into(), window).width();
             let x = text_left() + width * column as f32 + px(1.);
-            let y = line_height() * (row as f32 + 0.5);
+            let y = line_height(window) * (row as f32 + 0.5);
             handle.bounds().origin + handle.offset() + point(x, y)
         })
+    }
+
+    #[gpui::test]
+    fn a_click_far_down_finds_its_line_on_a_scaled_display(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let old: String = (0..400).map(|line| format!("line {line}\n")).collect();
+        let new = old.replace("line 0\n", "first\n");
+        let (view, cx) = open(directory.path(), [&old, &new], cx);
+        // A line of 21 pixels is drawn 31 device pixels high here, not 31.5.
+        cx.update(|window, _| window.set_scale_factor(1.5));
+        settle(cx);
+        view.update(cx, |view, cx| {
+            let pane = view.code().pane(Pane::Main);
+            pane.scroll.scroll_to_item(300, gpui::ScrollStrategy::Top);
+            cx.notify();
+        });
+        settle(cx);
+        let (at, line) = view.read_with(cx, |view, _| {
+            let pane = view.code().pane(Pane::Main);
+            let state = pane.scroll.0.borrow();
+            let handle = &state.base_handle;
+            // As high as the rows are drawn, whatever they were meant to be.
+            let sizes = state.last_item_size.expect("the list has been drawn");
+            let height = sizes.contents.height / pane.rows.len() as f32;
+            let row = 310;
+            let Row::Line { line, .. } = pane.rows[row] else {
+                panic!("row {row} is not a line");
+            };
+            let down = point(text_left() + px(1.), height * (row as f32 + 0.5));
+            (handle.bounds().origin + handle.offset() + down, line)
+        });
+        cx.simulate_click(at, Modifiers::default());
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.code().caret_line(Side::After), line);
+        });
     }
 
     #[gpui::test]
@@ -900,7 +937,7 @@ mod tests {
                 let head = code.selection().unwrap().head;
                 let line = code.caret_line(Side::After);
                 let x = text_left() + code.x_of(Side::After, line, head, window);
-                let y = line_height() * line as f32;
+                let y = line_height(window) * line as f32;
                 let at = point(x, y) + handle.offset();
                 let view = handle.bounds().size;
                 assert!(at.x >= text_left() && at.x < view.width, "{keys}: {at:?}");
