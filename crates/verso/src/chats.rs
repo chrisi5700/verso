@@ -234,6 +234,19 @@ impl Chats {
         self.tabs.iter().map(|tab| tab.pane.read(cx))
     }
 
+    /// Tells all of them which branch is checked out.
+    pub fn on_branch(&self, branch: Option<&str>, cx: &mut App) {
+        for tab in &self.tabs {
+            tab.pane.update(cx, |pane, _| pane.on_branch(branch));
+        }
+    }
+
+    pub fn save(&self, cx: &App) {
+        for pane in self.panes(cx) {
+            pane.save();
+        }
+    }
+
     pub fn are_working(&self, cx: &App) -> bool {
         self.panes(cx).any(AgentPane::is_working)
     }

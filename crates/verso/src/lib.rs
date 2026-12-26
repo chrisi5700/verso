@@ -1,6 +1,7 @@
 //! The Verso application window.
 
 mod agent;
+mod branches;
 mod by_purpose;
 mod chats;
 mod choices;
@@ -12,6 +13,8 @@ mod find;
 mod images;
 mod keyring;
 mod language;
+mod map;
+mod map_layout;
 mod markdown;
 mod math;
 mod model_settings;
@@ -29,9 +32,11 @@ mod theme;
 mod tree;
 mod watch;
 mod window;
+mod workspaces;
 
 pub use command::Command;
 pub use window::VersoWindow;
+pub use workspaces::Workspaces;
 
 use gpui::{
     App, AppContext, AssetSource, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
@@ -58,7 +63,7 @@ pub fn run(repository: Repository) {
                 ..WindowOptions::default()
             };
             cx.open_window(options, |window, cx| {
-                cx.new(|cx| VersoWindow::new(repository, window, cx))
+                cx.new(|cx| Workspaces::new(repository, window, cx))
             })
             .detach();
             cx.on_window_closed(|cx, _| {

@@ -5,7 +5,7 @@ use crate::document::Document;
 use crate::project::ChangedFile;
 use crate::settings;
 use crate::window::{Tab, VersoWindow, warn};
-use gpui::{Context, PromptLevel, Task, Window};
+use gpui::{App, Context, PromptLevel, Task, Window};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -368,6 +368,14 @@ impl VersoWindow {
         .detach();
     }
 
+    /// Whether leaving would lose edits or stop an agent.
+    pub(crate) fn is_occupied(&self, cx: &App) -> Option<&'static str> {
+        match self.chats.are_working(cx) {
+            true => Some("Agent working"),
+            false => (!self.unsaved().is_empty()).then_some("Unsaved edits"),
+        }
+    }
+
     /// Deals with unsaved edits and a working agent, and then goes on unless
     /// the reader wants to stay.
     pub(crate) fn before_leaving(
@@ -396,27 +404,6 @@ impl VersoWindow {
                 }
             })
             .detach();
-        });
-    }
-
-    /// Lets the window close only after unsaved edits were dealt with.
-    pub(crate) fn guard_closing(window: &Window, cx: &mut Context<Self>) {
-        let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            let Some(this) = this.upgrade() else {
-                return true;
-            };
-            let (unsaved, working) = {
-                let this = this.read(cx);
-                (this.unsaved(), this.chats.are_working(cx))
-            };
-            if unsaved.is_empty() && !working {
-                return true;
-            }
-            this.update(cx, |this, cx| {
-                this.before_leaving(window, cx, |_, window, _| window.remove_window());
-            });
-            false
         });
     }
 }

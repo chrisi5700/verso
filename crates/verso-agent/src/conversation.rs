@@ -78,6 +78,8 @@ pub struct Conversation {
     pub side: Option<Side>,
     /// To tell the agent with the next message.
     pub notice: Option<Notice>,
+    /// What was checked out when the agent last worked.
+    branch: Option<String>,
     /// Set if the agent gave it one.
     pub title: Option<String>,
     pub picks: Picks,
@@ -99,6 +101,11 @@ pub struct Conversation {
     /// Where the items of the current turn begin.
     #[serde(skip)]
     turn_start: usize,
+}
+
+/// What the reader sees where the agent is told about another branch.
+pub(crate) fn on_branch(name: &str) -> String {
+    format!("{name} is checked out here now. The agent was told.")
 }
 
 impl Conversation {
@@ -150,8 +157,27 @@ impl Conversation {
         Some(self.begin(text))
     }
 
+    /// Notes what is checked out in the folder now. The agent sees it while it
+    /// works, and is told later if it changes in between.
+    pub fn on_branch(&mut self, branch: Option<&str>) {
+        let Some(branch) = branch else {
+            return;
+        };
+        let known = self.branch.as_deref();
+        if self.is_working() || self.items.is_empty() || known.is_none() {
+            self.branch = Some(branch.to_owned());
+        } else if matches!(self.notice, None | Some(Notice::Branch(_))) {
+            let moved = known != Some(branch);
+            self.notice = moved.then(|| Notice::Branch(branch.to_owned()));
+        }
+    }
+
     fn begin(&mut self, text: String) -> String {
         self.turn_start = self.items.len();
+        if let Some(Notice::Branch(name)) = &self.notice {
+            self.items.push(Item::Note(on_branch(name)));
+            self.branch = Some(name.clone());
+        }
         if self.side.is_some() && self.title.is_none() {
             // How the other conversation began says nothing about this one.
             self.title = text.trim().lines().next().map(String::from);
@@ -535,6 +561,35 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_is_told_once_about_another_branch() {
+        let mut talk = Conversation::default();
+        talk.on_branch(Some("main"));
+        talk.submit("Hello".into());
+        talk.apply(started());
+        // It does this itself.
+        talk.on_branch(Some("feat/one"));
+        talk.apply(Event::Ended {
+            error: None,
+            result: String::new(),
+            cost: None,
+            window: None,
+        });
+        talk.on_branch(Some("feat/one"));
+        assert_eq!(talk.notice, None);
+        talk.on_branch(Some("main"));
+        assert_eq!(talk.notice, Some(Notice::Branch("main".into())));
+        talk.on_branch(Some("feat/one"));
+        assert_eq!(talk.notice, None);
+        talk.on_branch(Some("feat/two"));
+        talk.submit("Go on".into());
+        assert!(
+            matches!(&talk.items()[1..], [Item::Note(note), Item::User(_)] if note.contains("feat/two"))
+        );
+        talk.apply(started());
+        assert_eq!(talk.notice, None);
+    }
+
+    #[test]
     fn a_side_chat_begins_with_what_the_agent_has_finished() {
         let mut talk = Conversation::default();
         talk.submit("Pick a library".into());
@@ -581,13 +636,13 @@ mod tests {
         side.submit("Why not the other?".into());
         side.apply(Event::Exited(Some("No".into())));
         assert_eq!(
-            (side.fork_of.as_deref(), side.notice),
+            (side.fork_of.as_deref(), side.notice.clone()),
             (Some("s"), Some(Notice::Side))
         );
         side.resume();
         side.next(None);
         side.apply(started());
-        assert_eq!((side.fork_of.as_deref(), side.notice), (None, None));
+        assert_eq!((side.fork_of.as_deref(), &side.notice), (None, &None));
         assert_eq!(side.title(), Some("Why not the other?"));
         side.make_ordinary();
         assert_eq!((&side.side, side.notice), (&None, Some(Notice::Ordinary)));

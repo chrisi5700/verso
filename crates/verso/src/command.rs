@@ -91,6 +91,7 @@ commands! {
         SearchCommands "Search commands" "mod-shift-p",
         ShowFiles "Show all files" "mod-shift-e",
         ShowChanges "Show changes" "mod-shift-g",
+        ShowBranches "Show branches and worktrees" "mod-shift-b",
         ToggleSidebar "Show or hide the sidebar" "mod-b",
         ChangesAsList "Show changes as a list",
         ChangesAsTree "Show changes as a tree",

@@ -5,6 +5,7 @@
 //! record per line. None of this is documented, so it is only read, and
 //! whatever looks unfamiliar is passed over.
 
+use crate::conversation::on_branch;
 use crate::{Conversation, Event, Notice, Side, claude, image_names};
 use serde::Deserialize;
 use serde_json::Value;
@@ -277,12 +278,18 @@ pub fn open_chat(chat: &Chat, root: &Path) -> io::Result<Conversation> {
     let mut talk = Conversation::default();
     for record in current(&records, &parents) {
         if let Some(notice) = claude::notice(record) {
-            let (side, note) = match notice {
-                Notice::Side => (Some(Side::default()), "Side chat."),
-                Notice::Ordinary => (None, "This is an ordinary chat from here on."),
+            let note = match notice {
+                Notice::Side => {
+                    talk.side = Some(Side::default());
+                    "Side chat.".into()
+                }
+                Notice::Ordinary => {
+                    talk.side = None;
+                    "This is an ordinary chat from here on.".into()
+                }
+                Notice::Branch(name) => on_branch(&name),
             };
-            talk.side = side;
-            talk.apply(Event::Note(note.into()));
+            talk.apply(Event::Note(note));
         }
         if let Some(text) = said(record) {
             match text.starts_with("[Request interrupted by user") {

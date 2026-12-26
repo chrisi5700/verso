@@ -71,12 +71,14 @@ pub enum Event {
 }
 
 /// Something to tell the agent together with the next message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Notice {
     /// This is a side chat from here on, which only reads.
     Side,
     /// It is one no longer.
     Ordinary,
+    /// Another branch is checked out than when it last worked.
+    Branch(String),
 }
 
 /// What the reader chose. The agent decides about the rest.

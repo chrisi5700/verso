@@ -1,0 +1,441 @@
+//! The worktrees open in one window. Each has its own files, edits and chats,
+//! and goes on working while another one is shown.
+
+use crate::map::{MapEvent, MapView};
+use crate::window::{VersoWindow, WindowEvent, title, warn};
+use gpui::{Context, Entity, SharedString, Subscription, Task, Window, prelude::*};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use verso_core::RepoPath;
+use verso_git::Repository;
+
+/// Language servers take a lot of memory, so those of a worktree that has been
+/// out of view for this long are ended.
+const REST: Duration = Duration::from_secs(10 * 60);
+
+pub struct Workspaces {
+    /// Never empty.
+    open: Vec<Workspace>,
+    current: usize,
+    /// Of the repository they all belong to.
+    map: Entity<MapView>,
+    _map_events: Subscription,
+    going: Task<()>,
+}
+
+struct Workspace {
+    root: PathBuf,
+    view: Entity<VersoWindow>,
+    resting: Task<()>,
+    _events: [Subscription; 2],
+}
+
+/// What to do once no edits or running agents are in the way.
+type Then = Box<dyn FnOnce(&mut Workspaces, &mut Window, &mut Context<Workspaces>)>;
+
+impl Workspaces {
+    pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (map, events) = Self::new_map(&repository, window, cx);
+        let first = Self::workspace(repository, &map, window, cx);
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(this) = this.upgrade() else {
+                return true;
+            };
+            let free = |open: &Workspace| open.view.read(cx).is_occupied(cx).is_none();
+            if this.read(cx).open.iter().all(free) {
+                return true;
+            }
+            this.update(cx, |this, cx| {
+                let close: Then = Box::new(|_, window, _| window.remove_window());
+                this.before_leaving(0, close, window, cx);
+            });
+            false
+        });
+        Self {
+            open: vec![first],
+            current: 0,
+            map,
+            _map_events: events,
+            going: Task::ready(()),
+        }
+    }
+
+    /// The worktree that is shown.
+    pub fn current(&self) -> &Entity<VersoWindow> {
+        &self.open[self.current].view
+    }
+
+    fn new_map(
+        repository: &Repository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<MapView>, Subscription) {
+        let repository = Arc::new(repository.clone());
+        let map = cx.new(|cx| MapView::new(repository, window, cx));
+        let events = cx.subscribe_in(&map, window, |this, _, event, window, cx| match event {
+            MapEvent::Go(path, file) => this.go(path, file.clone(), window, cx),
+            MapEvent::Changed(path) => {
+                // It need not wait until it looks by itself.
+                if let Some(open) = this.open.iter().find(|open| open.root == *path) {
+                    open.view.update(cx, |view, cx| view.watch(cx));
+                }
+            }
+            MapEvent::Removed(path) => this.forget(path, cx),
+        });
+        (map, events)
+    }
+
+    fn workspace(
+        repository: Repository,
+        map: &Entity<MapView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Workspace {
+        window.set_window_title(&title(&repository));
+        let root = repository.root().to_owned();
+        let view = cx.new(|cx| VersoWindow::new(repository, window, cx));
+        view.update(cx, |view, _| view.set_map(map.clone()));
+        let events = [
+            cx.observe(&view, |this, _, cx| this.compare(cx)),
+            cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                WindowEvent::Go(path) => this.go(path, None, window, cx),
+                WindowEvent::Open(repository) => this.open_folder(repository, window, cx),
+                WindowEvent::Quit => {
+                    let quit: Then = Box::new(|_, _, cx| cx.quit());
+                    this.before_leaving(0, quit, window, cx);
+                }
+            }),
+        ];
+        Workspace {
+            root,
+            view,
+            resting: Task::ready(()),
+            _events: events,
+        }
+    }
+
+    /// Tells the map which worktrees are in use, and the one on screen what
+    /// agents in the others want.
+    fn compare(&mut self, cx: &mut Context<Self>) {
+        let occupied = self.open.iter().filter_map(|open| {
+            let why = open.view.read(cx).is_occupied(cx)?;
+            Some((open.root.clone(), why))
+        });
+        let occupied: HashMap<_, _> = occupied.collect();
+        let here = self.open[self.current].root.clone();
+        self.map
+            .update(cx, |map, cx| map.set_here(here, occupied, cx));
+        let others = self.open.iter().enumerate();
+        let mut wants = others.filter(|(index, _)| *index != self.current);
+        let wants = wants.find_map(|(_, open)| {
+            let (_, state) = open.view.read(cx).chats.state(cx)?;
+            let name = open.root.file_name()?.to_string_lossy().into_owned();
+            let state = SharedString::from(format!("{name}: {state}"));
+            Some((open.root.clone(), state))
+        });
+        let current = self.current().clone();
+        current.update(cx, |view, cx| view.set_elsewhere(wants, cx));
+    }
+
+    fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.current;
+        self.current = index;
+        for (place, open) in self.open.iter_mut().enumerate() {
+            if place == index {
+                open.resting = Task::ready(());
+            } else if place == before {
+                let view = open.view.downgrade();
+                open.resting = cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(REST).await;
+                    // Fails only if the worktree was closed.
+                    let _ = view.update(cx, |view, cx| view.rest_languages(cx));
+                });
+            }
+            open.view
+                .update(cx, |view, cx| view.set_active(place == index, cx));
+        }
+        window.set_window_title(&title(&self.current().read(cx).repository));
+        self.compare(cx);
+        cx.notify();
+    }
+
+    /// Shows a worktree, and a file in it.
+    fn go(
+        &mut self,
+        path: &Path,
+        file: Option<RepoPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.open.iter().position(|open| open.root == path) {
+            self.show(index, window, cx);
+            if let Some(file) = file {
+                self.current()
+                    .clone()
+                    .update(cx, |view, cx| view.open_soon(file, cx));
+            }
+            return;
+        }
+        let path = path.to_owned();
+        self.going = cx.spawn_in(window, async move |this, cx| {
+            let found = path.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move { Repository::discover(&found) });
+            let found = found.await;
+            // Fails only if the window has closed.
+            let _ = this.update_in(cx, |this, window, cx| match found {
+                Ok(repository) => {
+                    let map = this.map.clone();
+                    let new = Self::workspace(repository, &map, window, cx);
+                    if let Some(file) = file {
+                        new.view.update(cx, |view, cx| view.open_soon(file, cx));
+                    }
+                    this.open.push(new);
+                    this.show(this.open.len() - 1, window, cx);
+                }
+                Err(error) => warn(
+                    "This worktree could not be opened",
+                    &error.to_string(),
+                    window,
+                    cx,
+                ),
+            });
+        });
+    }
+
+    /// Shows a folder. One of another repository replaces everything here.
+    fn open_folder(
+        &mut self,
+        repository: &Repository,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = repository.root().to_owned();
+        let known = self.open.iter().any(|open| open.root == root);
+        if known || self.map.read(cx).has_tree(&root) {
+            self.go(&root, None, window, cx);
+            return;
+        }
+        let repository = repository.clone();
+        let replace: Then = Box::new(move |this, window, cx| {
+            for open in &this.open {
+                open.view.read(cx).chats.save(cx);
+            }
+            let (map, events) = Self::new_map(&repository, window, cx);
+            this.open = vec![Self::workspace(repository, &map, window, cx)];
+            this.map = map;
+            this._map_events = events;
+            this.show(0, window, cx);
+        });
+        self.before_leaving(0, replace, window, cx);
+    }
+
+    /// Closes a worktree that is gone.
+    fn forget(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let index = self.open.iter().position(|open| open.root == path);
+        // The one on screen cannot be removed.
+        if let Some(index) = index.filter(|&index| index != self.current) {
+            self.open[index].view.read(cx).chats.save(cx);
+            self.open.remove(index);
+            if index < self.current {
+                self.current -= 1;
+            }
+            self.compare(cx);
+        }
+    }
+
+    /// Asks about unsaved edits and working agents, one worktree after the
+    /// other, and goes on unless the reader wants to stay.
+    fn before_leaving(
+        &mut self,
+        from: usize,
+        then: Then,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let occupied = |index: &usize| self.open[*index].view.read(cx).is_occupied(cx).is_some();
+        let Some(index) = (from..self.open.len()).find(occupied) else {
+            then(self, window, cx);
+            return;
+        };
+        if index != self.current {
+            self.show(index, window, cx);
+        }
+        let this = cx.weak_entity();
+        self.current().clone().update(cx, |view, cx| {
+            view.before_leaving(window, cx, move |_, window, cx| {
+                window.defer(cx, move |window, cx| {
+                    // Fails only if the window has closed.
+                    let _ = this.update(cx, |this, cx| {
+                        this.before_leaving(index + 1, then, window, cx);
+                    });
+                });
+            });
+        });
+    }
+}
+
+impl Render for Workspaces {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.current().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::branches::tests::sample;
+    use crate::code::tests::{git, settle};
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// The map of the sample, whose second worktree has `feat/one`.
+    fn open<'a>(
+        directory: &Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Workspaces>, &'a mut VisualTestContext) {
+        let root = sample(directory);
+        cx.update(|cx| crate::init(None, cx));
+        let repository = Repository::discover(&root).unwrap();
+        let (this, cx) = cx.add_window_view(|window, cx| Workspaces::new(repository, window, cx));
+        this.update_in(cx, |this, window, cx| {
+            let view = this.current().clone();
+            view.update(cx, |view, cx| {
+                view.run(crate::Command::ShowBranches, window, cx);
+            });
+        });
+        settle(cx);
+        settle(cx);
+        (this, cx)
+    }
+
+    fn go(this: &Entity<Workspaces>, path: &Path, cx: &mut VisualTestContext) {
+        this.update_in(cx, |this, window, cx| this.go(path, None, window, cx));
+        settle(cx);
+        settle(cx);
+    }
+
+    /// The branch that a worktree is on.
+    fn head(tree: &Path) -> String {
+        let trees = Repository::discover(tree).unwrap().worktrees().unwrap();
+        let tree = trees.into_iter().find(|other| other.path == tree);
+        tree.and_then(|tree| tree.branch).unwrap_or_default()
+    }
+
+    fn check_out(this: &Entity<Workspaces>, branch: &str, tree: &Path, cx: &mut VisualTestContext) {
+        this.update(cx, |this, cx| {
+            this.map
+                .update(cx, |map, cx| map.check_out(branch, tree, cx));
+        });
+        settle(cx);
+        settle(cx);
+    }
+
+    #[gpui::test]
+    fn edits_stay_with_their_worktree(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let second = first.with_file_name("second");
+        go(&this, &second, cx);
+        this.update(cx, |this, cx| {
+            assert_eq!(this.open[this.current].root, second);
+            let view = this.current().clone();
+            view.update(cx, |view, cx| view.open_path(&RepoPath::new("a.txt"), cx));
+        });
+        settle(cx);
+        cx.simulate_input("x");
+        let unsaved = |this: &Entity<Workspaces>, cx: &mut VisualTestContext| {
+            this.read_with(cx, |this, cx| this.current().read(cx).unsaved().len())
+        };
+        assert_eq!(unsaved(&this, cx), 1);
+
+        go(&this, &first, cx);
+        assert_eq!(unsaved(&this, cx), 0);
+        // The edits would no longer fit the files of another branch.
+        check_out(&this, "fix/four", &second, cx);
+        assert_eq!(head(&second), "feat/one");
+
+        // Leaving asks about the worktree that is out of view, and shows it.
+        let left = std::rc::Rc::new(std::cell::Cell::new(false));
+        let leave = |cx: &mut VisualTestContext| {
+            let left = left.clone();
+            this.update_in(cx, |this, window, cx| {
+                let then: Then = Box::new(move |_, _, _| left.set(true));
+                this.before_leaving(0, then, window, cx);
+            });
+            settle(cx);
+        };
+        leave(cx);
+        assert!(cx.has_pending_prompt() && !left.get());
+        cx.simulate_prompt_answer("Cancel");
+        settle(cx);
+        assert!(!left.get());
+        this.read_with(cx, |this, _| assert_eq!(this.current, 1));
+        assert_eq!(unsaved(&this, cx), 1);
+    }
+
+    #[gpui::test]
+    fn branches_are_checked_out_only_where_nothing_is_lost(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let second = first.with_file_name("second");
+        check_out(&this, "fix/four", &second, cx);
+        assert_eq!(head(&second), "fix/four");
+        this.update(cx, |this, cx| this.map.update(cx, |map, cx| map.undo(cx)));
+        settle(cx);
+        settle(cx);
+        assert_eq!(head(&second), "feat/one");
+
+        // Another worktree has it.
+        check_out(&this, "main", &second, cx);
+        assert_eq!(head(&second), "feat/one");
+
+        // The map has not noticed this file yet, but Git is asked again.
+        std::fs::write(second.join("a.txt"), "mine\n").unwrap();
+        check_out(&this, "fix/four", &second, cx);
+        assert_eq!(head(&second), "feat/one");
+        let text = std::fs::read_to_string(second.join("a.txt")).unwrap();
+        assert_eq!(text, "mine\n");
+    }
+
+    #[gpui::test]
+    fn worktrees_are_made_and_removed(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let second = first.with_file_name("second");
+        let map = this.read_with(cx, |this, _| this.map.clone());
+        map.update_in(cx, |map, window, cx| map.start_tree("fix/four", window, cx));
+        map.update(cx, |map, cx| map.make_tree(cx));
+        settle(cx);
+        settle(cx);
+        assert_eq!(head(&first.with_file_name("project-four")), "fix/four");
+
+        go(&this, &second, cx);
+        go(&this, &first, cx);
+        let remove = |answer: &str, cx: &mut VisualTestContext| {
+            map.update_in(cx, |map, window, cx| {
+                map.remove_tree(second.clone(), window, cx);
+            });
+            cx.simulate_prompt_answer(answer);
+            settle(cx);
+            settle(cx);
+        };
+        remove("Cancel", cx);
+        assert!(second.exists());
+        std::fs::write(second.join("new.txt"), "mine\n").unwrap();
+        remove("Remove", cx);
+        assert!(second.join("new.txt").exists());
+        std::fs::remove_file(second.join("new.txt")).unwrap();
+        remove("Remove", cx);
+        assert!(!second.exists());
+        this.read_with(cx, |this, _| assert_eq!(this.open.len(), 1));
+        // Its branch is still there.
+        git(&first, &["rev-parse", "--verify", "-q", "feat/one"]);
+    }
+}

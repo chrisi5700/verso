@@ -1,0 +1,1991 @@
+//! The map of branches, with the worktrees as tiles below it.
+
+use crate::branches::{Branches, Known, Merge, Node, Tree, ago, short};
+use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
+use crate::theme::{self, rgb, ui};
+use crate::window::{count, ellipsis, muted, notice, segment, segments};
+use gpui::{
+    AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, PathBuilder, Pixels, Point, PromptLevel, Render, ScrollEvent, SharedString,
+    Stateful, Subscription, Task, WeakEntity, Window, canvas, div, point, prelude::*, px,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use verso_core::RepoPath;
+use verso_git::{Body, Commit, LineOrigin, Oid, Repository};
+use verso_worktree::{Start, Target};
+
+/// How often the repository is read again while the map is on screen.
+const REFRESH: Duration = Duration::from_secs(3);
+/// Branches without a commit for longer than this are left out at first.
+const DAYS: u32 = 14;
+/// Commits drawn between a branch and what it builds on.
+const MOST_DOTS: usize = 12;
+/// Files listed on a tile.
+const MOST_FILES: usize = 4;
+
+const SIDE_WIDTH: f32 = 420.;
+const TOP_HEIGHT: f32 = 40.;
+const TILES_HEIGHT: f32 = 214.;
+/// The menu, the status bar and the strip of icons around the map.
+const AROUND: (f32, f32) = (44., 60.);
+
+pub(crate) enum MapEvent {
+    /// Go to a worktree, and to a file in it.
+    Go(PathBuf, Option<RepoPath>),
+    /// Something else is checked out in a worktree, or it is gone.
+    Changed(PathBuf),
+    Removed(PathBuf),
+}
+
+impl EventEmitter<MapEvent> for MapView {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Uncommitted,
+    Commits,
+}
+
+/// What the lower end of the side panel asks for.
+enum Sheet {
+    Closed,
+    /// Which worktree to check the branch out in.
+    Where,
+    New(NewTree),
+}
+
+struct NewTree {
+    /// Whether to make a branch as well.
+    branch: bool,
+    name: Entity<InputState>,
+    folder: Entity<InputState>,
+    /// Set once the reader has typed a folder.
+    own_folder: bool,
+    _events: [Subscription; 2],
+}
+
+struct Message {
+    text: SharedString,
+    failed: bool,
+    /// The worktree and what it showed before.
+    undo: Option<(PathBuf, Target)>,
+}
+
+/// Lines added and removed in a file.
+type FileLines = (RepoPath, Option<(usize, usize)>);
+
+pub(crate) struct MapView {
+    repository: Arc<Repository>,
+    known: Arc<Known>,
+    branches: Option<Branches>,
+    labels: Vec<(String, String)>,
+    layout: Layout,
+    /// How much room it had when it was drawn last.
+    room: (f32, f32),
+    problem: Option<SharedString>,
+    days: Entity<InputState>,
+    find: Entity<InputState>,
+    selected: Option<String>,
+    part: Part,
+    /// The commit whose files are listed.
+    commit: Option<Oid>,
+    files: HashMap<Oid, Option<Vec<FileLines>>>,
+    sheet: Sheet,
+    message: Option<Message>,
+    /// Whether Git is changing something.
+    busy: bool,
+    /// How far the reader has moved the map.
+    moved: Point<Pixels>,
+    moving: Option<Point<Pixels>>,
+    /// The branch being dragged to a worktree.
+    dragged: Option<String>,
+    /// The worktree this window shows.
+    here: PathBuf,
+    /// Worktrees that must be left alone, and why.
+    occupied: HashMap<PathBuf, &'static str>,
+    reading: Task<()>,
+    /// Whether it was drawn since the repository was last read. If not, it is
+    /// not on screen, and nothing is read until it is again.
+    drawn: bool,
+    asleep: bool,
+    _events: [Subscription; 2],
+}
+
+/// A branch on its way to a worktree.
+struct Dragged(String);
+
+struct DraggedLabel(String);
+
+impl Render for DraggedLabel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded(px(4.))
+            .bg(rgb(theme::TEXT))
+            .text_color(rgb(theme::EDITOR))
+            .font_family(theme::code_font())
+            .text_size(ui(13.))
+            .child(self.0.clone())
+    }
+}
+
+impl MapView {
+    pub fn new(repository: Arc<Repository>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let days = cx.new(|cx| InputState::new(window, cx).default_value(DAYS.to_string()));
+        let find =
+            cx.new(|cx| InputState::new(window, cx).placeholder("branch, commit, person or file"));
+        let events = [
+            cx.subscribe(&days, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.follow(cx);
+                }
+            }),
+            cx.subscribe(&find, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
+        Self {
+            here: repository.root().to_owned(),
+            repository,
+            known: Arc::default(),
+            branches: None,
+            labels: Vec::new(),
+            layout: Layout::default(),
+            room: (1000., 600.),
+            problem: None,
+            days,
+            find,
+            selected: None,
+            part: Part::Commits,
+            commit: None,
+            files: HashMap::new(),
+            sheet: Sheet::Closed,
+            message: None,
+            busy: false,
+            moved: Point::default(),
+            moving: None,
+            dragged: None,
+            occupied: HashMap::new(),
+            reading: Task::ready(()),
+            drawn: false,
+            asleep: true,
+            _events: events,
+        }
+    }
+
+    /// Tells it which worktree the window shows and which are in use.
+    pub fn set_here(
+        &mut self,
+        here: PathBuf,
+        occupied: HashMap<PathBuf, &'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.here != here {
+            let trees = self.branches.iter().flat_map(|branches| &branches.trees);
+            let tree = trees.into_iter().find(|tree| tree.path == here);
+            let branch = tree.and_then(|tree| tree.branch.clone());
+            self.here = here;
+            if let Some(branch) = branch {
+                self.select(&branch, Part::Uncommitted, cx);
+            }
+            cx.notify();
+        }
+        if self.occupied != occupied {
+            self.occupied = occupied;
+            cx.notify();
+        }
+    }
+
+    /// Reads the repository now, and regularly while the map is on screen.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        self.asleep = false;
+        let days = self.days.read(cx).value().trim().parse().unwrap_or(0);
+        let (repository, known) = (self.repository.clone(), self.known.clone());
+        self.reading = cx.spawn(async move |this, cx| {
+            loop {
+                let started = Instant::now();
+                let Ok(room) = this.read_with(cx, |this, _| this.room) else {
+                    return;
+                };
+                let (repository, known) = (repository.clone(), known.clone());
+                let read = cx.background_executor().spawn(async move {
+                    let read = Branches::read(&repository, days, &known);
+                    read.map(|branches| {
+                        let labels: Vec<_> = (0..branches.nodes.len())
+                            .map(|index| label(&branches, index))
+                            .collect();
+                        let layout = Layout::new(&branches, &labels, room);
+                        (branches, labels, layout)
+                    })
+                });
+                let read = read.await;
+                let shown = this.update(cx, |this, cx| {
+                    match read {
+                        Ok((branches, labels, layout)) => {
+                            this.problem = None;
+                            this.labels = labels;
+                            this.layout = layout;
+                            this.show(branches);
+                        }
+                        Err(error) => this.problem = Some(error.to_string().into()),
+                    }
+                    this.drawn = false;
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
+                }
+                // Never spend more than a part of the time on this.
+                let pause = REFRESH.max(started.elapsed() * 5);
+                cx.background_executor().timer(pause).await;
+                let drawn = this.update(cx, |this, _| {
+                    this.asleep = !this.drawn;
+                    this.drawn
+                });
+                if !drawn.unwrap_or(false) {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn show(&mut self, branches: Branches) {
+        let gone = |name: &String| branches.named(name).is_none();
+        if self.selected.as_ref().is_none_or(gone) {
+            let here = branches.trees.iter().find(|tree| tree.path == self.here);
+            let branch = here.and_then(|tree| tree.branch.clone());
+            let first = branches.nodes.first().map(|node| node.name.clone());
+            self.selected = branch.filter(|name| !gone(name)).or(first);
+            self.part = Part::Uncommitted;
+        }
+        self.branches = Some(branches);
+    }
+
+    /// Whether what it shows is about a worktree.
+    pub fn has_tree(&self, path: &Path) -> bool {
+        let trees = self.branches.iter().flat_map(|branches| &branches.trees);
+        trees.into_iter().any(|tree| tree.path == path)
+    }
+
+    fn node(&self) -> Option<(usize, &Node)> {
+        let branches = self.branches.as_ref()?;
+        let index = branches.named(self.selected.as_ref()?)?;
+        Some((index, &branches.nodes[index]))
+    }
+
+    fn select(&mut self, name: &str, part: Part, cx: &mut Context<Self>) {
+        self.selected = Some(name.to_owned());
+        self.part = part;
+        self.commit = None;
+        self.sheet = Sheet::Closed;
+        cx.notify();
+    }
+
+    /// Why a branch cannot be checked out in a worktree, if so.
+    fn refusal(&self, branch: &str, tree: &Tree) -> Option<String> {
+        let holder = self.branches.as_ref()?.tree_with(branch);
+        match holder {
+            Some(holder) if holder.path == tree.path => Some("Already here".into()),
+            Some(holder) => Some(format!("Already in {}", holder.name)),
+            None => self.in_use(tree),
+        }
+    }
+
+    /// Why a worktree has to stay as it is, if so.
+    fn in_use(&self, tree: &Tree) -> Option<String> {
+        if let Some(why) = self.occupied.get(&tree.path) {
+            return Some((*why).into());
+        }
+        match tree {
+            Tree { missing: true, .. } => Some("Its folder is gone".into()),
+            Tree { problem, .. } if problem.is_some() => problem.clone(),
+            Tree { files, .. } if !files.is_empty() => Some(uncommitted(files.len())),
+            _ => None,
+        }
+    }
+
+    fn target(&self, node: &Node) -> Target {
+        match &node.remote {
+            Some(remote) if !node.local => Target::Remote {
+                remote: remote.clone(),
+                name: node.name.clone(),
+            },
+            _ => Target::Branch(node.name.clone()),
+        }
+    }
+
+    /// Has Git change something, says how it went and reads everything again.
+    fn change(
+        &mut self,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+        done: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.message = None;
+        let work = cx.background_executor().spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            // Fails only if the window has closed.
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                done(this, result, cx);
+                this.follow(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn say(&mut self, text: impl Into<SharedString>, failed: bool) {
+        self.message = Some(Message {
+            text: text.into(),
+            failed,
+            undo: None,
+        });
+    }
+
+    pub(crate) fn check_out(&mut self, branch: &str, path: &Path, cx: &mut Context<Self>) {
+        let Some(branches) = &self.branches else {
+            return;
+        };
+        let tree = branches.trees.iter().find(|tree| tree.path == path);
+        let node = branches.named(branch).map(|index| &branches.nodes[index]);
+        let Some((tree, node)) = tree.zip(node) else {
+            return;
+        };
+        if let Some(why) = self.refusal(branch, tree) {
+            let text = format!("{} stays as it is. {why}.", tree.name);
+            self.say(text, true);
+            cx.notify();
+            return;
+        }
+        let before = match (&tree.branch, &tree.head) {
+            (Some(branch), _) => Some(Target::Branch(branch.clone())),
+            (None, head) => head.as_ref().map(|head| Target::Commit(head.to_string())),
+        };
+        let target = self.target(node);
+        let text = format!("{} is on {branch} now.", tree.name);
+        self.selected = Some(branch.to_owned());
+        self.sheet = Sheet::Closed;
+        self.switch(path.to_owned(), target, text, before, cx);
+    }
+
+    fn switch(
+        &mut self,
+        path: PathBuf,
+        target: Target,
+        text: String,
+        before: Option<Target>,
+        cx: &mut Context<Self>,
+    ) {
+        let tree = path.clone();
+        let work = move || verso_worktree::check_out(&tree, &target);
+        self.change(
+            work,
+            move |this, result, cx| {
+                match result {
+                    Ok(()) => {
+                        this.say(text, false);
+                        cx.emit(MapEvent::Changed(path.clone()));
+                        if let Some(message) = &mut this.message {
+                            message.undo = before.map(|before| (path, before));
+                        }
+                    }
+                    Err(why) => this.say(why, true),
+                };
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+        let undo = self.message.take().and_then(|message| message.undo);
+        let Some((path, target)) = undo else {
+            return;
+        };
+        if let Some(why) = self.occupied.get(&path) {
+            self.say(format!("This cannot be undone now. {why}."), true);
+            cx.notify();
+            return;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let text = format!("{name} is back where it was.");
+        self.switch(path.clone(), target, text, None, cx);
+    }
+
+    /// Asks for what a new worktree needs.
+    pub(crate) fn start_tree(&mut self, branch: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(branch, self.part, cx);
+        let taken = self
+            .branches
+            .as_ref()
+            .is_some_and(|branches| branches.tree_with(branch).is_some());
+        let folder = self.folder_for(if taken { "" } else { branch });
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("feat/name"));
+        let folder = cx.new(|cx| InputState::new(window, cx).default_value(folder));
+        let events = [
+            cx.subscribe_in(&name, window, |this, name, event, window, cx| match event {
+                InputEvent::Change => {
+                    let suggestion = this.folder_for(&name.read(cx).value());
+                    if let Sheet::New(new) = &this.sheet
+                        && !new.own_folder
+                    {
+                        new.folder.clone().update(cx, |folder, cx| {
+                            folder.set_value(suggestion, window, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.make_tree(cx),
+                _ => {}
+            }),
+            cx.subscribe(&folder, |this, folder, event, cx| match event {
+                InputEvent::Change if folder.read(cx).value().trim().is_empty() => cx.notify(),
+                InputEvent::Focus => {
+                    if let Sheet::New(new) = &mut this.sheet {
+                        new.own_folder = true;
+                    }
+                }
+                InputEvent::PressEnter { .. } => this.make_tree(cx),
+                _ => {}
+            }),
+        ];
+        let first = if taken { &name } else { &folder };
+        first.update(cx, |input, cx| input.focus(window, cx));
+        self.sheet = Sheet::New(NewTree {
+            // A branch can only be checked out once.
+            branch: taken,
+            name,
+            folder,
+            own_folder: false,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Where new worktrees go: beside the first one.
+    fn beside(&self) -> &Path {
+        let first = self.branches.as_ref().and_then(|b| b.trees.first());
+        let first = first.map_or(&*self.here, |tree| &*tree.path);
+        first.parent().unwrap_or(first)
+    }
+
+    /// The name of a folder for a branch.
+    fn folder_for(&self, branch: &str) -> String {
+        let trees = self.branches.as_ref().map_or(&[][..], |b| &b.trees);
+        let first = trees.first().map_or(&*self.here, |tree| &*tree.path);
+        let name = first.file_name().unwrap_or_default().to_string_lossy();
+        let part = |c: char| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c => c,
+        };
+        let end: String = short(branch.trim()).chars().map(part).collect();
+        let end = if end.is_empty() { "new" } else { &end };
+        format!("{name}-{end}")
+    }
+
+    pub(crate) fn make_tree(&mut self, cx: &mut Context<Self>) {
+        let (Sheet::New(new), Some((_, node))) = (&self.sheet, self.node()) else {
+            return;
+        };
+        let folder = new.folder.read(cx).value().trim().to_owned();
+        let name = new.name.read(cx).value().trim().to_owned();
+        if folder.is_empty() || new.branch && name.is_empty() {
+            return;
+        }
+        let start = match new.branch {
+            true => Start::New {
+                name: name.clone(),
+                commit: node.tip.to_string(),
+            },
+            false => Start::Existing(self.target(node)),
+        };
+        let shown = if new.branch { name } else { node.name.clone() };
+        let root = self.repository.root().to_owned();
+        // This leaves a full path as it is.
+        let folder = self.beside().join(folder);
+        let work = move || verso_worktree::add(&root, &folder, &start);
+        self.change(
+            work,
+            move |this, result, _| match result {
+                Ok(()) => {
+                    this.say(format!("{shown} has a worktree now."), false);
+                    this.selected = Some(shown);
+                    this.sheet = Sheet::Closed;
+                }
+                Err(why) => this.say(why, true),
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn remove_tree(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.into_owned();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Remove the worktree {name}?"),
+            Some(&format!(
+                "This deletes the folder {}, with everything in it that Git ignores, such as \
+                 build output. Its branch and all commits stay.",
+                path.display()
+            )),
+            &["Remove", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            // Fails only if the window has closed.
+            let _ = this.update(cx, |this, cx| {
+                if let Some(why) = this.occupied.get(&path) {
+                    this.say(format!("{name} stays. {why}."), true);
+                    cx.notify();
+                    return;
+                }
+                // Git does not do it from inside the folder.
+                let trees = this.branches.iter().flat_map(|b| &b.trees);
+                let first = trees.into_iter().find(|tree| tree.first);
+                let Some(root) = first.map(|tree| tree.path.clone()) else {
+                    return;
+                };
+                let folder = path.clone();
+                let work = move || verso_worktree::remove(&root, &folder);
+                this.change(
+                    work,
+                    move |this, result, cx| match result {
+                        Ok(()) => {
+                            this.say(format!("{name} is gone."), false);
+                            cx.emit(MapEvent::Removed(path));
+                        }
+                        Err(why) => this.say(why, true),
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Shows or hides the files of a commit.
+    fn toggle_commit(&mut self, commit: &Commit, cx: &mut Context<Self>) {
+        if self.commit.as_ref() == Some(&commit.oid) {
+            self.commit = None;
+        } else {
+            self.commit = Some(commit.oid.clone());
+            self.read_files(commit, cx);
+        }
+        cx.notify();
+    }
+
+    fn read_files(&mut self, commit: &Commit, cx: &mut Context<Self>) {
+        if self.files.contains_key(&commit.oid) {
+            return;
+        }
+        self.files.insert(commit.oid.clone(), None);
+        let (repository, commit) = (self.repository.clone(), commit.clone());
+        let oid = commit.oid.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { files_in(&repository, &commit) });
+        cx.spawn(async move |this, cx| {
+            let files = read.await;
+            // Fails only if the window has closed.
+            let _ = this.update(cx, |this, cx| {
+                match files {
+                    Ok(files) => drop(this.files.insert(oid, Some(files))),
+                    Err(error) => {
+                        this.files.remove(&oid);
+                        this.commit = None;
+                        this.say(error.to_string(), true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Where the map begins, given the room there is for it.
+    fn origin(&mut self, window: &Window) -> Point<Pixels> {
+        let room = window.viewport_size();
+        let room_x = room.width - ui(AROUND.0 + SIDE_WIDTH);
+        let room_y = room.height - ui(AROUND.1 + TOP_HEIGHT + TILES_HEIGHT);
+        let scale = f32::from(ui(100.)) / 100.;
+        let (across, down) = (f32::from(room_x) / scale, f32::from(room_y) / scale);
+        // Messages and what the signs mean are at the bottom.
+        self.room = (across - 24., down - 60.);
+        let centre = |room: Pixels, size: Pixels, moved: &mut Pixels| {
+            // It can be moved until its edge is well inside.
+            let most = ((size - room) / 2.).max(px(0.)) + ui(60.);
+            *moved = (*moved).clamp(-most, most);
+            (room - size) / 2. + *moved
+        };
+        point(
+            centre(room_x, ui(self.layout.width), &mut self.moved.x),
+            centre(room_y, ui(self.layout.height), &mut self.moved.y),
+        )
+    }
+
+    /// Which branches the text being looked for is about.
+    fn found(&self, cx: &App) -> Option<HashSet<usize>> {
+        let text = self.find.read(cx).value().trim().to_lowercase();
+        let branches = self.branches.as_ref().filter(|_| !text.is_empty())?;
+        let has = |part: &str| part.to_lowercase().contains(&text);
+        let found = branches.nodes.iter().enumerate().filter(|(_, node)| {
+            let tree = branches.tree_with(&node.name);
+            has(&node.name)
+                || node.commits.iter().any(|c| has(&c.title) || has(&c.author))
+                || tree.is_some_and(|tree| {
+                    has(&tree.name) || tree.files.iter().any(|(_, path)| has(&path.to_string()))
+                })
+        });
+        Some(found.map(|(index, _)| index).collect())
+    }
+
+    /// The selected branch, what it builds on and what builds on it.
+    fn line(&self) -> HashSet<usize> {
+        let mut line = HashSet::new();
+        let (Some(branches), Some((selected, _))) = (&self.branches, self.node()) else {
+            return line;
+        };
+        let mut below = Some(selected);
+        while let Some(index) = below {
+            line.insert(index);
+            below = branches.nodes[index].base;
+        }
+        if branches.nodes[selected].base.is_some() {
+            // What builds on something comes after it.
+            for (index, node) in branches.nodes.iter().enumerate().skip(selected) {
+                if node
+                    .base
+                    .is_some_and(|b| b >= selected && line.contains(&b))
+                {
+                    line.insert(index);
+                }
+            }
+        }
+        line
+    }
+
+    fn top_bar(&self, branches: &Branches) -> impl IntoElement {
+        let here = branches.trees.iter().find(|tree| tree.path == self.here);
+        let place = here.map(|tree| {
+            let on = tree.branch.as_deref().map(|b| format!("on {b}"));
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tree.name.clone()),
+                )
+                .child(muted(on.unwrap_or("without a branch".into())))
+        });
+        let hidden = match branches.hidden {
+            0 => "None hidden".into(),
+            hidden => format!("{hidden} older hidden"),
+        };
+        let field = |input: &Entity<InputState>, width: f32| {
+            div()
+                .w(ui(width))
+                .flex_none()
+                .child(Input::new(input).h(ui(26.)))
+        };
+        div()
+            .h(ui(TOP_HEIGHT))
+            .flex_none()
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(rgb(theme::PANEL))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .children(place)
+            .child(div().flex_1())
+            .child(muted("Other branches active in the last"))
+            .child(field(&self.days, 56.))
+            .child(muted(format!("days. {hidden}")))
+            .child(div().w(ui(12.)))
+            .child(muted("Find"))
+            .child(field(&self.find, 240.))
+    }
+
+    fn map(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let origin = self.origin(window);
+        let (found, line) = (self.found(cx), self.line());
+        let Some(branches) = &self.branches else {
+            return div().into_any_element();
+        };
+        let spots = &self.layout.spots;
+        let place = |spot: &Spot| point(origin.x + ui(spot.x), origin.y + ui(spot.y));
+        let faded = |index| found.as_ref().is_some_and(|found| !found.contains(&index));
+        let edges = branches
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let base = node.base?;
+                let on = line.contains(&index) && line.contains(&base);
+                let around = |index: usize| {
+                    // A line ends at the frame of what is checked out.
+                    let framed = branches.tree_with(&branches.nodes[index].name).is_some();
+                    ui(spots[index].radius + if framed { 7. } else { 0. })
+                };
+                Some(Edge {
+                    from: place(&spots[base]),
+                    to: place(&spots[index]),
+                    start: around(base),
+                    end: around(index),
+                    on,
+                    clash: matches!(node.merge, Merge::Conflicts(_)),
+                    faded: faded(index),
+                })
+            });
+        let edges: Vec<_> = edges.collect();
+        let mut dots = Vec::new();
+        for (index, node) in branches.nodes.iter().enumerate() {
+            if let Some(base) = node.base {
+                let ends = (place(&spots[base]), place(&spots[index]));
+                let from = spots[index].radius + 13.;
+                let on = line.contains(&index) && line.contains(&base);
+                dots.extend(self.dots(node, ends, from, on, faded(index), cx));
+            }
+        }
+        let nodes: Vec<_> = (0..branches.nodes.len())
+            .map(|index| self.branch(index, place(&spots[index]), faded(index), cx))
+            .collect();
+        let empty = branches.nodes.is_empty();
+        div()
+            .id("map")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(theme::EDITOR))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.moving = Some(event.position - this.moved);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if let Some(start) = this.moving
+                    && !cx.has_active_drag()
+                {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.moved = event.position - start;
+                        cx.notify();
+                    } else {
+                        this.moving = None;
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.moving = None),
+            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                this.moved += event.delta.pixel_delta(ui(18.));
+                cx.notify();
+            }))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        for edge in &edges {
+                            edge.paint(bounds.origin, window);
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .children(dots)
+            .children(nodes)
+            .children(empty.then(|| notice("There are no branches yet")))
+            .child(self.legend())
+            .children(self.message(cx))
+            .into_any_element()
+    }
+
+    fn legend(&self) -> impl IntoElement {
+        let lines = [
+            "Square: checked out",
+            "Dots: commits",
+            "Broken line: conflicts",
+            "Drag a branch onto a worktree to check it out",
+        ];
+        div()
+            .absolute()
+            .left(ui(16.))
+            .bottom(ui(10.))
+            .text_size(ui(11.5))
+            .children(lines.map(muted))
+    }
+
+    fn message(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (text, failed, undo) = match &self.message {
+            _ if self.busy => ("Working".into(), false, false),
+            Some(message) => (message.text.clone(), message.failed, message.undo.is_some()),
+            None => return None,
+        };
+        let button = |label: &'static str| {
+            div()
+                .id(label)
+                .flex_none()
+                .cursor_pointer()
+                .text_color(rgb(theme::LINK))
+                .child(label)
+        };
+        let undo = undo.then(|| {
+            button("Undo").on_click(cx.listener(|this, _, _, cx| {
+                this.undo(cx);
+            }))
+        });
+        let close = (!self.busy).then(|| {
+            button("Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                this.message = None;
+                cx.notify();
+            }))
+        });
+        let back = if failed {
+            theme::CONFLICT_BACK
+        } else {
+            theme::HOVERED
+        };
+        let message = div()
+            .max_w(ui(620.))
+            .px_3()
+            .py_2()
+            .flex()
+            .gap_4()
+            .rounded(px(5.))
+            .bg(rgb(back))
+            .child(div().min_w_0().child(text))
+            .children(undo)
+            .children(close);
+        let line = div()
+            .absolute()
+            .bottom(ui(12.))
+            .w_full()
+            .flex()
+            .justify_center();
+        Some(line.child(message.occlude()))
+    }
+
+    /// The commits on the line between a branch and its base.
+    fn dots(
+        &self,
+        node: &Node,
+        (base, tip): (Point<Pixels>, Point<Pixels>),
+        from: f32,
+        on: bool,
+        faded: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let (across, down) = (f32::from(base.x - tip.x), f32::from(base.y - tip.y));
+        let length = across.hypot(down).max(1.);
+        let commits = node.commits.iter().take(MOST_DOTS);
+        let shown = commits.len() as f32;
+        let from = f32::from(ui(from));
+        let room = length - from - f32::from(ui(52.));
+        let step = (room / shown).clamp(4., f32::from(ui(9.)));
+        let size = ui(7.);
+        let dots = commits.enumerate().map(|(index, commit)| {
+            let far = from + step * index as f32;
+            let middle = point(
+                tip.x + px(across / length * far),
+                tip.y + px(down / length * far),
+            );
+            let open = self.commit.as_ref() == Some(&commit.oid);
+            let colour = match (open, on) {
+                (true, _) => theme::TEXT,
+                (_, true) => theme::LINK,
+                _ => theme::ACCENT,
+            };
+            let (name, commit) = (node.name.clone(), commit.clone());
+            div()
+                .id(SharedString::from(format!("dot-{}-{index}", node.name)))
+                .absolute()
+                .left(middle.x - size / 2.)
+                .top(middle.y - size / 2.)
+                .size(size)
+                .rounded_full()
+                .bg(rgb(colour))
+                .cursor_pointer()
+                .when(faded, |dot| dot.opacity(0.2))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select(&name, Part::Commits, cx);
+                    this.toggle_commit(&commit, cx);
+                }))
+                .into_any_element()
+        });
+        dots.collect()
+    }
+
+    /// A branch: its circle, a frame if it is checked out, and its name.
+    fn branch(
+        &self,
+        index: usize,
+        middle: Point<Pixels>,
+        faded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(branches) = &self.branches else {
+            return div().into_any_element();
+        };
+        let (node, spot) = (&branches.nodes[index], &self.layout.spots[index]);
+        let tree = branches.tree_with(&node.name);
+        let here = tree.is_some_and(|tree| tree.path == self.here);
+        let selected = self.selected.as_ref() == Some(&node.name);
+        let clash = matches!(node.merge, Merge::Conflicts(_));
+        let (fill, line) = match node {
+            _ if clash => (theme::CONFLICT, theme::CONFLICT),
+            Node { default: true, .. } => (theme::ACCENT, theme::ACCENT),
+            Node { main: true, .. } => (theme::SELECTED, theme::ACCENT),
+            _ => (theme::EDITOR, theme::LINK),
+        };
+        let radius = ui(spot.radius);
+        let circle = div()
+            .absolute()
+            .left(middle.x - radius)
+            .top(middle.y - radius)
+            .size(radius * 2.)
+            .rounded_full()
+            .bg(rgb(fill))
+            .border_2()
+            .border_color(rgb(line));
+        let reach = ui(spot.radius + 7.);
+        let frame = (tree.is_some() || selected).then(|| {
+            let colour = match (selected, here) {
+                (true, _) | (_, true) => theme::TEXT,
+                _ => theme::LINE_NUMBER,
+            };
+            div()
+                .absolute()
+                .left(middle.x - reach)
+                .top(middle.y - reach)
+                .size(reach * 2.)
+                .rounded(if tree.is_some() { ui(7.) } else { reach })
+                .border(px(if selected { 3. } else { 1.5 }))
+                .border_color(rgb(colour))
+        });
+        let files = tree.map_or(0, |tree| tree.files.len());
+        let badge = (files > 0).then(|| {
+            div()
+                .absolute()
+                .left(middle.x + reach - ui(12.))
+                .top(middle.y - reach - ui(6.))
+                .px(ui(4.))
+                .rounded(px(3.))
+                .bg(rgb(theme::REMOVED))
+                .text_color(rgb(theme::EDITOR))
+                .text_size(ui(11.))
+                .line_height(ui(16.))
+                .font_weight(FontWeight::BOLD)
+                .child(files.to_string())
+        });
+        let working = tree.and_then(|tree| self.occupied.get(&tree.path));
+        let (name, note) = &self.labels[index];
+        let note = working.map_or(note.clone(), |why| (*why).to_owned());
+        let (width, away) = (ui(spot.label_width + 10.), ui(spot.label_distance()));
+        let half = ui(18.);
+        let (left, top) = match spot.side {
+            Side::Right => (middle.x + away, middle.y - half),
+            Side::Left => (middle.x - away - width, middle.y - half),
+            Side::Below => (middle.x - width / 2., middle.y + away - ui(4.)),
+            Side::Above => (middle.x - width / 2., middle.y - away - half * 2. + ui(4.)),
+        };
+        let label = div()
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(width)
+            .flex()
+            .flex_col()
+            .map(|label| match spot.side {
+                Side::Right => label.items_start(),
+                Side::Left => label.items_end(),
+                Side::Above | Side::Below => label.items_center(),
+            })
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .font_family(theme::code_font())
+                    .text_size(ui(12.5))
+                    .text_color(rgb(if here { theme::LINK } else { theme::TEXT }))
+                    .child(name.clone()),
+            )
+            .child(
+                div()
+                    .text_size(ui(11.5))
+                    .text_color(rgb(match (working.is_some(), clash) {
+                        (true, _) => theme::ADDED,
+                        (_, true) => theme::CONFLICT,
+                        _ => theme::MUTED,
+                    }))
+                    .child(note),
+            );
+        // One element for the mouse, over the circle and the name.
+        let (clicked, dragged) = (node.name.clone(), node.name.clone());
+        let view = cx.weak_entity();
+        let handle = |id: &'static str| {
+            let (clicked, dragged) = (clicked.clone(), dragged.clone());
+            let view = view.clone();
+            div()
+                .id(SharedString::from(format!("{id}-{clicked}")))
+                .absolute()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let files = files > 0;
+                    let part = if files {
+                        Part::Uncommitted
+                    } else {
+                        Part::Commits
+                    };
+                    this.select(&clicked, part, cx);
+                }))
+                .on_drag(Dragged(dragged), move |dragged, _, _, cx| {
+                    let name = dragged.0.clone();
+                    // Fails only if the window has closed.
+                    let _ = view.update(cx, |this, cx| {
+                        this.dragged = Some(name.clone());
+                        this.message = None;
+                        cx.notify();
+                    });
+                    cx.new(|_| DraggedLabel(name))
+                })
+        };
+        let on_circle = handle("branch")
+            .left(middle.x - reach)
+            .top(middle.y - reach)
+            .size(reach * 2.);
+        let on_name = handle("name").left(left).top(top).w(width).h(half * 2.);
+        let menu = self.branch_menu(node, cx);
+        div()
+            .when(faded, |branch| branch.opacity(0.2))
+            .child(circle)
+            .children(frame)
+            .children(badge)
+            .child(label)
+            .child(on_circle.context_menu(menu.clone()))
+            .child(on_name.context_menu(menu))
+            .into_any_element()
+    }
+
+    fn branch_menu(
+        &self,
+        node: &Node,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone + 'static
+    {
+        let trees = self.branches.iter().flat_map(|branches| &branches.trees);
+        let trees: Vec<_> = trees
+            .map(|tree| {
+                let why = self.refusal(&node.name, tree);
+                (tree.name.clone(), tree.path.clone(), why)
+            })
+            .collect();
+        let (view, name) = (cx.weak_entity(), node.name.clone());
+        move |mut menu, _, _| {
+            for (tree, path, why) in &trees {
+                let label = match why {
+                    None => format!("Check out in {tree}"),
+                    Some(why) => format!("Check out in {tree} ({})", lower(why)),
+                };
+                let (path, name) = (path.clone(), name.clone());
+                menu = menu.item(
+                    on_view(&view, label, move |this, _, cx| {
+                        this.check_out(&name, &path, cx);
+                    })
+                    .disabled(why.is_some()),
+                );
+            }
+            let (make, copy) = (name.clone(), name.clone());
+            menu.separator()
+                .item(on_view(&view, "New worktree\u{2026}", {
+                    move |this, window, cx| this.start_tree(&make, window, cx)
+                }))
+                .item(on_view(&view, "Copy name", move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()));
+                }))
+        }
+    }
+
+    fn tiles(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let trees = self.branches.iter().flat_map(|branches| &branches.trees);
+        let tiles: Vec<_> = trees.map(|tree| self.tile(tree, cx)).collect();
+        div()
+            .id("tiles")
+            .h(ui(TILES_HEIGHT))
+            .flex_none()
+            .w_full()
+            .p_3()
+            .flex()
+            .gap_2()
+            .overflow_x_scroll()
+            .bg(rgb(theme::BORDER))
+            .children(tiles)
+            .children(self.new_tile(cx))
+    }
+
+    fn tile(&self, tree: &Tree, cx: &mut Context<Self>) -> AnyElement {
+        let here = tree.path == self.here;
+        let why = self.dragged.as_ref().map(|name| self.refusal(name, tree));
+        let refused = matches!(why, Some(Some(_)));
+        let node = tree.branch.as_ref().and_then(|name| {
+            let branches = self.branches.as_ref()?;
+            Some(&branches.nodes[branches.named(name)?])
+        });
+        let state = match (self.occupied.get(&tree.path), tree.files.len()) {
+            _ if tree.missing => "Its folder is gone".into(),
+            _ if tree.problem.is_some() => tree.problem.clone().unwrap_or_default(),
+            (Some(why), 0) => (*why).into(),
+            (Some(why), files) => format!("{}, {}", uncommitted(files), lower(why)),
+            (None, 0) => "Clean".into(),
+            (None, files) => uncommitted(files),
+        };
+        let state = match &why {
+            None => state,
+            Some(None) => "Drop to check it out".into(),
+            Some(Some(why)) => why.clone(),
+        };
+        let back = match tree.files.is_empty() {
+            true => theme::SELECTED,
+            false => theme::UNCOMMITTED,
+        };
+        let more = tree.files.len().saturating_sub(MOST_FILES);
+        let files = tree.files.iter().take(MOST_FILES).map(|(_, path)| {
+            let path = path.to_string();
+            let name = short(&path).to_owned();
+            div()
+                .font_family(theme::code_font())
+                .text_size(ui(12.))
+                .truncate()
+                .child(name)
+        });
+        let clash = node.is_some_and(|node| matches!(node.merge, Merge::Conflicts(_)));
+        let path = tree.path.clone();
+        let (target, can) = (path.clone(), tree.missing);
+        let view = cx.weak_entity();
+        let refuse = {
+            let view = view.clone();
+            let path = path.clone();
+            move |dragged: &dyn std::any::Any, _: &mut Window, cx: &mut App| {
+                let name = dragged.downcast_ref::<Dragged>();
+                let view = view.upgrade();
+                name.zip(view).is_some_and(|(name, view)| {
+                    let view = view.read(cx);
+                    let mut trees = view.branches.iter().flat_map(|b| &b.trees);
+                    trees.any(|tree| tree.path == path && view.refusal(&name.0, tree).is_none())
+                })
+            }
+        };
+        let tile = div()
+            .id(SharedString::from(format!("tree-{}", tree.path.display())))
+            .w(ui(208.))
+            .flex_none()
+            .h_full()
+            .p_3()
+            .flex()
+            .flex_col()
+            .rounded(px(5.))
+            .bg(rgb(back))
+            .border_2()
+            .border_color(rgb(if here { theme::TEXT } else { back }))
+            .when(refused, |tile| tile.opacity(0.45))
+            .when(!can, |tile| tile.cursor_pointer())
+            .can_drop(refuse)
+            .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(theme::ACCENT)))
+            .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
+                this.dragged = None;
+                this.check_out(&dragged.0, &target, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .child(ellipsis(tree.name.clone()))
+                    .children(here.then(|| muted("here"))),
+            )
+            .child(
+                div()
+                    .font_family(theme::code_font())
+                    .font_weight(FontWeight::BOLD)
+                    .truncate()
+                    .child(match (&tree.branch, &tree.head) {
+                        (Some(branch), _) => branch.clone(),
+                        (None, Some(head)) => format!("Commit {}", &head.as_str()[..8]),
+                        (None, None) => "No commit yet".into(),
+                    }),
+            )
+            .child(div().mt_1().font_weight(FontWeight::SEMIBOLD).child(state))
+            .children(files)
+            .children((more > 0).then(|| muted(format!("and {more} more"))))
+            .child(div().flex_1())
+            .children(clash.then(|| {
+                div()
+                    .text_color(rgb(theme::CONFLICT))
+                    .child("Conflicts with its base")
+            }))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if !can {
+                    cx.emit(MapEvent::Go(path.clone(), None));
+                }
+            }));
+        self.tile_menu(tile, tree, cx)
+    }
+
+    fn tile_menu(&self, tile: Stateful<Div>, tree: &Tree, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        let (path, branch) = (tree.path.clone(), tree.branch.clone());
+        let stays = match tree {
+            Tree { first: true, .. } => Some("it holds the repository".into()),
+            _ if tree.path == self.here => Some("this window shows it".into()),
+            Tree { locked: true, .. } => Some("it is locked".into()),
+            // Git can still forget about it.
+            Tree { missing: true, .. } => None,
+            _ => self.in_use(tree).map(|why| lower(&why)),
+        };
+        let (gone, here) = (tree.missing, tree.path == self.here);
+        tile.context_menu(move |menu, _, _| {
+            let (go, copy, show, remove) = (path.clone(), path.clone(), path.clone(), path.clone());
+            let menu = menu.item(
+                on_view(&view, "Go to this worktree", move |_, _, cx| {
+                    cx.emit(MapEvent::Go(go.clone(), None));
+                })
+                .disabled(gone || here),
+            );
+            let menu = match branch.clone() {
+                Some(branch) => menu.item(on_view(&view, "Show its branch", {
+                    move |this, _, cx| this.select(&branch, Part::Uncommitted, cx)
+                })),
+                None => menu,
+            };
+            let label = match &stays {
+                None => "Remove this worktree\u{2026}".into(),
+                Some(why) => format!("Remove this worktree ({why})"),
+            };
+            menu.separator()
+                .item(on_view(&view, "Copy path", move |_, _, cx| {
+                    let text = copy.display().to_string();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }))
+                .item(
+                    on_view(&view, "Show in file manager", move |_, _, cx| {
+                        cx.reveal_path(&show);
+                    })
+                    .disabled(gone),
+                )
+                .separator()
+                .item(
+                    on_view(&view, label, move |this, window, cx| {
+                        this.remove_tree(remove.clone(), window, cx);
+                    })
+                    .disabled(stays.is_some()),
+                )
+        })
+        .into_any_element()
+    }
+
+    fn new_tile(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.selected.as_ref()?;
+        let note = self.dragged.is_some().then_some("Drop to name it");
+        Some(
+            div()
+                .id("new-tree")
+                .w(ui(120.))
+                .flex_none()
+                .h_full()
+                .p_3()
+                .rounded(px(5.))
+                .bg(rgb(theme::PANEL))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::HOVERED)))
+                .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(theme::ACCENT)))
+                .on_drop(cx.listener(|this, dragged: &Dragged, window, cx| {
+                    this.dragged = None;
+                    this.start_tree(&dragged.0, window, cx);
+                }))
+                .child("New worktree\u{2026}")
+                .children(note.map(muted))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(name) = this.selected.clone() {
+                        this.start_tree(&name, window, cx);
+                    }
+                })),
+        )
+    }
+
+    fn side(&self, cx: &mut Context<Self>) -> AnyElement {
+        let panel = div()
+            .w(ui(SIDE_WIDTH))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::PANEL))
+            .border_l_1()
+            .border_color(rgb(theme::BORDER));
+        let (Some(branches), Some((index, node))) = (&self.branches, self.node()) else {
+            return panel.into_any_element();
+        };
+        let tree = branches.tree_with(&node.name);
+        let base = node.base.map(|base| &branches.nodes[base]);
+        let mut facts = vec![match tree {
+            Some(tree) => format!("In {}", tree.name),
+            None if node.local => "Not checked out".into(),
+            None => format!("Only on {}", node.remote.as_deref().unwrap_or("a remote")),
+        }];
+        facts.extend(base.map(|base| match node.behind {
+            0 => format!("Up to date with {}", short(&base.name)),
+            behind => format!("{behind} behind {}", short(&base.name)),
+        }));
+        if node.local {
+            facts.extend((node.unpushed > 0).then(|| format!("{} to push", node.unpushed)));
+            facts.extend((node.unpulled > 0).then(|| format!("{} to pull", node.unpulled)));
+            let remotes = branches.nodes.iter().any(|node| node.remote.is_some());
+            facts.extend((remotes && node.remote.is_none()).then(|| "Only here".into()));
+        }
+        let head = div()
+            .px_5()
+            .pt_5()
+            .child(
+                div()
+                    .font_family(theme::code_font())
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(ui(16.))
+                    .line_height(ui(22.))
+                    .child(node.name.clone()),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x_4()
+                    .children(facts.into_iter().map(muted)),
+            );
+        let files = tree.map_or(&[][..], |tree| &tree.files);
+        let part = match files.is_empty() {
+            true => Part::Commits,
+            false => self.part,
+        };
+        let tab = |label: String, this: Part, cx: &mut Context<Self>| {
+            segment(label, part == this).on_click(cx.listener(move |view, _, _, cx| {
+                view.part = this;
+                cx.notify();
+            }))
+        };
+        let commits = match node.main {
+            true => "Latest commits".into(),
+            false => format!("Commits {}", node.commits.len()),
+        };
+        let tabs = segments()
+            .children((!files.is_empty()).then(|| {
+                tab(
+                    format!("Uncommitted {}", files.len()),
+                    Part::Uncommitted,
+                    cx,
+                )
+            }))
+            .child(tab(commits, Part::Commits, cx));
+        let list: Vec<_> = match (part, tree) {
+            (Part::Uncommitted, Some(tree)) => tree
+                .files
+                .iter()
+                .enumerate()
+                .map(|(index, (mark, path))| self.file_row(index, *mark, path, tree, cx))
+                .collect(),
+            _ => {
+                let commits = node.commits.iter();
+                commits.map(|commit| self.commit_row(commit, cx)).collect()
+            }
+        };
+        let nothing = list.is_empty().then(|| {
+            let on = base.map_or("its base", |base| &base.name);
+            div()
+                .px_5()
+                .child(muted(format!("It has nothing that {on} does not have.")))
+        });
+        panel
+            .child(head)
+            .children(self.stack(branches, index, cx))
+            .children(merge_note(node, base))
+            .child(div().px_5().py_3().flex().child(tabs))
+            .child(
+                div()
+                    .id("details")
+                    .flex_1()
+                    .min_h_0()
+                    .pb_3()
+                    .overflow_y_scroll()
+                    .children(list)
+                    .children(nothing),
+            )
+            .child(self.actions(node, tree, cx))
+            .into_any_element()
+    }
+
+    /// What the branch builds on and what builds on it, one line each.
+    fn stack(
+        &self,
+        branches: &Branches,
+        selected: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        branches.nodes[selected].base?;
+        let line = self.line();
+        if line.len() < 3 {
+            return None;
+        }
+        let mut rows = Vec::new();
+        let mut open: Vec<_> = line
+            .iter()
+            .copied()
+            .filter(|&index| branches.nodes[index].base.is_none())
+            .map(|index| (index, 0))
+            .collect();
+        while let Some((index, depth)) = open.pop() {
+            let mut above: Vec<_> = branches.on(index).filter(|i| line.contains(i)).collect();
+            above.reverse();
+            open.extend(above.into_iter().map(|index| (index, depth + 1)));
+            let node = &branches.nodes[index];
+            let clash = matches!(node.merge, Merge::Conflicts(_));
+            let name = node.name.clone();
+            let row = div()
+                .id(SharedString::from(format!("stack-{name}")))
+                .h(ui(26.))
+                .pl(ui(20. + 16. * depth as f32))
+                .pr_5()
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::HOVERED)))
+                .when(index == selected, |row| row.bg(rgb(theme::SELECTED)))
+                .child(div().size(ui(9.)).flex_none().rounded_full().bg(rgb(
+                    match (clash, node.main) {
+                        (true, _) => theme::CONFLICT,
+                        (_, true) => theme::ACCENT,
+                        _ => theme::LINK,
+                    },
+                )))
+                .child(ellipsis(short(&name).to_owned()).font_family(theme::code_font()))
+                .child(
+                    muted(self.labels[index].1.clone())
+                        .when(clash, |note| note.text_color(rgb(theme::CONFLICT))),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select(&name, Part::Commits, cx);
+                }));
+            rows.push(row);
+        }
+        Some(div().mt_4().children(rows))
+    }
+
+    fn file_row(
+        &self,
+        index: usize,
+        mark: char,
+        path: &RepoPath,
+        tree: &Tree,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colour = match mark {
+            '+' => theme::ADDED,
+            '!' => theme::CONFLICT,
+            'D' => theme::REMOVED,
+            _ => theme::MUTED,
+        };
+        let (file, tree) = (path.clone(), tree.path.clone());
+        div()
+            .id(("uncommitted", index))
+            .h(ui(24.))
+            .px_5()
+            .flex()
+            .items_center()
+            .gap_3()
+            .font_family(theme::code_font())
+            .text_size(ui(12.5))
+            .child(
+                div()
+                    .w(ui(10.))
+                    .flex_none()
+                    .text_color(rgb(colour))
+                    .child(mark.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_start()
+                    .child(path.to_string()),
+            )
+            .when(mark != 'D', |row| {
+                row.cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::HOVERED)))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(MapEvent::Go(tree.clone(), Some(file.clone())));
+                    }))
+            })
+            .into_any_element()
+    }
+
+    fn commit_row(&self, commit: &Commit, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.commit.as_ref() == Some(&commit.oid);
+        let files = open.then(|| self.files.get(&commit.oid)).flatten();
+        let details = files.map(|files| {
+            let lines = files.as_ref().map(|files| {
+                files.iter().map(|(path, lines)| {
+                    let path = div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_start()
+                        .child(path.to_string());
+                    let part = |count: usize, sign: &str, colour| {
+                        (count > 0).then(|| {
+                            div()
+                                .flex_none()
+                                .text_color(rgb(colour))
+                                .child(format!("{sign}{count}"))
+                        })
+                    };
+                    let (added, removed) = lines.unwrap_or_default();
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(path)
+                        .children(part(added, "+", theme::ADDED))
+                        .children(part(removed, "\u{2212}", theme::REMOVED))
+                        .children(lines.is_none().then(|| muted("binary")))
+                })
+            });
+            let about = format!("{} by {}", &commit.oid.as_str()[..8], commit.author);
+            div()
+                .pl(ui(40.))
+                .pr_5()
+                .pb_2()
+                .text_size(ui(12.))
+                .child(muted(about))
+                .children(files.is_none().then(|| muted("Reading")))
+                .child(
+                    div()
+                        .font_family(theme::code_font())
+                        .children(lines.into_iter().flatten()),
+                )
+        });
+        let clicked = commit.clone();
+        let row = div()
+            .id(SharedString::from(format!("commit-{}", commit.oid)))
+            .min_h(ui(28.))
+            .px_5()
+            .flex()
+            .items_center()
+            .gap_3()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::HOVERED)))
+            .child(
+                div()
+                    .size(ui(8.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(if open { theme::TEXT } else { theme::ACCENT })),
+            )
+            .child(ellipsis(commit.title.clone()))
+            .child(muted(ago(commit.time)).text_size(ui(12.)))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_commit(&clicked, cx)));
+        div()
+            .when(open, |entry| entry.bg(rgb(theme::CURRENT_CHANGE)))
+            .child(row)
+            .children(details)
+            .into_any_element()
+    }
+
+    fn actions(&self, node: &Node, tree: Option<&Tree>, cx: &mut Context<Self>) -> Div {
+        let bar = div()
+            .flex_none()
+            .px_5()
+            .py_3()
+            .bg(rgb(theme::CHROME))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER));
+        match &self.sheet {
+            Sheet::Closed => {
+                let first = match tree {
+                    Some(tree) if tree.path == self.here => None,
+                    Some(tree) => {
+                        let path = tree.path.clone();
+                        let go = button("go", format!("Go to {}", tree.name), true);
+                        Some(go.on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(MapEvent::Go(path.clone(), None));
+                        })))
+                    }
+                    None => Some(button("where", "Check out in\u{2026}", true).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.sheet = Sheet::Where;
+                            cx.notify();
+                        }),
+                    )),
+                };
+                let new = button("new", "New worktree\u{2026}", first.is_none());
+                let name = node.name.clone();
+                let new = new.on_click(cx.listener(move |this, _, window, cx| {
+                    this.start_tree(&name, window, cx);
+                }));
+                bar.flex().gap_2().children(first).child(new)
+            }
+            Sheet::Where => {
+                let trees = self.branches.iter().flat_map(|branches| &branches.trees);
+                let rows = trees.enumerate().map(|(index, tree)| {
+                    let why = self.refusal(&node.name, tree);
+                    let (name, path) = (node.name.clone(), tree.path.clone());
+                    let on = tree.branch.as_deref().map_or("no branch", short);
+                    let note = why.clone().unwrap_or(format!("Clean, on {on}"));
+                    div()
+                        .id(("where", index))
+                        .h(ui(28.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .rounded(px(4.))
+                        .map(|row| match why {
+                            Some(_) => row.opacity(0.6),
+                            None => row
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::PRESSED)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.check_out(&name, &path, cx);
+                                })),
+                        })
+                        .child(ellipsis(tree.name.clone()))
+                        .child(muted(note))
+                });
+                bar.child(div().pb_1().child(muted("In which worktree?")))
+                    .children(rows.collect::<Vec<_>>())
+                    .child(div().pt_2().flex().child(self.cancel(cx)))
+            }
+            Sheet::New(new) => bar.child(self.new_tree(node, new, tree.is_some(), cx)),
+        }
+    }
+
+    fn cancel(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        button("cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+            this.sheet = Sheet::Closed;
+            cx.notify();
+        }))
+    }
+
+    fn new_tree(
+        &self,
+        node: &Node,
+        new: &NewTree,
+        taken: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let choice = |label: String, branch: bool, cx: &mut Context<Self>| {
+            segment(label, new.branch == branch).on_click(cx.listener(move |this, _, _, cx| {
+                if let Sheet::New(new) = &mut this.sheet {
+                    new.branch = branch;
+                }
+                cx.notify();
+            }))
+        };
+        let same = (!taken).then(|| choice("This branch".into(), false, cx));
+        let choices = segments()
+            .children(same)
+            .child(choice("A new branch".into(), true, cx));
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(muted(label).w(ui(56.)))
+                .child(div().flex_1().min_w_0().child(Input::new(input).h(ui(26.))))
+        };
+        let start = match (new.branch, node.commits.first()) {
+            (true, Some(commit)) => format!(
+                "It starts from \u{201c}{}\u{201d}, the last commit of {}. ",
+                commit.title,
+                short(&node.name)
+            ),
+            (true, None) => format!("It starts where {} is. ", short(&node.name)),
+            (false, _) => String::new(),
+        };
+        let files = self.branches.iter().flat_map(|branches| &branches.trees);
+        let files = files.filter(|tree| !tree.files.is_empty()).count();
+        let stay = match files {
+            0 => "",
+            _ => "Uncommitted files stay in the worktrees they are in.",
+        };
+        let ready = !new.folder.read(cx).value().trim().is_empty()
+            && (!new.branch || !new.name.read(cx).value().trim().is_empty());
+        let create = button("create", "Create", true)
+            .when(!ready, |button| button.opacity(0.5))
+            .on_click(cx.listener(|this, _, _, cx| this.make_tree(cx)));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().flex().child(choices))
+            .children(new.branch.then(|| field("Branch", &new.name)))
+            .child(field("Folder", &new.folder))
+            .child(muted(format!("In {}", self.beside().display())))
+            .children(
+                (!start.is_empty() || !stay.is_empty()).then(|| muted(format!("{start}{stay}"))),
+            )
+            .child(div().flex().gap_2().child(create).child(self.cancel(cx)))
+    }
+}
+
+/// A line from a branch to what it builds on.
+struct Edge {
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+    start: Pixels,
+    end: Pixels,
+    on: bool,
+    clash: bool,
+    faded: bool,
+}
+
+impl Edge {
+    fn paint(&self, origin: Point<Pixels>, window: &mut Window) {
+        let (from, to) = (origin + self.from, origin + self.to);
+        let (across, down) = (f32::from(to.x - from.x), f32::from(to.y - from.y));
+        let length = across.hypot(down).max(1.);
+        let (across, down) = (across / length, down / length);
+        let at = |far: Pixels, aside: Pixels| {
+            point(
+                from.x + far * across - aside * down,
+                from.y + far * down + aside * across,
+            )
+        };
+        let mut line = |a: Point<Pixels>, b: Point<Pixels>, colour: theme::Color| {
+            let mut path = PathBuilder::stroke(px(if self.on { 3.5 } else { 2. }));
+            path.move_to(a);
+            path.line_to(b);
+            if let Ok(path) = path.build() {
+                let mut colour = rgb(colour);
+                if self.faded {
+                    colour.a = 0.2;
+                }
+                window.paint_path(path, colour);
+            }
+        };
+        let end = px(length) - self.end;
+        let plain = if self.on { theme::TEXT } else { theme::PRESSED };
+        if !self.clash {
+            line(at(self.start, px(0.)), at(end, px(0.)), plain);
+            return;
+        }
+        // It ends short of the base, at two bars that do not meet.
+        let (stop, go) = (self.start + ui(10.), self.start + ui(20.));
+        let bar = ui(8.);
+        line(at(self.start, px(0.)), at(stop, px(0.)), theme::ACCENT);
+        line(at(stop, -bar), at(stop, bar), theme::ACCENT);
+        line(at(go, -bar), at(go, bar), theme::CONFLICT);
+        line(at(go, px(0.)), at(end, px(0.)), theme::CONFLICT);
+    }
+}
+
+fn lower(text: &str) -> String {
+    let mut text = text.to_owned();
+    if let Some(first) = text.get_mut(..1) {
+        first.make_ascii_lowercase();
+    }
+    text
+}
+
+fn uncommitted(files: usize) -> String {
+    count(files, "uncommitted file")
+}
+
+fn on_view(
+    view: &WeakEntity<MapView>,
+    label: impl Into<SharedString>,
+    act: impl Fn(&mut MapView, &mut Window, &mut Context<MapView>) + 'static,
+) -> PopupMenuItem {
+    let view = view.clone();
+    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        // Fails only if the window has closed.
+        let _ = view.update(cx, |view, cx| act(view, window, cx));
+    })
+}
+
+fn button(id: &'static str, label: impl Into<SharedString>, main: bool) -> Stateful<Div> {
+    let back = if main { theme::PRESSED } else { theme::HOVERED };
+    div()
+        .id(id)
+        .h(ui(28.))
+        .px_3()
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .bg(rgb(back))
+        .hover(|style| style.bg(rgb(theme::SELECTED)))
+        .child(label.into())
+}
+
+/// Says what merging the branch into its base would do.
+fn merge_note(node: &Node, base: Option<&Node>) -> Option<Div> {
+    let base = short(&base?.name);
+    if node.commits.is_empty() {
+        return None;
+    }
+    let (back, title, files) = match &node.merge {
+        Merge::Clean => (
+            theme::CURRENT_CHANGE,
+            format!("Merges cleanly into {base}"),
+            &[][..],
+        ),
+        Merge::Conflicts(files) => (
+            theme::CONFLICT_BACK,
+            format!("Conflicts with {base} in {}", count(files.len(), "file")),
+            &files[..],
+        ),
+        Merge::Unknown(_) => (
+            theme::CURRENT_CHANGE,
+            format!("Git could not tell whether it conflicts with {base}"),
+            &[][..],
+        ),
+    };
+    let more = files.len().saturating_sub(6);
+    let names = files.iter().take(6).map(|path| {
+        div()
+            .font_family(theme::code_font())
+            .text_size(ui(12.))
+            .truncate()
+            .child(path.to_string())
+    });
+    Some(
+        div()
+            .mx_5()
+            .mt_4()
+            .px_3()
+            .py_2()
+            .rounded(px(4.))
+            .bg(rgb(back))
+            .child(title)
+            .children(names)
+            .children((more > 0).then(|| muted(format!("and {more} more")))),
+    )
+}
+
+/// The two lines beside a branch.
+fn label(branches: &Branches, index: usize) -> (String, String) {
+    let node = &branches.nodes[index];
+    let name = short(&node.name);
+    let name = match name.chars().count() > MOST_LETTERS {
+        true => name
+            .chars()
+            .take(MOST_LETTERS - 1)
+            .chain(['\u{2026}'])
+            .collect(),
+        false => name.to_owned(),
+    };
+    let note = match node {
+        Node {
+            merge: Merge::Conflicts(_),
+            ..
+        } => "conflicts".into(),
+        Node { default: true, .. } => "default branch".into(),
+        Node { main: true, .. } => match branches.on(index).count() {
+            0 => ago(node.time),
+            1 => "1 branch".into(),
+            branches => format!("{branches} branches"),
+        },
+        _ => ago(node.time),
+    };
+    (name, note)
+}
+
+fn files_in(repository: &Repository, commit: &Commit) -> verso_git::Result<Vec<FileLines>> {
+    let changes = repository.changes_in(commit)?;
+    let files = changes.files.into_iter().filter_map(|file| {
+        let path = file.after.as_ref().or(file.before.as_ref())?.path.clone();
+        let lines = match file.body {
+            Body::Binary => None,
+            Body::Text(hunks) => {
+                let lines = hunks.iter().flat_map(|hunk| &hunk.lines);
+                Some(
+                    lines.fold((0, 0), |(added, removed), line| match line.origin {
+                        LineOrigin::Added { .. } => (added + 1, removed),
+                        LineOrigin::Removed { .. } => (added, removed + 1),
+                        LineOrigin::Context { .. } => (added, removed),
+                    }),
+                )
+            }
+        };
+        Some((path, lines))
+    });
+    Ok(files.collect())
+}
+
+impl Render for MapView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn = true;
+        // The branches are placed for the room there is.
+        self.origin(window);
+        if self.asleep {
+            self.follow(cx);
+        }
+        if !cx.has_active_drag() {
+            self.dragged = None;
+        }
+        let page = div().size_full().flex().bg(rgb(theme::EDITOR));
+        if let Some(problem) = &self.problem {
+            return page.child(notice(problem.clone()));
+        }
+        let Some(branches) = &self.branches else {
+            return page.child(notice("Reading the branches"));
+        };
+        let top = self.top_bar(branches).into_any_element();
+        let map = self.map(window, cx);
+        page.flex_col().child(top).child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(map)
+                        .child(self.tiles(cx)),
+                )
+                .child(self.side(cx)),
+        )
+    }
+}

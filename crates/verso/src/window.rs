@@ -8,6 +8,7 @@ use crate::code::{CodePane, Pane, check_mark};
 use crate::command::{Command, Group, Run};
 use crate::find::Find;
 use crate::language::Languages;
+use crate::map::MapView;
 #[cfg(test)]
 use crate::model_settings::ModelSettings;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
@@ -23,10 +24,10 @@ use crate::watch::Watch;
 use futures::StreamExt;
 use futures::future::Either;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle,
-    FontWeight, IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, Pixels, PromptLevel,
-    Render, ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window, deferred,
-    div, prelude::*, px, svg, uniform_list,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, FontWeight, IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, Pixels,
+    PromptLevel, Render, ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window,
+    deferred, div, prelude::*, px, svg, uniform_list,
 };
 use gpui_base::{TextSelection, TextSelectionLayer};
 use gpui_component::GlobalState;
@@ -98,6 +99,18 @@ pub enum Mode {
 /// unless the file was rendered.
 pub(crate) type Place = (RepoPath, bool, Option<usize>);
 
+/// What one worktree asks of the window that shows it.
+pub(crate) enum WindowEvent {
+    /// Show this folder.
+    Open(Repository),
+    /// Show another worktree that is open already.
+    Go(PathBuf),
+    Quit,
+}
+
+impl EventEmitter<WindowEvent> for VersoWindow {}
+
+/// Everything about one worktree: its files, changes and chats.
 pub struct VersoWindow {
     pub(crate) repository: Arc<Repository>,
     pub(crate) snapshot: Option<Snapshot>,
@@ -131,7 +144,6 @@ pub struct VersoWindow {
     pub(crate) room: Room,
     pub(crate) reviewed: Reviewed,
     pub(crate) by_purpose: ByPurpose,
-    reviews: Option<PathBuf>,
     /// How changes were last shown: as a list or a tree.
     changes_panel: Files,
     sidebar: bool,
@@ -152,6 +164,15 @@ pub struct VersoWindow {
     pub(crate) layout: Layout,
     focus: FocusHandle,
     watching: Task<()>,
+    map: Option<Entity<MapView>>,
+    /// Whether the map of branches is shown instead of files and chats.
+    pub(crate) map_open: bool,
+    /// Whether this is the worktree on screen, which decides the menus.
+    active: bool,
+    /// What an agent in another worktree wants, and where it is.
+    elsewhere: Option<(PathBuf, SharedString)>,
+    /// A file to open as soon as the repository has been read.
+    wanted: Option<RepoPath>,
 }
 
 impl VersoWindow {
@@ -180,7 +201,6 @@ impl VersoWindow {
             places_ahead: Vec::new(),
             reviewed: Reviewed::open(reviews.as_deref(), &root),
             by_purpose: ByPurpose::open(purposes.as_deref(), &root),
-            reviews,
             servers,
             repository: Arc::new(repository),
             snapshot: None,
@@ -209,8 +229,12 @@ impl VersoWindow {
             layout: Layout::Code,
             focus,
             watching: Task::ready(()),
+            map: None,
+            map_open: false,
+            active: true,
+            elsewhere: None,
+            wanted: None,
         };
-        Self::guard_closing(window, cx);
         cx.observe_self(Self::update_menus).detach();
         settings::observe(cx, window, |this, _, cx| this.use_settings(cx));
         cx.observe_window_appearance(window, |this, _, cx| {
@@ -221,6 +245,59 @@ impl VersoWindow {
         this.use_settings(cx);
         this.watch(cx);
         this
+    }
+
+    /// Uses the map that all worktrees of the repository share.
+    pub(crate) fn set_map(&mut self, map: Entity<MapView>) {
+        self.map = Some(map);
+    }
+
+    /// Puts it on screen or takes it off. It goes on working either way.
+    pub(crate) fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.active = active;
+        if active {
+            // The menus still show what the other one could do.
+            self.menu_state.clear();
+            self.map_open = false;
+            self.focus_code();
+            cx.notify();
+        }
+    }
+
+    /// Ends the language servers. They start again when they are needed.
+    pub(crate) fn rest_languages(&mut self, cx: &App) {
+        let root = self.repository.root().to_owned();
+        self.languages = Arc::new(Languages::new(root, settings::get(cx).servers()));
+    }
+
+    pub(crate) fn set_elsewhere(
+        &mut self,
+        elsewhere: Option<(PathBuf, SharedString)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.elsewhere != elsewhere {
+            self.elsewhere = elsewhere;
+            cx.notify();
+        }
+    }
+
+    /// Opens a file, now or once it is known which there are.
+    pub(crate) fn open_soon(&mut self, path: RepoPath, cx: &mut Context<Self>) {
+        self.map_open = false;
+        if self.snapshot.is_some() {
+            self.open_path(&path, cx);
+        } else {
+            self.wanted = Some(path);
+        }
+    }
+
+    fn show_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let repository = self.repository.clone();
+        self.map
+            .get_or_insert_with(|| cx.new(|cx| MapView::new(repository, window, cx)));
+        self.map_open = true;
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     fn use_settings(&mut self, cx: &mut Context<Self>) {
@@ -344,7 +421,8 @@ impl VersoWindow {
         // Files that match the commit change with it, for example when another
         // branch is checked out.
         let moved = self.snapshot.as_ref().map(|s| &s.head) != Some(&snapshot.head);
-        let start = snapshot.files.first().filter(|_| first).cloned();
+        let start = snapshot.files.first();
+        let start = start.filter(|_| first && !self.map_open).cloned();
         self.snapshot = Some(snapshot);
         self.arrange();
         self.follow_changes(cx);
@@ -354,6 +432,11 @@ impl VersoWindow {
             self.open(file, cx);
             self.layout = layout;
         }
+        if let Some(path) = self.wanted.take() {
+            self.open_path(&path, cx);
+        }
+        let branch = self.snapshot.as_ref().and_then(|s| s.branch.clone());
+        self.chats.on_branch(branch.as_deref(), cx);
         cx.notify();
     }
 
@@ -407,6 +490,7 @@ impl VersoWindow {
 
     pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
         self.layout = layout;
+        self.map_open = false;
         cx.notify();
     }
 
@@ -486,6 +570,7 @@ impl VersoWindow {
             Command::MarkReviewed => self.reads_code() && self.code().has_changes(),
             Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
             Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
+            Command::CloseTab if self.map_open => true,
             Command::CloseTab if self.in_chats() => self.chats.can_close(cx),
             Command::CloseTab => match self.tab {
                 Tab::Code => !self.tabs.is_empty(),
@@ -502,6 +587,7 @@ impl VersoWindow {
             | Command::SearchCommands
             | Command::ShowFiles
             | Command::ShowChanges
+            | Command::ShowBranches
             | Command::ToggleSidebar
             | Command::ChangesAsList
             | Command::ChangesAsTree
@@ -528,6 +614,7 @@ impl VersoWindow {
             Command::ChangesAsList => self.changes_panel == Files::List,
             Command::ChangesAsTree => self.changes_panel == Files::Tree,
             Command::ChangesByPurpose => self.changes_panel == Files::Purpose,
+            Command::ShowBranches => self.map_open,
             Command::OldCodeBelow => self.code().mode() == Mode::Below,
             Command::OldCodeInPlace => self.code().mode() == Mode::InPlace,
             Command::OldCodeUnfolded => self.code().mode() == Mode::Unfolded,
@@ -541,11 +628,32 @@ impl VersoWindow {
         if !self.can_run(command, cx) {
             return;
         }
+        let stays = matches!(
+            command,
+            Command::OpenFolder
+                | Command::Quit
+                | Command::Save
+                | Command::SaveAll
+                | Command::StopAgent
+                | Command::OpenSettingsFile
+                | Command::ShowBranches
+                | Command::SearchCommands
+                | Command::GoToFile
+                | Command::GoToSymbol
+                | Command::OpenChat
+        );
+        // Everything else is about what the map hides.
+        if self.map_open && !stays {
+            self.map_open = false;
+            cx.notify();
+            if matches!(command, Command::CloseTab | Command::ToggleSidebar) {
+                return;
+            }
+        }
         match command {
             Command::OpenFolder => self.choose_folder(window, cx),
-            Command::Quit => {
-                self.before_leaving(window, cx, |_, _, cx| cx.quit());
-            }
+            Command::Quit => cx.emit(WindowEvent::Quit),
+            Command::ShowBranches => self.show_map(window, cx),
             Command::Save => self.save_current(window, cx),
             Command::SaveAll => {
                 let unsaved = self.unsaved();
@@ -696,12 +804,14 @@ impl VersoWindow {
 
     /// Makes room for the files if only the chats are visible.
     pub(crate) fn show_code(&mut self) {
+        self.map_open = false;
         if self.layout == Layout::Agent {
             self.layout = Layout::Both;
         }
     }
 
     pub(crate) fn show_agent(&mut self, cx: &mut Context<Self>) {
+        self.map_open = false;
         if self.layout == Layout::Code {
             self.set_layout(Layout::Both, cx);
         }
@@ -758,6 +868,9 @@ impl VersoWindow {
 
     /// Rebuilds the menus if a command became available, unavailable, on or off.
     fn update_menus(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
         let state = Command::ALL
             .iter()
             .map(|&c| (self.can_run(c, cx), self.is_on(c)));
@@ -895,50 +1008,14 @@ impl VersoWindow {
                 Ok(Ok(None)) | Err(_) => return,
             };
             // Fails only if the window has closed.
-            let _ = this.update_in(cx, |this, window, cx| match repository {
-                Ok(repository) => {
-                    this.before_leaving(window, cx, |this, window, cx| {
-                        this.switch_to(repository, window, cx);
-                    });
-                }
+            let _ = this.update_in(cx, |_, window, cx| match repository {
+                Ok(repository) => cx.emit(WindowEvent::Open(repository)),
                 Err(error) => {
                     warn("This folder could not be opened", &error, window, cx);
                 }
             });
         })
         .detach();
-    }
-
-    /// Shows another repository in this window.
-    fn switch_to(&mut self, repository: Repository, window: &mut Window, cx: &mut Context<Self>) {
-        window.set_window_title(&title(&repository));
-        let root = repository.root().to_owned();
-        let servers = settings::get(cx).servers();
-        self.languages = Arc::new(Languages::new(root.clone(), servers));
-        self.reviewed = Reviewed::open(self.reviews.as_deref(), &root);
-        for pane in self.chats.panes(cx) {
-            pane.save();
-        }
-        self.chats = Chats::open(&root, window, cx);
-        self.search = None;
-        self.places_behind.clear();
-        self.places_ahead.clear();
-        self.repository = Arc::new(repository);
-        // The page is partly about the repository.
-        self.settings = None;
-        self.snapshot = None;
-        self.problem = None;
-        self.preferred_base = None;
-        self.tabs.clear();
-        self.current = 0;
-        self.find = None;
-        self.panel = self.changes_panel;
-        self.closed.clear();
-        self.opened.clear();
-        self.tab = Tab::Code;
-        self.arrange();
-        self.watch(cx);
-        cx.notify();
     }
 
     pub(crate) fn files(&self) -> &[ChangedFile] {
@@ -976,7 +1053,10 @@ impl VersoWindow {
     fn icon_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let changes = self.panel.shows_changes();
         let icon = |path: &'static str, command: Command, on: bool, cx: &mut Context<Self>| {
-            let on = on && self.sidebar;
+            let on = match command {
+                Command::ShowBranches => on,
+                _ => on && self.sidebar && !self.map_open,
+            };
             let colour = if on { theme::TEXT } else { theme::LINE_NUMBER };
             let edge = if on { theme::TEXT } else { theme::PANEL };
             let button = div()
@@ -1018,6 +1098,12 @@ impl VersoWindow {
                 "icons/git-branch.svg",
                 Command::ShowChanges,
                 changes,
+                cx,
+            ))
+            .child(icon(
+                "icons/git-graph.svg",
+                Command::ShowBranches,
+                self.map_open,
                 cx,
             ))
     }
@@ -1384,6 +1470,16 @@ impl VersoWindow {
                 format!("{branch}, compared with {base}")
             }))
             .child(div().flex_1())
+            .children(self.elsewhere.clone().map(|(path, what)| {
+                div()
+                    .id("elsewhere")
+                    .cursor_pointer()
+                    .text_color(rgb(theme::TEXT))
+                    .child(what)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(WindowEvent::Go(path.clone()));
+                    }))
+            }))
             .children(self.chats.state(cx).map(|(chat, state)| {
                 div()
                     .id("agent-state")
@@ -1404,8 +1500,9 @@ impl Render for VersoWindow {
         theme::set_component_scale(window);
         self.note_focus(window, cx);
         self.room = (self.layout, self.sidebar, window.viewport_size().width);
-        let code = self.layout != Layout::Agent;
-        let agent = self.layout != Layout::Code;
+        let map = self.map.clone().filter(|_| self.map_open);
+        let code = self.layout != Layout::Agent && map.is_none();
+        let agent = self.layout != Layout::Code && map.is_none();
         div()
             .size_full()
             .relative()
@@ -1437,6 +1534,10 @@ impl Render for VersoWindow {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    .when_some(map, |row, map| {
+                        row.child(self.icon_bar(cx))
+                            .child(div().flex_1().min_w_0().h_full().child(map))
+                    })
                     .when(code, |row| {
                         let panel = self.sidebar.then(|| self.changes_panel(cx));
                         let files = div()
@@ -1498,7 +1599,8 @@ pub(crate) fn warn(title: &str, detail: &str, window: &mut Window, cx: &mut App)
 }
 
 pub(crate) fn title(repository: &Repository) -> String {
-    let name = repository.root().file_name().unwrap_or_default();
+    let root = repository.root();
+    let name = root.file_name().unwrap_or(root.as_os_str());
     format!("{} - Verso", name.to_string_lossy())
 }
 

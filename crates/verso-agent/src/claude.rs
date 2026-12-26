@@ -10,6 +10,7 @@ use crate::{
 };
 use base64::prelude::{BASE64_STANDARD, Engine};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// Longer output is of no use in a conversation.
@@ -123,7 +124,11 @@ pub fn hello(guarded: bool) -> Value {
     request("hello", hello)
 }
 
-fn notice_text(notice: Notice) -> &'static str {
+/// How the notice about another branch begins, up to its name.
+const BRANCH: &str = "<system-reminder>\nThe user has checked out another branch in this folder \
+                      since your last turn: ";
+
+fn notice_text(notice: &Notice) -> Cow<'static, str> {
     match notice {
         Notice::Side => {
             "<system-reminder>\nFrom here on this is a side chat: a copy of the conversation so \
@@ -132,12 +137,19 @@ fn notice_text(notice: Notice) -> &'static str {
              anything. If a change is wanted, point to the button \"Allow changes\" above the \
              message. A step without a result was still running when the copy was made, and may \
              have ended since.\n</system-reminder>"
+                .into()
         }
         Notice::Ordinary => {
             "<system-reminder>\nThe user has made this side chat an ordinary chat. Files can be \
              changed and commands run again, with the usual permissions. The original may still be \
              at work in the same folder.\n</system-reminder>"
+                .into()
         }
+        Notice::Branch(name) => format!(
+            "{BRANCH}{name}\nFiles may differ from what you have read, so read them again before \
+             you rely on them. Do not switch back on your own.\n</system-reminder>"
+        )
+        .into(),
     }
 }
 
@@ -147,10 +159,11 @@ pub fn notice(message: &Value) -> Option<Notice> {
         .iter()
         .filter_map(|block| block["text"].as_str());
     let mut notices = texts.filter_map(|text| {
+        if let Some(rest) = text.strip_prefix(BRANCH) {
+            return Some(Notice::Branch(rest.lines().next()?.to_owned()));
+        }
         let known = [Notice::Side, Notice::Ordinary];
-        known
-            .into_iter()
-            .find(|notice| text == notice_text(*notice))
+        known.into_iter().find(|notice| text == notice_text(notice))
     });
     notices.next()
 }
@@ -205,7 +218,7 @@ pub fn message(text: &str, images: &[Image], notice: Option<Notice>) -> Value {
         }));
     }
     if let Some(notice) = notice {
-        let notice = json!({ "type": "text", "text": notice_text(notice) });
+        let notice = json!({ "type": "text", "text": notice_text(&notice) });
         // Claude Code takes the first text for what the user wrote, but looks
         // for a command in the last.
         let place = if text.starts_with('/') {
@@ -740,6 +753,13 @@ mod tests {
         assert_eq!(step("Bash", json!({ "command": "rm a" })), (true, false));
         assert_eq!(step("Bash", json!({ "command": "ls" })), (false, false));
         assert_eq!(hello(false)["request"]["hooks"], Value::Null);
+    }
+
+    #[test]
+    fn a_notice_names_the_branch() {
+        let told = Notice::Branch("feat/one".into());
+        let message = message("Go on", &[], Some(told.clone()));
+        assert_eq!(notice(&message), Some(told));
     }
 
     #[test]

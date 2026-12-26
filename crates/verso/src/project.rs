@@ -14,7 +14,7 @@ use verso_git::{
 use verso_review::Block;
 
 /// Branches that work is usually based on, in order of preference.
-const MAIN_BRANCHES: [&str; 4] = ["main", "master", "origin/main", "origin/master"];
+pub(crate) const MAIN_BRANCHES: [&str; 4] = ["main", "master", "origin/main", "origin/master"];
 
 /// What the working tree is compared with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

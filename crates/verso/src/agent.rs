@@ -185,6 +185,11 @@ impl AgentPane {
         self.talk.session.as_deref()
     }
 
+    /// Notes which branch is checked out in its folder.
+    pub fn on_branch(&mut self, branch: Option<&str>) {
+        self.talk.on_branch(branch);
+    }
+
     /// What to tell a reader who is looking at something else.
     pub fn state(&self) -> Option<&'static str> {
         match self.talk.turn() {
@@ -271,7 +276,7 @@ impl AgentPane {
         });
         self.prepare(cx);
         if let Some(session) = &self.session {
-            session.send(text, self.talk.images_in(text), self.talk.notice);
+            session.send(text, self.talk.images_in(text), self.talk.notice.clone());
         }
     }
 
