@@ -899,19 +899,75 @@ impl MapView {
             .into_any_element()
     }
 
+    /// What the shapes on the map mean, each beside a small one of its own.
     fn legend(&self) -> impl IntoElement {
-        let lines = [
-            "Square: checked out",
-            "Dots: commits",
-            "Broken line: conflicts",
-            "Drag a branch onto a worktree to check it out",
-        ];
+        let dot = |size: f32, colour| {
+            div()
+                .size(ui(size))
+                .flex_none()
+                .rounded_full()
+                .bg(rgb(colour))
+        };
+        let checked_out = div()
+            .size(ui(16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(ui(4.))
+            .border(px(1.5))
+            .border_color(rgb(theme::TEXT))
+            .child(dot(8., theme::ACCENT));
+        let commits = div()
+            .flex()
+            .gap(ui(2.))
+            .children((0..3).map(|_| dot(6., theme::ACCENT)));
+        let line = |colour| div().w(ui(7.)).h(px(2.)).bg(rgb(colour));
+        let bar = |colour| div().w(px(2.)).h(ui(12.)).bg(rgb(colour));
+        let conflicts = div()
+            .flex()
+            .items_center()
+            .child(line(theme::ACCENT))
+            .child(bar(theme::ACCENT))
+            .child(div().w(ui(5.)))
+            .child(bar(theme::CONFLICT))
+            .child(line(theme::CONFLICT));
+        let row = |symbol: AnyElement, text: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(ui(26.))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .child(symbol),
+                )
+                .child(muted(text))
+        };
+        let drag = icon("move", 15., theme::MUTED);
         div()
             .absolute()
-            .left(ui(16.))
-            .bottom(ui(10.))
+            .left(ui(12.))
+            .bottom(ui(12.))
+            .px_2()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded(px(5.))
+            .bg(rgb(theme::PANEL))
+            .border_1()
+            .border_color(rgb(theme::ROW_LINE))
             .text_size(ui(11.5))
-            .children(lines.map(muted))
+            .child(row(checked_out.into_any_element(), "Checked out"))
+            .child(row(commits.into_any_element(), "Commits"))
+            .child(row(conflicts.into_any_element(), "Conflicts"))
+            .child(row(
+                drag.into_any_element(),
+                "Drag a branch onto a worktree to check it out",
+            ))
     }
 
     fn message(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
