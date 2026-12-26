@@ -153,6 +153,12 @@ impl Workspaces {
             MapEvent::Review(path, base) => {
                 this.go(path, What::Changes(base.clone()), window, cx);
             }
+            MapEvent::Commit(commit, file) => {
+                // Every worktree has all commits.
+                this.current().clone().update(cx, |view, cx| {
+                    view.show_commit(commit.clone(), file.clone(), window, cx);
+                });
+            }
             MapEvent::Changed(path) => {
                 // It need not wait until it looks by itself.
                 if let Some(open) = this.open.iter().find(|open| open.root == *path) {

@@ -1,7 +1,9 @@
 //! The popup that finds files by name and commands.
 
+use crate::branches::ago;
 use crate::command::Command;
 use crate::language::Languages;
+use crate::project::short;
 use crate::search::{Hit, on_thread};
 use crate::theme::{self, rgb, ui};
 use crate::tree::Folder;
@@ -23,6 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use verso_agent::Chat;
 use verso_core::RepoPath;
+use verso_git::{Commit, Repository};
 use verso_lang::{Cancel, Symbol, SymbolKind};
 
 /// Text starting with this searches commands instead of files.
@@ -31,9 +34,13 @@ const COMMAND_PREFIX: char = '>';
 const SYMBOL_PREFIX: char = '@';
 /// Text starting with this searches earlier chats with the agent.
 const CHAT_PREFIX: char = '#';
+/// Text starting with this searches commits.
+const COMMIT_PREFIX: char = '!';
 /// Nobody reads further than this; typing more is quicker.
 const MAX_RESULTS: usize = 200;
 const ROW_HEIGHT: f32 = 26.;
+/// How many commits before the current one are searched by title.
+const MOST_COMMITS: usize = 5000;
 /// Asking a language server for half a word is a waste.
 const PAUSE: Duration = Duration::from_millis(150);
 const VISIBLE_ROWS: usize = 14;
@@ -58,6 +65,7 @@ pub struct Sources {
     pub files: Option<Arc<Folder>>,
     pub languages: Arc<Languages>,
     pub root: PathBuf,
+    pub repository: Arc<Repository>,
     /// The chat that is shown already.
     pub chat: Option<String>,
     /// The chats that have a tab.
@@ -69,6 +77,7 @@ pub struct Palette {
     sources: Sources,
     /// Read when they are first searched.
     chats: Option<Arc<Vec<Chat>>>,
+    commits: Option<Arc<Vec<Commit>>>,
     /// Why there are no results.
     note: SharedString,
     cancel: Cancel,
@@ -87,6 +96,7 @@ enum Found {
     File { path: RepoPath, changed: bool },
     Symbol { name: SharedString, hit: Hit },
     Chat(Chat),
+    Commit(Commit),
 }
 
 /// What the popup searches when it opens.
@@ -96,6 +106,7 @@ pub enum Kind {
     Commands,
     Symbols,
     Chats,
+    Commits,
 }
 
 pub enum PaletteEvent {
@@ -103,6 +114,7 @@ pub enum PaletteEvent {
     Open(RepoPath),
     Go(Hit),
     Chat(Chat),
+    Commit(Commit),
     Close,
 }
 
@@ -111,8 +123,9 @@ impl EventEmitter<PaletteEvent> for Palette {}
 impl Palette {
     pub fn new(kind: Kind, sources: Sources, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Go to file, or type > for commands, @ for symbols and # for chats")
+            InputState::new(window, cx).placeholder(
+                "Go to file, or type > for commands, @ for symbols, # for chats and ! for commits",
+            )
         });
         let changes = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
             InputEvent::Change => this.search(cx),
@@ -123,6 +136,7 @@ impl Palette {
             input,
             sources,
             chats: None,
+            commits: None,
             note: "".into(),
             cancel: Cancel::new(),
             results: Vec::new(),
@@ -143,6 +157,7 @@ impl Palette {
                 Kind::Commands => COMMAND_PREFIX.to_string(),
                 Kind::Symbols => SYMBOL_PREFIX.to_string(),
                 Kind::Chats => CHAT_PREFIX.to_string(),
+                Kind::Commits => COMMIT_PREFIX.to_string(),
                 Kind::Files => String::new(),
             };
             input.set_value(text, window, cx);
@@ -161,6 +176,10 @@ impl Palette {
         }
         if let Some(title) = text.strip_prefix(CHAT_PREFIX) {
             self.search_chats(title.trim().to_owned(), cx);
+            return;
+        }
+        if let Some(query) = text.strip_prefix(COMMIT_PREFIX) {
+            self.search_commits(query.trim().to_owned(), cx);
             return;
         }
         let commands = self.sources.commands.clone();
@@ -263,6 +282,57 @@ impl Palette {
         }));
     }
 
+    fn search_commits(&mut self, query: String, cx: &mut Context<Self>) {
+        self.note = "No commit was found".into();
+        // What the changes can show instead comes first.
+        let others = [Command::CompareWithLastCommit, Command::CompareWithMain];
+        let others = others
+            .into_iter()
+            .filter(|command| query.is_empty() && self.sources.commands.contains(command));
+        let mut results: Vec<_> = others.map(Found::Command).collect();
+        let first = results.len();
+        let repository = self.sources.repository.clone();
+        let commits = self.commits.clone();
+        let search = cx.background_executor().spawn(async move {
+            let commits = match commits {
+                Some(commits) => commits,
+                None => {
+                    let head = repository.head()?;
+                    Arc::new(repository.commits(&[&head], &[], MOST_COMMITS)?)
+                }
+            };
+            let mut found = find_commits(&commits, &query);
+            // Any other one, such as from another branch, by its name.
+            let hash = query.len() >= 7 && query.chars().all(|c| c.is_ascii_hexdigit());
+            if found.is_empty()
+                && hash
+                && let Ok(oid) = repository.resolve(&query)
+            {
+                found = repository.commits(&[&oid], &[], 1)?;
+            }
+            Ok::<_, verso_git::Error>((found, commits))
+        });
+        self.searching = Some(cx.spawn(async move |this, cx| {
+            let found = search.await;
+            // Fails only if the popup has closed.
+            let _ = this.update(cx, |this, cx| {
+                match found {
+                    Ok((found, commits)) => {
+                        this.commits = Some(commits);
+                        results.extend(found.into_iter().map(Found::Commit));
+                    }
+                    Err(error) => this.note = error.to_string().into(),
+                }
+                this.results = results;
+                this.searching = None;
+                this.select(if first < this.results.len() { first } else { 0 }, cx);
+                if std::mem::take(&mut this.confirmed) {
+                    this.confirm(cx);
+                }
+            });
+        }));
+    }
+
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index;
         self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
@@ -286,6 +356,7 @@ impl Palette {
             Some(Found::Command(command)) => cx.emit(PaletteEvent::Run(*command)),
             Some(Found::File { path, .. }) => cx.emit(PaletteEvent::Open(path.clone())),
             Some(Found::Chat(chat)) => cx.emit(PaletteEvent::Chat(chat.clone())),
+            Some(Found::Commit(commit)) => cx.emit(PaletteEvent::Commit(commit.clone())),
             Some(Found::Symbol { hit, .. }) => cx.emit(PaletteEvent::Go(hit.clone())),
             None => {}
         }
@@ -317,6 +388,11 @@ impl Palette {
                         .w(ui(96.))
                         .text_right(),
                 ),
+            Found::Commit(commit) => row
+                .child(muted(short(&commit.oid).to_owned()).font_family(theme::code_font()))
+                .child(ellipsis(commit.title.clone()))
+                .child(muted(commit.author.clone()))
+                .child(muted(ago(commit.time)).w(ui(96.)).text_right()),
             Found::Symbol { name, hit } => row
                 .child(div().flex_none().child(name.clone()))
                 .child(ellipsis(hit.path.to_string()).text_color(rgb(theme::MUTED))),
@@ -374,6 +450,19 @@ fn find_chats(chats: &[Chat], title: &str) -> Vec<Found> {
         .iter()
         .filter(|chat| score(&pattern, &chat.title, &mut matcher).is_some());
     found.take(MAX_RESULTS).cloned().map(Found::Chat).collect()
+}
+
+/// Finds commits by title and author, or by the start of their name.
+fn find_commits(commits: &[Commit], query: &str) -> Vec<Commit> {
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = pattern(query);
+    let name = query.to_ascii_lowercase();
+    let found = commits.iter().filter(|commit| {
+        let text = format!("{} {}", commit.title, commit.author);
+        name.len() >= 4 && commit.oid.as_str().starts_with(&name)
+            || score(&pattern, &text, &mut matcher).is_some()
+    });
+    found.take(MAX_RESULTS).cloned().collect()
 }
 
 fn time_since(then: SystemTime, now: SystemTime) -> String {

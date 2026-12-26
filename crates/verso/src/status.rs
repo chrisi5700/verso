@@ -13,8 +13,8 @@ const GIT_WIDTH: f32 = 120.;
 
 impl VersoWindow {
     fn status_row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
-        let file = &self.files()[index];
-        let open = self.file().is_some_and(|f| f.path == file.path);
+        let file = &self.working_files()[index];
+        let open = self.file().is_some_and(|f| f.is_same(file));
         let (name, directory) = file.name_and_directory();
         let kind = match (file.kind, &file.before) {
             (ChangeKind::Added, _) => "New file".to_owned(),
@@ -63,7 +63,7 @@ impl VersoWindow {
     }
 
     pub(crate) fn status_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let files = self.files().len();
+        let files = self.working_files().len();
         div()
             .flex_1()
             .min_h_0()

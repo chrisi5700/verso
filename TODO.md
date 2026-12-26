@@ -135,8 +135,10 @@ OpenRouter. Everything must also work without a model.
 - [x] Pull requests from GitHub through `gh`: their text, checks, reviews and
       comments, and their changes in the review view once checked out.
 - [x] Get the branch of a pull request that is not here, also from a fork.
-- [ ] Comments on lines of code, and answering them. Waits for one way to look
-      at what is in the worktree and at commits that exist already.
+- [x] Look at what a single commit changed, from the changes, the map or by
+      searching for it, and step to the ones before and after it.
+- [ ] Look at several commits at once, and at what is new since the last look.
+- [ ] Comments on lines of code, and answering them.
 - [ ] Review a pull request without checking it out.
 - [x] Tell a chat when its worktree has another branch than before.
 - [x] Say when an agent out of view stops, fails or asks: as a notification of

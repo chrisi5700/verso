@@ -6,13 +6,14 @@ use crate::chats::Chats;
 use crate::choices::Panel;
 use crate::code::{CodePane, Pane, check_mark};
 use crate::command::{Command, Group, Run};
+use crate::commit::Shown;
 use crate::find::Find;
 use crate::language::Languages;
 use crate::map::MapView;
 #[cfg(test)]
 use crate::model_settings::ModelSettings;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
-use crate::project::{Base, ChangedFile, Snapshot};
+use crate::project::{Base, ChangedFile, Snapshot, short};
 use crate::reviewed::Reviewed;
 use crate::search::Search;
 use crate::settings::{self, ThemeChoice};
@@ -119,6 +120,7 @@ pub(crate) type Elsewhere = (PathBuf, EntityId, SharedString);
 pub struct VersoWindow {
     pub(crate) repository: Arc<Repository>,
     pub(crate) snapshot: Option<Snapshot>,
+    pub(crate) commit: Shown,
     problem: Option<SharedString>,
     preferred_base: Option<Base>,
     pub(crate) tabs: Vec<FileTab>,
@@ -150,7 +152,7 @@ pub struct VersoWindow {
     pub(crate) reviewed: Reviewed,
     pub(crate) by_purpose: ByPurpose,
     /// How changes were last shown: as a list or a tree.
-    changes_panel: Files,
+    pub(crate) changes_panel: Files,
     sidebar: bool,
     menu_bar: Entity<AppMenuBar>,
     /// Which commands can run and which are on, as the menus show them.
@@ -209,6 +211,7 @@ impl VersoWindow {
             servers,
             repository: Arc::new(repository),
             snapshot: None,
+            commit: Shown::default(),
             problem: None,
             preferred_base: None,
             tabs: Vec::new(),
@@ -437,6 +440,9 @@ impl VersoWindow {
         self.arrange();
         self.follow_changes(cx);
         self.update_tabs(moved, cx);
+        if moved {
+            self.follow_commit(cx);
+        }
         if let Some(file) = start {
             let layout = self.layout;
             self.open(file, cx);
@@ -478,7 +484,7 @@ impl VersoWindow {
     }
 
     /// Works out which lines of the tree are visible.
-    fn arrange(&mut self) {
+    pub(crate) fn arrange(&mut self) {
         let rows = match (&self.snapshot, self.panel) {
             (Some(snapshot), Files::Tree) => snapshot
                 .changed_tree
@@ -522,6 +528,7 @@ impl VersoWindow {
 
     fn set_base(&mut self, base: Base, cx: &mut Context<Self>) {
         self.preferred_base = Some(base);
+        self.leave_commit(cx);
         self.watch(cx);
     }
 
@@ -580,6 +587,9 @@ impl VersoWindow {
             Command::MarkReviewed => self.reads_code() && self.code().has_changes(),
             Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
             Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
+            Command::EarlierCommit => self.can_step(true),
+            Command::LaterCommit => self.can_step(false),
+            Command::ShowWorkingTree => self.commit.changes.is_some(),
             Command::CloseTab if self.map_open => true,
             Command::CloseTab if self.in_chats() => self.chats.can_close(cx),
             Command::CloseTab => match self.tab {
@@ -588,9 +598,7 @@ impl VersoWindow {
                 Tab::Settings => true,
             },
             Command::OpenSettingsFile => settings::path(cx).is_some(),
-            Command::SortChanges | Command::ProposePurposes => {
-                self.snapshot.as_ref().is_some_and(|s| !s.files.is_empty())
-            }
+            Command::SortChanges | Command::ProposePurposes => !self.changes().is_empty(),
             Command::OpenFolder
             | Command::OpenSettings
             | Command::Quit
@@ -598,6 +606,7 @@ impl VersoWindow {
             | Command::ShowFiles
             | Command::ShowChanges
             | Command::ShowBranches
+            | Command::ShowCommit
             | Command::Commit
             | Command::NewBranch
             | Command::Fetch
@@ -622,6 +631,7 @@ impl VersoWindow {
     /// Whether a command chooses what is already chosen.
     fn is_on(&self, command: Command) -> bool {
         let base = self.snapshot.as_ref().map(|s| &s.base);
+        let base = base.filter(|_| self.commit.changes.is_none());
         match command {
             Command::LayoutCode => self.layout == Layout::Code,
             Command::LayoutBoth => self.layout == Layout::Both,
@@ -661,6 +671,7 @@ impl VersoWindow {
                 | Command::GoToFile
                 | Command::GoToSymbol
                 | Command::OpenChat
+                | Command::ShowCommit
         );
         // Everything else is about what the map hides.
         if self.map_open && !stays {
@@ -791,6 +802,10 @@ impl VersoWindow {
             }
             Command::CompareWithLastCommit => self.set_base(Base::LastCommit, cx),
             Command::CompareWithMain => self.set_base(Base::MainBranch, cx),
+            Command::ShowCommit => self.open_palette(Kind::Commits, window, cx),
+            Command::EarlierCommit => self.step(true, window, cx),
+            Command::LaterCommit => self.step(false, window, cx),
+            Command::ShowWorkingTree => self.leave_commit(cx),
             Command::NextChange => self.move_change(true, cx),
             Command::PreviousChange => self.move_change(false, cx),
         }
@@ -825,6 +840,11 @@ impl VersoWindow {
             _ if self.code().is_rendered() => file.path.to_string(),
             true => format!("{}:{first}", file.path),
             false => format!("{}:{first}-{last}", file.path),
+        };
+        // The agent would look at the file on disk otherwise.
+        let place = match &file.commit {
+            Some(commit) => format!("{place} in commit {}", short(commit)),
+            None => place,
         };
         self.show_agent(cx);
         self.agent()
@@ -954,6 +974,7 @@ impl VersoWindow {
             files,
             languages,
             root: self.repository.root().to_owned(),
+            repository: self.repository.clone(),
             chat: self.agent().read(cx).chat().map(String::from),
             open_chats: self
                 .chats
@@ -977,6 +998,9 @@ impl VersoWindow {
                 PaletteEvent::Open(path) => this.open_path(path, cx),
                 PaletteEvent::Go(hit) => this.go_to(Some(hit.clone()), cx),
                 PaletteEvent::Chat(chat) => this.open_chat(chat.clone(), window, cx),
+                PaletteEvent::Commit(commit) => {
+                    this.show_commit(commit.clone(), None, window, cx);
+                }
                 PaletteEvent::Close => {}
             }
             cx.notify();
@@ -1049,8 +1073,17 @@ impl VersoWindow {
         .detach();
     }
 
-    pub(crate) fn files(&self) -> &[ChangedFile] {
+    pub(crate) fn working_files(&self) -> &[ChangedFile] {
         self.snapshot.as_ref().map_or(&[], |s| &s.files)
+    }
+
+    /// The changed files in the panel. All files are those on disk, even while
+    /// a commit is shown.
+    pub(crate) fn files(&self) -> &[ChangedFile] {
+        match self.panel.shows_changes() {
+            true => self.changes(),
+            false => self.working_files(),
+        }
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1146,7 +1179,7 @@ impl VersoWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let file = &self.files()[index];
-        let open = self.file().is_some_and(|f| f.path == file.path);
+        let open = self.file().is_some_and(|f| f.is_same(file));
         let (name, directory) = file.name_and_directory();
         let ambiguous = names[&name] > 1 && !directory.is_empty();
         let target = file.clone();
@@ -1176,7 +1209,7 @@ impl VersoWindow {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open(target.clone(), cx);
             }));
-        self.file_menu(row, file.path.clone(), cx)
+        self.file_menu(row, file.path.clone(), Some(file), cx)
     }
 
     /// Adds what can be done with a file to a right click on it.
@@ -1184,18 +1217,39 @@ impl VersoWindow {
         &self,
         row: Stateful<gpui::Div>,
         path: RepoPath,
+        change: Option<&ChangedFile>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // For one of a commit, as that cannot be edited.
+        let old = change.filter(|file| file.commit.is_some()).cloned();
+        let here = self.snapshot.as_ref().and_then(|s| s.file(&path)).is_some();
         let this = cx.weak_entity();
         let full = full_path(self.repository.root(), &path);
         row.context_menu(move |menu, _, _| {
             let (this, target) = (this.clone(), path.clone());
-            let open = PopupMenuItem::new("Open").on_click(move |_, _, cx| {
-                // Fails only if the window has closed.
-                let _ = this.update(cx, |this, cx| {
-                    this.open_path(&target, cx);
+            let menu = match &old {
+                Some(old) => {
+                    let (this, old) = (this.clone(), old.clone());
+                    let open = PopupMenuItem::new("Open").on_click(move |_, _, cx| {
+                        // Fails only if the window has closed.
+                        let _ = this.update(cx, |this, cx| this.open(old.clone(), cx));
+                    });
+                    menu.item(open)
+                }
+                None => menu,
+            };
+            let label = match old {
+                Some(_) => "Open the file on disk",
+                None => "Open",
+            };
+            let open = PopupMenuItem::new(label)
+                .disabled(!here)
+                .on_click(move |_, _, cx| {
+                    // Fails only if the window has closed.
+                    let _ = this.update(cx, |this, cx| {
+                        this.open_path(&target, cx);
+                    });
                 });
-            });
             let menu = menu.item(open).separator();
             path_items(menu, path.to_string(), full.clone())
         })
@@ -1232,9 +1286,12 @@ impl VersoWindow {
                 path,
                 change,
             } => {
-                let open = self.file().is_some_and(|file| file.path == *path);
-                let target = path.clone();
                 let change = change.and_then(|index| self.files().get(index));
+                let commit = change.and_then(|file| file.commit.as_ref());
+                let same =
+                    |file: &ChangedFile| file.path == *path && file.commit.as_ref() == commit;
+                let open = self.file().is_some_and(same);
+                let (target, changed) = (path.clone(), change.cloned());
                 let done = change.is_some_and(|file| self.reviewed.contains(file.fingerprint()));
                 let row = list_row(("tree", index), open)
                     .pl(indent(*depth) + ui(18.))
@@ -1242,10 +1299,11 @@ impl VersoWindow {
                     .child(ellipsis(name.clone()))
                     .children(done.then(check_mark))
                     .children(change.map(line_count))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_path(&target, cx);
+                    .on_click(cx.listener(move |this, _, _, cx| match changed.clone() {
+                        Some(file) => this.open(file, cx),
+                        None => this.open_path(&target, cx),
                     }));
-                self.file_menu(row, path.clone(), cx)
+                self.file_menu(row, path.clone(), change, cx)
             }
         }
     }
@@ -1317,6 +1375,7 @@ impl VersoWindow {
             .border_r_1()
             .border_color(rgb(theme::BORDER))
             .child(self.panel_header(cx))
+            .children(self.panel.shows_changes().then(|| self.commit_bar(cx)))
             .children(results)
             .children(purposes)
             .children(files.then(|| {
@@ -1366,8 +1425,11 @@ impl VersoWindow {
             let icon = file_icon(&name).mr(ui(6.));
             // Tells files with the same name apart.
             let directory = (names[&name] > 1).then(|| muted(directory).ml(ui(6.)));
+            let commit = open.file.commit.as_ref();
+            let commit = commit.map(|commit| muted(short(commit).to_owned()).ml(ui(6.)));
             let tab = tab(id, name, icon, on)
                 .children(directory)
+                .children(commit)
                 .child(close_button(mark).on_click(close))
                 .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.is_middle_click() {
@@ -1420,16 +1482,17 @@ impl VersoWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let this = cx.weak_entity();
-        let path = self.tabs[index].file.path.clone();
+        let file = self.tabs[index].file.clone();
+        let path = file.path.clone();
         let full = full_path(self.repository.root(), &path);
         let others = self.tabs.len() > 1;
         tab.context_menu(move |menu, _, _| {
             let close = |label, others: bool| {
-                let (this, path) = (this.clone(), path.clone());
+                let (this, tab) = (this.clone(), file.clone());
                 PopupMenuItem::new(label).on_click(move |_, window, cx| {
                     // Fails only if the window has closed.
                     let _ = this.update(cx, |this, cx| {
-                        this.close_tabs(|file| (file.path == path) != others, window, cx);
+                        this.close_tabs(|file| file.is_same(&tab) != others, window, cx);
                     });
                 })
             };
@@ -1453,6 +1516,13 @@ impl VersoWindow {
             return notice(problem.clone()).into_any_element();
         }
         match (&self.snapshot, self.tab) {
+            (Some(_), Tab::Code) if self.commit.changes.is_some() && self.tabs.is_empty() => {
+                notice(match self.changes().is_empty() {
+                    true => "This commit changed no files",
+                    false => "No file is open",
+                })
+                .into_any_element()
+            }
             (None, _) => notice("Reading the repository").into_any_element(),
             (Some(snapshot), tab)
                 if snapshot.files.is_empty() && (tab == Tab::Status || self.tabs.is_empty()) =>
@@ -1489,7 +1559,7 @@ impl VersoWindow {
     }
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let path = self.file().map(|file| file.path.to_string());
+        let path = self.file().map(ChangedFile::place);
         div()
             .h(ui(24.))
             .flex_none()
@@ -1503,6 +1573,9 @@ impl VersoWindow {
             .gap_3()
             .children(self.snapshot.as_ref().map(|snapshot| {
                 let branch = snapshot.branch.clone().unwrap_or("Detached HEAD".into());
+                if let Some(shown) = &self.commit.changes {
+                    return format!("{branch}, showing commit {}", short(&shown.commit.oid));
+                }
                 let base = match (&snapshot.base, snapshot.main) {
                     (Base::Branch { base, .. }, _) => base,
                     (Base::MainBranch, Some(main)) => main,

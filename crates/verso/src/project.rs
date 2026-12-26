@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use verso_core::{LineRange, RepoPath};
 use verso_git::{
-    Body, ChangeKind, Comparison, Content, Endpoint, FileChange, FileVersion, LineOrigin, Oid,
-    Repository, Result, Status,
+    Body, ChangeKind, Commit, Comparison, Content, Endpoint, FileChange, FileVersion, LineOrigin,
+    Oid, Repository, Result, Status,
 };
 use verso_review::Block;
 
@@ -28,6 +28,28 @@ pub enum Base {
         branch: String,
         base: String,
     },
+}
+
+/// What one commit changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitChanges {
+    pub commit: Commit,
+    /// The rest of its message.
+    pub message: String,
+    pub files: Vec<ChangedFile>,
+    /// The files above, arranged in folders.
+    pub tree: Folder,
+    pub neighbours: Neighbours,
+}
+
+/// The commits around one, following the first parent of each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Neighbours {
+    pub earlier: Option<Commit>,
+    /// `None` also if what is checked out was not built directly on it.
+    pub later: Option<Commit>,
+    /// Whether it is the one that is checked out.
+    pub last: bool,
 }
 
 /// The state of the repository at one moment.
@@ -68,6 +90,8 @@ pub struct ChangedFile {
     pub blocks: Vec<Block>,
     /// Whether it is outside the repository. Its path is the full one then.
     pub outside: bool,
+    /// The commit whose version this is, instead of the one on disk.
+    pub commit: Option<Oid>,
     /// Detects edits to untracked files, for which Git reports no hash.
     modified: Option<(SystemTime, u64)>,
 }
@@ -138,22 +162,64 @@ impl Snapshot {
     }
 }
 
+impl CommitChanges {
+    pub fn read(repository: &Repository, commit: Commit) -> Result<Self> {
+        let changes = repository.changes_in(&commit)?.files.into_iter();
+        let files = changes.filter_map(|change| {
+            let mut file = ChangedFile::compared(change)?;
+            file.commit = Some(commit.oid.clone());
+            Some(file)
+        });
+        let files: Vec<_> = files.collect();
+        Ok(Self {
+            message: repository.message(&commit.oid)?,
+            tree: changed_tree(&files),
+            neighbours: Neighbours::read(repository, &commit)?,
+            files,
+            commit,
+        })
+    }
+}
+
+impl Neighbours {
+    /// How many commits back from what is checked out are looked at.
+    const MOST: usize = 5000;
+
+    pub fn read(repository: &Repository, commit: &Commit) -> Result<Self> {
+        let earlier = match commit.parents.first() {
+            Some(parent) => repository.commits(&[parent], &[], 1)?.pop(),
+            None => None,
+        };
+        let head = repository.head()?;
+        let after = repository.commits(&[&head], &[&commit.oid], Self::MOST)?;
+        let on_it = |after: &Commit| after.parents.first() == Some(&commit.oid);
+        Ok(Self {
+            earlier,
+            later: after.into_iter().find(on_it),
+            last: head == commit.oid,
+        })
+    }
+}
+
+/// Enough of a commit's name to recognise it.
+pub fn short(commit: &Oid) -> &str {
+    &commit.as_str()[..8]
+}
+
+fn changed_tree(files: &[ChangedFile]) -> Folder {
+    let files = files.iter().enumerate();
+    Folder::new(files.map(|(index, file)| (file.path.clone(), Some(index))))
+}
+
 fn trees(files: &[ChangedFile], all: Vec<RepoPath>) -> (Folder, Folder) {
-    let changed = files.iter().enumerate();
-    let changed: Vec<_> = changed
-        .map(|(index, file)| (file.path.clone(), Some(index)))
-        .collect();
     let known: HashSet<_> = files.iter().map(|file| &file.path).collect();
     // Deleted files may still be in the index, but there is nothing to open.
-    let present = changed
-        .iter()
-        .filter(|(_, index)| index.is_some_and(|index| files[index].after.is_some()));
+    let present = files.iter().enumerate();
+    let present = present.filter(|(_, file)| file.after.is_some());
+    let present = present.map(|(index, file)| (file.path.clone(), Some(index)));
     let unchanged = all.iter().filter(|path| !known.contains(path));
-    let full = present
-        .cloned()
-        .chain(unchanged.map(|path| (path.clone(), None)));
-    let full = Folder::new(full);
-    (Folder::new(changed), full)
+    let full = present.chain(unchanged.map(|path| (path.clone(), None)));
+    (changed_tree(files), Folder::new(full))
 }
 
 fn choose_base(preferred: Option<&Base>, head: Oid, fork: Option<&Oid>) -> (Base, Oid) {
@@ -168,23 +234,26 @@ fn choose_base(preferred: Option<&Base>, head: Oid, fork: Option<&Oid>) -> (Base
 
 impl ChangedFile {
     fn tracked(change: FileChange, status: &Status) -> Option<Self> {
-        let path = change
-            .after
-            .as_ref()
-            .or(change.before.as_ref())?
-            .path
-            .clone();
+        let mut file = Self::compared(change)?;
+        let path = &file.path;
         let entry = status
             .tracked
             .iter()
-            .find(|entry| entry.path == path || entry.original.as_ref() == Some(&path));
-        let git = match entry {
-            _ if status.conflicted.contains(&path) => GitState::Conflicted,
+            .find(|entry| entry.path == *path || entry.original.as_ref() == Some(path));
+        file.git = match entry {
+            _ if status.conflicted.contains(path) => GitState::Conflicted,
             Some(entry) if entry.staged && entry.unstaged => GitState::PartlyStaged,
             Some(entry) if entry.staged => GitState::Staged,
             Some(_) => GitState::Unstaged,
             None => GitState::Committed,
         };
+        Some(file)
+    }
+
+    /// What Git says about two versions of a file.
+    fn compared(change: FileChange) -> Option<Self> {
+        let version = change.after.as_ref().or(change.before.as_ref())?;
+        let path = version.path.clone();
         let (binary, hunks) = match change.body {
             Body::Binary => (true, Vec::new()),
             Body::Text(hunks) => (false, hunks),
@@ -206,10 +275,11 @@ impl ChangedFile {
             before: change.before,
             after: change.after,
             binary,
-            git,
+            git: GitState::Committed,
             lines: Some(lines),
             blocks: verso_review::blocks(&hunks),
             outside: false,
+            commit: None,
             modified: None,
         })
     }
@@ -232,6 +302,7 @@ impl ChangedFile {
             }),
             blocks: Vec::new(),
             outside: false,
+            commit: None,
             modified: None,
         }
     }
@@ -269,6 +340,7 @@ impl ChangedFile {
             lines: None,
             blocks: Vec::new(),
             outside: false,
+            commit: None,
             modified,
         }
     }
@@ -283,6 +355,19 @@ impl ChangedFile {
             }];
         }
         self.blocks.clone()
+    }
+
+    /// Whether both are the same file, on disk or in the same commit.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.path == other.path && self.commit == other.commit
+    }
+
+    /// The path, and the commit it is from if it is not the one on disk.
+    pub fn place(&self) -> String {
+        match &self.commit {
+            Some(commit) => format!("{} in commit {}", self.path, short(commit)),
+            None => self.path.to_string(),
+        }
     }
 
     /// The file's name and the directory containing it.

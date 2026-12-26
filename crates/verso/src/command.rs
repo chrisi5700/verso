@@ -110,6 +110,10 @@ commands! {
         ToggleRendered "Show Markdown rendered or as text" "alt-m",
         CompareWithLastCommit "Compare with the last commit",
         CompareWithMain "Compare with the main branch",
+        ShowCommit "Show what a commit changed" "mod-shift-h",
+        EarlierCommit "Show the commit before this one" "alt-pagedown",
+        LaterCommit "Show the commit after this one" "alt-pageup",
+        ShowWorkingTree "Go back from a commit to the working tree",
     }
     Git {
         Commit "Commit" "mod-alt-c",
@@ -185,6 +189,7 @@ impl Command {
                 | Self::LayoutCode
                 | Self::ToggleOldCode
                 | Self::CompareWithLastCommit
+                | Self::ShowCommit
                 | Self::Fetch
                 | Self::ChooseModel
                 | Self::OpenChat

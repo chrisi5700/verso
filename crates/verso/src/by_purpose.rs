@@ -179,14 +179,14 @@ impl VersoWindow {
         if self.panel != Files::Purpose {
             return;
         }
-        let Some(snapshot) = &self.snapshot else {
+        if self.snapshot.is_none() && self.commit.changes.is_none() {
             return;
-        };
+        }
         if self.by_purpose.reading.is_some() {
             self.by_purpose.outdated = true;
             return;
         }
-        let files = snapshot.files.clone();
+        let files = self.changes().to_vec();
         let known = self.by_purpose.known.clone();
         let repository = self.repository.clone();
         let read = cx.background_executor().spawn(async move {
@@ -510,7 +510,10 @@ impl VersoWindow {
                 let path = first.path.clone();
                 let file = self.files().iter().find(|file| file.path == path);
                 let done = file.is_some_and(|file| self.reviewed.contains(file.fingerprint()));
-                let current = self.file().is_some_and(|file| file.path == path);
+                let current = self
+                    .file()
+                    .zip(file)
+                    .is_some_and(|(open, file)| open.is_same(file));
                 let text = path.to_string();
                 let name = text.rsplit('/').next().unwrap_or(&text).to_owned();
                 let several = changes.len() > 1;

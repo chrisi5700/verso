@@ -8,6 +8,7 @@ mod chats;
 mod choices;
 mod code;
 mod command;
+mod commit;
 mod document;
 mod edit;
 mod find;

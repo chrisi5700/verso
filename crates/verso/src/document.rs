@@ -1,7 +1,7 @@
 //! A changed file, prepared for drawing. Preparing one reads and parses both
 //! versions, so it runs on a background thread.
 
-use crate::project::{ChangedFile, GitState};
+use crate::project::ChangedFile;
 use crate::reviewed::Fingerprint;
 use gpui::{HighlightStyle, SharedString};
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use verso_core::{LineIndex, RepoPath};
 use verso_edit::{Buffer, Edited};
-use verso_git::{Content, FileVersion, Repository};
+use verso_git::{ChangeKind, Content, FileVersion, Repository};
 use verso_review::{Block, BlockKind, Side, compare, inline_changes, note_edit};
 use verso_syntax::{Language, Syntax};
 
@@ -119,7 +119,7 @@ impl Document {
         } else {
             Source::read(repository, file.after.as_ref())?
         };
-        let unchanged = file.git == GitState::Committed && file.before.is_none();
+        let unchanged = file.kind == ChangeKind::Modified && file.before.is_none();
         let before = if unchanged {
             after.clone()
         } else {

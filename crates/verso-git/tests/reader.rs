@@ -502,3 +502,30 @@ fn compares_branches_without_leaving_a_trace() {
     assert_eq!(titles, ["More of one", "One", "Two"]);
     assert_eq!(reader.commits(&[&main], &[&main], 10).unwrap(), []);
 }
+
+#[test]
+fn reads_what_one_commit_changed() {
+    let repo = TestRepo::with_files(&[("a.txt", "a\n")]);
+    repo.write("a.txt", "b\n");
+    repo.commit("Title\n\nWhy it was done.\n\nMore.");
+    // Later edits have nothing to do with it.
+    repo.write("a.txt", "c\n");
+
+    let reader = repo.open();
+    let head = reader.head().unwrap();
+    let commits = reader.commits(&[&head], &[], 10).unwrap();
+    let [last, first] = &commits[..] else {
+        panic!("{commits:?}")
+    };
+    assert_eq!(last.title, "Title");
+    let message = reader.message(&last.oid).unwrap();
+    assert_eq!(message, "Why it was done.\n\nMore.");
+    assert_eq!(reader.message(&first.oid).unwrap(), "");
+    let text = |commit| {
+        let changes = reader.changes_in(commit).unwrap();
+        let after = changes.files[0].after.clone().unwrap();
+        (changes.files[0].kind, reader.read(&after).unwrap())
+    };
+    assert_eq!(text(last), (ChangeKind::Modified, b"b\n".to_vec()));
+    assert_eq!(text(first), (ChangeKind::Added, b"a\n".to_vec()));
+}

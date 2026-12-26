@@ -359,7 +359,8 @@ impl VersoWindow {
         // A server only knows the files as they are now.
         let buffer = &document.after.buffer;
         let known = self.code().active == verso_review::Side::After;
-        let path = self.file()?.path.to_path().filter(|_| known)?;
+        let file = self.file().filter(|file| known && file.commit.is_none())?;
+        let path = file.path.to_path()?;
         let full = self.repository.root().join(path);
         Some((full, buffer.text().clone(), buffer.selection().head))
     }
@@ -415,7 +416,8 @@ impl VersoWindow {
     }
 
     fn place(&self) -> Option<Place> {
-        let file = self.file()?;
+        // The files of a commit are gone once another one is shown.
+        let file = self.file().filter(|file| file.commit.is_none())?;
         let document = self.code().document()?;
         let head = document.after.buffer.selection().head;
         let head = (!self.code().is_rendered()).then_some(head);

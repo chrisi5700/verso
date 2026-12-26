@@ -193,6 +193,19 @@ impl Repository {
         commits.collect()
     }
 
+    /// The message of a commit without its title.
+    pub fn message(&self, commit: &Oid) -> Result<String> {
+        let args = [
+            "--max-count=1",
+            "--no-show-signature",
+            "--format=%b",
+            commit.as_str(),
+            "--",
+        ];
+        let output = run(self.root(), Query::Log, args)?;
+        Ok(String::from_utf8_lossy(&output).trim().to_owned())
+    }
+
     /// What a commit changed, compared with the first one before it.
     pub fn changes_in(&self, commit: &Commit) -> Result<ChangeSet> {
         let before = match commit.parents.first() {

@@ -65,7 +65,7 @@ impl VersoWindow {
         self.show_code();
         self.focus_code();
         cx.notify();
-        let open = |tab: &FileTab| tab.file.path == file.path;
+        let open = |tab: &FileTab| tab.file.is_same(&file);
         if let Some(index) = self.tabs.iter().position(open) {
             self.current = index;
             return;
@@ -131,7 +131,7 @@ impl VersoWindow {
         let mut changed = Vec::new();
         let mut gone = Vec::new();
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if tab.file.outside {
+            if tab.file.outside || tab.file.commit.is_some() {
                 continue;
             }
             match snapshot.file(&tab.file.path) {
@@ -291,8 +291,8 @@ impl VersoWindow {
     }
 
     pub(crate) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.tabs.get(index).map(|tab| tab.file.path.clone()) {
-            self.close_tabs(|file| file.path == path, window, cx);
+        if let Some(closed) = self.tabs.get(index).map(|tab| tab.file.clone()) {
+            self.close_tabs(|file| file.is_same(&closed), window, cx);
         }
     }
 
@@ -316,6 +316,25 @@ impl VersoWindow {
             this.search_again(cx);
             cx.notify();
         });
+    }
+
+    /// Closes what belongs to a commit. None of it can have edits.
+    pub(crate) fn close_commit_tabs(&mut self) {
+        let old = self.tabs.iter().filter(|tab| tab.file.commit.is_some());
+        let old: Vec<_> = old.map(|tab| tab.id).collect();
+        for id in old {
+            self.remove_tab(id);
+        }
+    }
+
+    pub(crate) fn current_id(&self) -> Option<usize> {
+        self.tabs.get(self.current).map(|tab| tab.id)
+    }
+
+    pub(crate) fn go_to_tab(&mut self, id: usize) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.current = index;
+        }
     }
 
     fn remove_tab(&mut self, id: usize) {

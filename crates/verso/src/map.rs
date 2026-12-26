@@ -6,7 +6,7 @@ mod pulls;
 use crate::branches::{Branches, Known, Merge, Node, Tree, ago, short};
 use crate::command::Command;
 use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
-use crate::project::Base;
+use crate::project::{Base, short as short_name};
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, muted, notice, segment, segments};
 use gpui::{
@@ -51,6 +51,8 @@ pub(crate) enum MapEvent {
     Removed(PathBuf),
     /// Go to a worktree and show its changes since it left something.
     Review(PathBuf, Base),
+    /// Show what a commit changed, and a file in it.
+    Commit(Commit, Option<RepoPath>),
 }
 
 impl EventEmitter<MapEvent> for MapView {}
@@ -1605,7 +1607,8 @@ impl MapView {
         let files = open.then(|| self.files.get(&commit.oid)).flatten();
         let details = files.map(|files| {
             let lines = files.as_ref().map(|files| {
-                files.iter().map(|(path, lines)| {
+                files.iter().enumerate().map(|(index, (path, lines))| {
+                    let target = (commit.clone(), path.clone());
                     let path = div()
                         .flex_1()
                         .min_w_0()
@@ -1623,21 +1626,42 @@ impl MapView {
                     };
                     let (added, removed) = lines.unwrap_or_default();
                     div()
+                        .id(("commit-file", index))
+                        .px_1()
                         .flex()
                         .gap_2()
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::HOVERED)))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let (commit, path) = target.clone();
+                            cx.emit(MapEvent::Commit(commit, Some(path)));
+                        }))
                         .child(path)
                         .children(part(added, "+", theme::ADDED))
                         .children(part(removed, "\u{2212}", theme::REMOVED))
                         .children(lines.is_none().then(|| muted("binary")))
                 })
             });
-            let about = format!("{} by {}", &commit.oid.as_str()[..8], commit.author);
+            let about = format!("{} by {}", short_name(&commit.oid), commit.author);
+            let target = commit.clone();
+            let show = button("show-commit", "Show changes", true).h(ui(24.));
+            let show = show.on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(MapEvent::Commit(target.clone(), None));
+            }));
             div()
                 .pl(ui(40.))
                 .pr_5()
                 .pb_2()
                 .text_size(ui(12.))
-                .child(muted(about))
+                .child(
+                    div()
+                        .mb_1()
+                        .flex()
+                        .items_center()
+                        .child(ellipsis(about).text_color(rgb(theme::MUTED)))
+                        .child(show),
+                )
                 .children(files.is_none().then(|| muted("Reading")))
                 .child(
                     div()
