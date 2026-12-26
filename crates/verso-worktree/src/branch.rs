@@ -32,21 +32,32 @@ pub fn delete(repository: &Path, name: &str, expected: &str) -> Done {
     run(repository, ["branch", "-D", "--end-of-options", name])
 }
 
-/// Brings the commits of `other` into the branch a worktree has. `rebase` puts
-/// the commits of the branch on top of them, as new ones. If that needs a
+/// How to bring other commits into a branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Join {
+    Merge,
+    /// Puts the commits of the branch on top of the others, as new ones.
+    Rebase,
+    /// The same, but leaves out all up to this commit.
+    RebaseWithout(String),
+}
+
+/// Brings the commits of `other` into the branch a worktree has. If that needs a
 /// decision about a conflict, everything stays as it was.
 ///
 /// Returns where the branch was and where it is now.
-pub fn join(tree: &Path, other: &str, rebase: bool) -> Result<(String, String), String> {
+pub fn join(tree: &Path, other: &str, how: &Join) -> Result<(String, String), String> {
     check_clean(tree)?;
     let before = tip(tree, "HEAD")?;
     let other = tip(tree, other)?;
-    let (work, abort) = match rebase {
-        true => (
-            vec!["rebase", "--quiet", "--no-autostash", &other],
-            "rebase",
-        ),
-        false => (vec!["merge", "--quiet", "--no-edit", &other], "merge"),
+    let rebase = ["rebase", "--quiet", "--no-autostash"];
+    let (work, abort) = match how {
+        Join::Merge => (vec!["merge", "--quiet", "--no-edit", &other], "merge"),
+        Join::Rebase => ([&rebase[..], &[&other]].concat(), "rebase"),
+        Join::RebaseWithout(old) => {
+            let old = ["--end-of-options", old];
+            ([&rebase[..], &["--onto", &other], &old].concat(), "rebase")
+        }
     };
     if let Err(why) = run(tree, work) {
         // Fails if it had not begun, and then there is nothing to go back from.

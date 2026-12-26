@@ -122,11 +122,17 @@ OpenRouter. Everything must also work without a model.
 - [ ] Propose a commit message with the writing model.
 - [ ] Show the map before all conflicts are known. With 166 branches the first
       look takes 5 seconds; the usual 14 days take a third of one.
-- [ ] Pull requests from GitHub through `gh`, and their changes in the review
-      view.
+- [x] Pull requests from GitHub through `gh`: their text, checks, reviews and
+      comments, and their changes in the review view once checked out.
+- [x] Get the branch of a pull request that is not here, also from a fork.
+- [ ] Comments on lines of code, and answering them.
+- [ ] Review a pull request without checking it out.
 - [x] Tell a chat when its worktree has another branch than before.
 - [ ] Start an agent in another worktree.
-- [ ] Create and merge pull requests.
+- [x] Create and merge pull requests. Those above are pointed to the base, and
+      commits that were squashed can be left behind.
+- [ ] Try creating, commenting and merging on a real GitHub repository. So far
+      a stand-in for `gh` was used.
 
 ## Checks still to do
 

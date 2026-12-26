@@ -13,6 +13,7 @@ verso-agent = { path = "crates/verso-agent" }
 verso-core = { path = "crates/verso-core" }
 verso-edit = { path = "crates/verso-edit" }
 verso-git = { path = "crates/verso-git" }
+verso-github = { path = "crates/verso-github" }
 verso-lang = { path = "crates/verso-lang" }
 verso-model = { path = "crates/verso-model" }
 verso-review = { path = "crates/verso-review" }

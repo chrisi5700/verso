@@ -7287,6 +7287,7 @@ dependencies = [
  "verso-core",
  "verso-edit",
  "verso-git",
+ "verso-github",
  "verso-lang",
  "verso-model",
  "verso-review",
@@ -7322,6 +7323,16 @@ version = "0.1.0"
 dependencies = [
  "tempfile",
  "thiserror 2.0.24",
+ "verso-core",
+]
+
+[[package]]
+name = "verso-github"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
  "verso-core",
 ]
 

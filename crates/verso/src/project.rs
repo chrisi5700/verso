@@ -17,11 +17,17 @@ use verso_review::Block;
 pub(crate) const MAIN_BRANCHES: [&str; 4] = ["main", "master", "origin/main", "origin/master"];
 
 /// What the working tree is compared with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Base {
     LastCommit,
     /// The point where the current branch left the main one.
     MainBranch,
+    /// The point where `branch` left another one, such as `origin/feat/one`.
+    /// This means nothing once something else is checked out.
+    Branch {
+        branch: String,
+        base: String,
+    },
 }
 
 /// The state of the repository at one moment.
@@ -84,7 +90,18 @@ impl Snapshot {
                 Some((name, repository.merge_base(&main, head).ok()?))
             })
         });
-        let (base, start) = choose_base(preferred, head.clone(), fork.as_ref().map(|(_, oid)| oid));
+        let other = match (&preferred, &status.branch, &status.head) {
+            (Some(Base::Branch { branch, base }), Some(on), Some(head)) if branch == on => {
+                let base = repository.resolve(base).ok();
+                base.and_then(|base| repository.merge_base(&base, head).ok())
+            }
+            _ => None,
+        };
+        let fork_at = fork.as_ref().map(|(_, oid)| oid);
+        let (base, start) = match (preferred, other) {
+            (Some(preferred), Some(start)) => (preferred, start),
+            (preferred, _) => choose_base(preferred.as_ref(), head.clone(), fork_at),
+        };
         let comparison = Comparison::new(Endpoint::Revision(start), Endpoint::WorkTree)?;
         let changes = repository.diff(&comparison)?;
 
@@ -139,10 +156,12 @@ fn trees(files: &[ChangedFile], all: Vec<RepoPath>) -> (Folder, Folder) {
     (Folder::new(changed), full)
 }
 
-fn choose_base(preferred: Option<Base>, head: Oid, fork: Option<&Oid>) -> (Base, Oid) {
+fn choose_base(preferred: Option<&Base>, head: Oid, fork: Option<&Oid>) -> (Base, Oid) {
     match (preferred, fork) {
         (Some(Base::MainBranch), Some(fork)) => (Base::MainBranch, fork.clone()),
-        (None, Some(fork)) if *fork != head => (Base::MainBranch, fork.clone()),
+        (None | Some(Base::Branch { .. }), Some(fork)) if *fork != head => {
+            (Base::MainBranch, fork.clone())
+        }
         _ => (Base::LastCommit, head),
     }
 }

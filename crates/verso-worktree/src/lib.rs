@@ -9,9 +9,9 @@ mod branch;
 mod commit;
 mod remote;
 
-pub use branch::{create, delete, go_back, join, rename, start};
+pub use branch::{Join, create, delete, go_back, join, rename, start};
 pub use commit::{Files, commit, uncommit};
-pub use remote::{Push, fetch, pull, push};
+pub use remote::{Push, fetch, fetch_request, pull, push};
 
 use std::ffi::OsStr;
 use std::path::Path;

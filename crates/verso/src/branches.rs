@@ -84,6 +84,14 @@ pub struct Tree {
     pub problem: Option<String>,
 }
 
+/// What is known about a branch from elsewhere: that it is worth showing, and
+/// what it will be merged into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub branch: String,
+    pub base: String,
+}
+
 /// Answers that hold as long as the commits they are about.
 #[derive(Default)]
 pub struct Known {
@@ -209,8 +217,8 @@ fn pair(branches: Vec<Branch>) -> (Vec<Pair>, Option<String>) {
 
 impl Branches {
     /// Branches without a commit in the last `days` are left out, unless they
-    /// are checked out or something shown builds on them.
-    pub fn read(repository: &Repository, days: u32, known: &Known) -> Result<Self> {
+    /// are checked out or linked, or something shown builds on them.
+    pub fn read(repository: &Repository, days: u32, known: &Known, links: &[Link]) -> Result<Self> {
         let worktrees = repository.worktrees()?;
         let (mut pairs, default) = pair(repository.branches()?);
         let trees = on_threads(&worktrees, |tree| Tree::read(tree, &worktrees[0]));
@@ -237,10 +245,13 @@ impl Branches {
         let oldest = now() - i64::from(days) * 24 * 60 * 60;
         let checked_out: HashSet<_> = trees.iter().filter_map(|t| t.branch.as_deref()).collect();
         let shown = pairs.iter().enumerate().filter(|(_, Pair { node, .. })| {
-            node.default || node.time >= oldest || checked_out.contains(&*node.name)
+            node.default
+                || node.time >= oldest
+                || checked_out.contains(&*node.name)
+                || links.iter().any(|link| link.branch == node.name)
         });
         let shown: Vec<_> = shown.map(|(index, _)| index).collect();
-        let bases = find_bases(repository, &mut pairs, &shown)?;
+        let bases = find_bases(repository, &mut pairs, &shown, links)?;
 
         // What a branch builds on goes first.
         let mut order: Vec<usize> = Vec::new();
@@ -328,6 +339,7 @@ fn find_bases(
     repository: &Repository,
     pairs: &mut [Pair],
     shown: &[usize],
+    links: &[Link],
 ) -> Result<HashMap<usize, Option<usize>>> {
     let mains: Vec<_> = (0..pairs.len()).filter(|&i| pairs[i].node.main).collect();
     let of_mains: Vec<_> = mains.iter().flat_map(|&i| &pairs[i].tips).collect();
@@ -411,6 +423,19 @@ fn find_bases(
                 }
             }
             base = default.copied().or(nearest.map(|(_, main)| main));
+        }
+        let link = links
+            .iter()
+            .find(|link| link.branch == pairs[index].node.name);
+        let linked = link.and_then(|link| {
+            let named = |pair: &Pair| pair.node.name == link.base;
+            pairs.iter().position(named).filter(|&at| at != index)
+        });
+        // What it will be merged into is no guess.
+        if let Some(linked) = linked.filter(|_| linked != base) {
+            let tips: Vec<_> = pairs[linked].tips.iter().collect();
+            own = repository.commits(&[&tip], &tips, MOST_COMMITS)?;
+            base = Some(linked);
         }
         open.extend(base);
         pairs[index].node.commits = own;
@@ -578,7 +603,7 @@ pub(crate) mod tests {
         std::fs::write(directory.path().join("second/new.txt"), "").unwrap();
         let repository = Repository::discover(&root).unwrap();
         let known = Known::default();
-        let map = Branches::read(&repository, 14, &known).unwrap();
+        let map = Branches::read(&repository, 14, &known, &[]).unwrap();
         let base = |node: &Node| node.base.map(|base| map.nodes[base].name.clone());
         let nodes: Vec<_> = map
             .nodes
@@ -604,14 +629,26 @@ pub(crate) mod tests {
         assert!(map.trees[0].first && map.trees[0].files.is_empty());
 
         // Old ones come back when asked for.
-        let all = Branches::read(&repository, 100_000, &known).unwrap();
+        let all = Branches::read(&repository, 100_000, &known, &[]).unwrap();
         assert_eq!((all.nodes.len(), all.hidden), (6, 0));
+
+        // A pull request says what a branch goes into.
+        let link = |branch: &str, base: &str| Link {
+            branch: branch.into(),
+            base: base.into(),
+        };
+        let links = [link("feat/two", "main"), link("old/idea", "missing")];
+        let map = Branches::read(&repository, 14, &known, &links).unwrap();
+        let two = &map.nodes[map.named("feat/two").unwrap()];
+        assert_eq!(map.nodes[two.base.unwrap()].name, "main");
+        assert_eq!((two.commits.len(), two.behind), (3, 1));
+        assert!(map.named("old/idea").is_some());
 
         // A branch that was just made builds on what it was made from, and
         // takes nothing away from it.
         std::thread::sleep(std::time::Duration::from_millis(1100));
         git(&root, &["branch", "a-new-one", "feat/one"]);
-        let map = Branches::read(&repository, 14, &known).unwrap();
+        let map = Branches::read(&repository, 14, &known, &[]).unwrap();
         let base = |name: &str| map.nodes[map.named(name).unwrap()].base.unwrap();
         assert_eq!(map.nodes[base("a-new-one")].name, "feat/one");
         assert_eq!(map.nodes[base("feat/two")].name, "feat/one");

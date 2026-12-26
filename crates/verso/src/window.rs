@@ -281,6 +281,14 @@ impl VersoWindow {
         }
     }
 
+    /// Shows the changes of the branch since it left `base`.
+    pub(crate) fn review(&mut self, base: Base, cx: &mut Context<Self>) {
+        self.map_open = false;
+        self.set_base(base, cx);
+        self.show_files(self.changes_panel, cx);
+        cx.notify();
+    }
+
     /// Opens a file, now or once it is known which there are.
     pub(crate) fn open_soon(&mut self, path: RepoPath, cx: &mut Context<Self>) {
         self.map_open = false;
@@ -332,7 +340,7 @@ impl VersoWindow {
     /// Reads the repository now and then regularly.
     pub(crate) fn watch(&mut self, cx: &mut Context<Self>) {
         let repository = self.repository.clone();
-        let base = self.preferred_base;
+        let base = self.preferred_base.clone();
         self.watching = cx.spawn(async move |this, cx| {
             let root = repository.root().to_owned();
             // Tests move a clock of their own, which files know nothing of.
@@ -340,7 +348,7 @@ impl VersoWindow {
             let mut watching = cx.background_executor().spawn(watch).await;
             loop {
                 let started = Instant::now();
-                let repository = repository.clone();
+                let (repository, base) = (repository.clone(), base.clone());
                 let read = cx
                     .background_executor()
                     .spawn(async move { Snapshot::read(&repository, base) })
@@ -611,7 +619,7 @@ impl VersoWindow {
 
     /// Whether a command chooses what is already chosen.
     fn is_on(&self, command: Command) -> bool {
-        let base = self.snapshot.as_ref().map(|s| s.base);
+        let base = self.snapshot.as_ref().map(|s| &s.base);
         match command {
             Command::LayoutCode => self.layout == Layout::Code,
             Command::LayoutBoth => self.layout == Layout::Both,
@@ -623,8 +631,8 @@ impl VersoWindow {
             Command::OldCodeBelow => self.code().mode() == Mode::Below,
             Command::OldCodeInPlace => self.code().mode() == Mode::InPlace,
             Command::OldCodeUnfolded => self.code().mode() == Mode::Unfolded,
-            Command::CompareWithLastCommit => base == Some(Base::LastCommit),
-            Command::CompareWithMain => base == Some(Base::MainBranch),
+            Command::CompareWithLastCommit => base == Some(&Base::LastCommit),
+            Command::CompareWithMain => base == Some(&Base::MainBranch),
             _ => false,
         }
     }
@@ -1493,7 +1501,8 @@ impl VersoWindow {
             .gap_3()
             .children(self.snapshot.as_ref().map(|snapshot| {
                 let branch = snapshot.branch.clone().unwrap_or("Detached HEAD".into());
-                let base = match (snapshot.base, snapshot.main) {
+                let base = match (&snapshot.base, snapshot.main) {
+                    (Base::Branch { base, .. }, _) => base,
                     (Base::MainBranch, Some(main)) => main,
                     _ => "last commit",
                 };

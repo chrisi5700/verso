@@ -4,7 +4,7 @@
 use super::*;
 use crate::command::Command;
 use gpui_component::input::{Textarea, TextareaState};
-use verso_worktree::{Files, Push};
+use verso_worktree::{Files, Join, Push};
 
 /// How to take the last action back.
 pub(super) enum Undo {
@@ -53,14 +53,14 @@ type Act = Rc<dyn Fn(&mut MapView, &mut Window, &mut Context<MapView>)>;
 
 /// An entry of the menu of a branch.
 #[derive(Clone)]
-struct Entry {
+pub(super) struct Entry {
     label: String,
     /// Why it cannot be used, if so.
     why: Option<String>,
     act: Act,
 }
 
-fn entry(
+pub(super) fn entry(
     label: impl Into<String>,
     why: Option<String>,
     act: impl Fn(&mut MapView, &mut Window, &mut Context<MapView>) + 'static,
@@ -220,11 +220,11 @@ impl MapView {
         self.act(changed, work, cx);
     }
 
-    fn tree_of(&self, branch: &str) -> Option<&Tree> {
+    pub(super) fn tree_of(&self, branch: &str) -> Option<&Tree> {
         self.branches.as_ref()?.tree_with(branch)
     }
 
-    fn base_of(&self, node: &Node) -> Option<&Node> {
+    pub(super) fn base_of(&self, node: &Node) -> Option<&Node> {
         Some(&self.branches.as_ref()?.nodes[node.base?])
     }
 
@@ -262,7 +262,7 @@ impl MapView {
     }
 
     /// Why other commits cannot be brought into a branch, if so.
-    fn cannot_join(&self, node: &Node) -> Option<String> {
+    pub(super) fn cannot_join(&self, node: &Node) -> Option<String> {
         match self.tree_of(&node.name) {
             None => Some("Not checked out".into()),
             Some(tree) => self.in_use(tree),
@@ -333,10 +333,10 @@ impl MapView {
                 && node.unpulled > 0
                 && node.unpushed > 0
             {
-                for rebase in [false, true] {
-                    let label = match rebase {
-                        false => format!("Merge what is on {on} into {own}"),
-                        true => format!("Rebase {own} onto what is on {on}\u{2026}"),
+                for how in [Join::Merge, Join::Rebase] {
+                    let label = match how {
+                        Join::Merge => format!("Merge what is on {on} into {own}"),
+                        _ => format!("Rebase {own} onto what is on {on}\u{2026}"),
                     };
                     let (there, on) = (there.to_string(), on.clone());
                     remote.push(entry(
@@ -347,7 +347,7 @@ impl MapView {
                                 name,
                                 &there,
                                 &format!("what is on {on}"),
-                                rebase,
+                                how.clone(),
                                 window,
                                 cx,
                             );
@@ -374,10 +374,10 @@ impl MapView {
                 }
                 _ => None,
             };
-            for rebase in [false, true] {
-                let (label, why) = match rebase {
-                    false => (format!("Merge {on} into {own}"), clash.clone()),
-                    true => (format!("Rebase {own} onto {on}\u{2026}"), None),
+            for how in [Join::Merge, Join::Rebase] {
+                let (label, why) = match how {
+                    Join::Merge => (format!("Merge {on} into {own}"), clash.clone()),
+                    _ => (format!("Rebase {own} onto {on}\u{2026}"), None),
                 };
                 let why = current.clone().or(why).or_else(|| self.cannot_join(node));
                 let (against, on) = (against.to_string(), on.clone());
@@ -385,7 +385,7 @@ impl MapView {
                     label,
                     why,
                     with_name!(|this, name, window, cx| {
-                        this.join(name, &against, &on, rebase, window, cx);
+                        this.join(name, &against, &on, how.clone(), window, cx);
                     }),
                 ));
             }
@@ -421,7 +421,7 @@ impl MapView {
                 with_name!(|this, name, window, cx| this.delete(name, window, cx)),
             ),
         ];
-        [first, remote, joins, last]
+        [first, remote, joins, self.hub_entries(node), last]
             .into_iter()
             .filter(|group| !group.is_empty())
             .collect()
@@ -473,7 +473,7 @@ impl MapView {
         }
     }
 
-    fn named(&self, name: &str) -> Option<Node> {
+    pub(crate) fn named(&self, name: &str) -> Option<Node> {
         let branches = self.branches.as_ref()?;
         Some(branches.nodes[branches.named(name)?].clone())
     }
@@ -736,7 +736,7 @@ impl MapView {
         name: &str,
         other: &str,
         what: &str,
-        rebase: bool,
+        how: Join,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -744,6 +744,7 @@ impl MapView {
             return;
         };
         let tree = tree.path.clone();
+        let rebase = how != Join::Merge;
         let mut notes = Vec::new();
         if node.there.is_some() {
             notes.push(
@@ -769,7 +770,7 @@ impl MapView {
         let join = move |this: &mut Self, cx: &mut Context<Self>| {
             let at = tree.clone();
             let work = move || {
-                let (before, now) = verso_worktree::join(&at, &other, rebase)?;
+                let (before, now) = verso_worktree::join(&at, &other, &how)?;
                 let text = match rebase {
                     true => format!("{name} is on top of {what} now."),
                     false => format!("{name} has everything from {what}."),
@@ -813,7 +814,7 @@ impl MapView {
         self.ask(question, window, cx, move |this, cx| {
             let at = tree.clone();
             let work = move || {
-                let (before, now) = verso_worktree::join(&at, &tip, false)?;
+                let (before, now) = verso_worktree::join(&at, &tip, &Join::Merge)?;
                 let text = format!("{name} is merged into {}.", base.name);
                 Ok((text, Some(Undo::Join(at, now, before))))
             };
@@ -905,7 +906,7 @@ impl MapView {
         cx.notify();
     }
 
-    fn act_button(
+    pub(super) fn act_button(
         &self,
         label: &'static str,
         ready: bool,
@@ -1019,7 +1020,7 @@ impl MapView {
             .children(choices)
             .child(Textarea::new(&new.message))
             .child(muted(format!("{what} into a commit on {}.", node.name)))
-            .children(warning.map(|text| div().text_color(rgb(theme::UNCOMMITTED)).child(text)))
+            .children(warning.map(|text| div().text_color(rgb(theme::REMOVED)).child(text)))
             .child(self.act_button("Commit", ready, Self::commit_files, cx))
     }
 }

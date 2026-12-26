@@ -74,35 +74,35 @@ fn joining_leaves_no_trace_when_there_is_a_conflict() {
     git(&root, &["switch", "-q", "main"]);
     step(&root, "c.txt", "c\n");
     git(&root, &["switch", "-q", "feat"]);
-    let (was, now) = join(&root, "main", false).unwrap();
+    let (was, now) = join(&root, "main", &Join::Merge).unwrap();
     assert_eq!(was, before);
     assert_eq!(git(&root, &["rev-parse", "HEAD^1"]), before);
     // Merging again changes nothing.
-    let again = join(&root, "main", false).unwrap();
+    let again = join(&root, "main", &Join::Merge).unwrap();
     assert_eq!(again, (now.clone(), now.clone()));
     go_back(&root, &now, &before).unwrap();
     assert!(!root.join("c.txt").exists() && root.join("b.txt").exists());
     assert!(go_back(&root, &now, &before).is_err());
-    join(&root, "main", false).unwrap();
+    join(&root, "main", &Join::Merge).unwrap();
 
     git(&root, &["switch", "-q", "main"]);
     let main = step(&root, "b.txt", "other\n");
     git(&root, &["switch", "-q", "feat"]);
     let before = git(&root, &["rev-parse", "HEAD"]);
-    for rebase in [false, true] {
-        let why = join(&root, "main", rebase).unwrap_err();
+    for how in [Join::Merge, Join::Rebase] {
+        let why = join(&root, "main", &how).unwrap_err();
         assert!(why.starts_with("Nothing was changed"), "{why}");
         assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
         assert_eq!(git(&root, &["branch", "--show-current"]), "feat");
         assert_eq!(git(&root, &["status", "--short"]), "");
     }
     save(&root, "a.txt", "edited\n");
-    assert!(join(&root, "main", true).is_err());
+    assert!(join(&root, "main", &Join::Rebase).is_err());
     git(&root, &["checkout", "-q", "a.txt"]);
 
     git(&root, &["switch", "-qc", "clean", "main~1"]);
     step(&root, "d.txt", "d\n");
-    join(&root, "main", true).unwrap();
+    join(&root, "main", &Join::Rebase).unwrap();
     assert_eq!(git(&root, &["rev-parse", "HEAD~1"]), main);
 }
 
@@ -212,4 +212,32 @@ fn remotes_lose_nothing_unless_asked_to() {
     push(&root, "origin", "main", &Push::Replace(theirs)).unwrap();
     assert_eq!(git(&origin, &["rev-parse", "main"]), mine);
     fetch(&root).unwrap();
+}
+
+#[test]
+fn commits_that_were_squashed_are_left_behind() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = sample(directory.path(), "project");
+    start(&root, "below").unwrap();
+    step(&root, "a.txt", "one\n");
+    let old = step(&root, "a.txt", "two\n");
+    start(&root, "above").unwrap();
+    step(&root, "above.txt", "above\n");
+    git(&root, &["switch", "-q", "main"]);
+    // What GitHub does with "squash and merge".
+    git(&root, &["merge", "-q", "--squash", "below"]);
+    git(&root, &["commit", "-qm", "Below (#1)"]);
+    git(&root, &["update-ref", "refs/pull/2/head", "above"]);
+    git(&root, &["switch", "-q", "above"]);
+    join(&root, "main", &Join::RebaseWithout(old)).unwrap();
+    let titles = git(&root, &["log", "--format=%s"]);
+    assert_eq!(titles, "above.txt\nBelow (#1)\na.txt");
+
+    let path = root.to_str().unwrap();
+    git(&root, &["remote", "add", "origin", path]);
+    fetch_request(&root, "origin", 2, "pr/2").unwrap();
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%s", "pr/2"]),
+        "above.txt"
+    );
 }

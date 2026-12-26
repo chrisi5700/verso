@@ -346,7 +346,7 @@ mod tests {
     fn nothing_covers_anything_else() {
         let directory = tempfile::tempdir().unwrap();
         let repository = Repository::discover(&sample(directory.path())).unwrap();
-        let mut map = Branches::read(&repository, 14, &Known::default()).unwrap();
+        let mut map = Branches::read(&repository, 14, &Known::default(), &[]).unwrap();
         // Many more, on a main branch and on one that builds on it.
         for index in 0..60 {
             let mut node = map.nodes[3].clone();

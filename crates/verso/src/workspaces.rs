@@ -2,6 +2,7 @@
 //! and goes on working while another one is shown.
 
 use crate::map::{MapEvent, MapView};
+use crate::project::Base;
 use crate::window::{VersoWindow, WindowEvent, title, warn};
 use gpui::{Context, Entity, SharedString, Subscription, Task, Window, prelude::*};
 use std::collections::HashMap;
@@ -30,6 +31,24 @@ struct Workspace {
     view: Entity<VersoWindow>,
     resting: Task<()>,
     _events: [Subscription; 2],
+}
+
+/// What to look at in a worktree.
+enum What {
+    Nothing,
+    File(RepoPath),
+    /// All changes since the branch left another one.
+    Changes(Base),
+}
+
+impl What {
+    fn show(self, view: &Entity<VersoWindow>, cx: &mut Context<Workspaces>) {
+        view.clone().update(cx, |view, cx| match self {
+            Self::Nothing => {}
+            Self::File(file) => view.open_soon(file, cx),
+            Self::Changes(base) => view.review(base, cx),
+        });
+    }
 }
 
 /// What to do once no edits or running agents are in the way.
@@ -76,7 +95,13 @@ impl Workspaces {
         let repository = Arc::new(repository.clone());
         let map = cx.new(|cx| MapView::new(repository, window, cx));
         let events = cx.subscribe_in(&map, window, |this, _, event, window, cx| match event {
-            MapEvent::Go(path, file) => this.go(path, file.clone(), window, cx),
+            MapEvent::Go(path, file) => {
+                let what = file.clone().map_or(What::Nothing, What::File);
+                this.go(path, what, window, cx);
+            }
+            MapEvent::Review(path, base) => {
+                this.go(path, What::Changes(base.clone()), window, cx);
+            }
             MapEvent::Changed(path) => {
                 // It need not wait until it looks by itself.
                 if let Some(open) = this.open.iter().find(|open| open.root == *path) {
@@ -101,7 +126,7 @@ impl Workspaces {
         let events = [
             cx.observe(&view, |this, _, cx| this.compare(cx)),
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
-                WindowEvent::Go(path) => this.go(path, None, window, cx),
+                WindowEvent::Go(path) => this.go(path, What::Nothing, window, cx),
                 WindowEvent::Open(repository) => this.open_folder(repository, window, cx),
                 WindowEvent::Quit => {
                     let quit: Then = Box::new(|_, _, cx| cx.quit());
@@ -162,21 +187,11 @@ impl Workspaces {
         cx.notify();
     }
 
-    /// Shows a worktree, and a file in it.
-    fn go(
-        &mut self,
-        path: &Path,
-        file: Option<RepoPath>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Shows a worktree, and something in it.
+    fn go(&mut self, path: &Path, what: What, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.open.iter().position(|open| open.root == path) {
             self.show(index, window, cx);
-            if let Some(file) = file {
-                self.current()
-                    .clone()
-                    .update(cx, |view, cx| view.open_soon(file, cx));
-            }
+            what.show(self.current(), cx);
             return;
         }
         let path = path.to_owned();
@@ -191,9 +206,7 @@ impl Workspaces {
                 Ok(repository) => {
                     let map = this.map.clone();
                     let new = Self::workspace(repository, &map, window, cx);
-                    if let Some(file) = file {
-                        new.view.update(cx, |view, cx| view.open_soon(file, cx));
-                    }
+                    what.show(&new.view, cx);
                     this.open.push(new);
                     this.show(this.open.len() - 1, window, cx);
                 }
@@ -217,7 +230,7 @@ impl Workspaces {
         let root = repository.root().to_owned();
         let known = self.open.iter().any(|open| open.root == root);
         if known || self.map.read(cx).has_tree(&root) {
-            self.go(&root, None, window, cx);
+            self.go(&root, What::Nothing, window, cx);
             return;
         }
         let repository = repository.clone();
@@ -313,7 +326,9 @@ mod tests {
     }
 
     fn go(this: &Entity<Workspaces>, path: &Path, cx: &mut VisualTestContext) {
-        this.update_in(cx, |this, window, cx| this.go(path, None, window, cx));
+        this.update_in(cx, |this, window, cx| {
+            this.go(path, What::Nothing, window, cx)
+        });
         settle(cx);
         settle(cx);
     }
@@ -569,5 +584,155 @@ mod tests {
         wait(cx);
         assert_eq!(commit_of(&first, "main"), main);
         assert!(!first.join("docs.txt").exists());
+    }
+
+    /// Takes the place of `gh`: writes down each call, and answers with what is
+    /// in the file for it.
+    #[cfg(unix)]
+    fn stand_in(directory: &Path) -> verso_github::Hub {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = directory.join("hub");
+        std::fs::create_dir(&folder).unwrap();
+        let program = folder.join("gh");
+        let script = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\necho \"$@\" >> asked\n\
+                      cat > input\ncase \"$1 $2 $3\" in\n\
+                      'pr list --state=merged') cat merged;;\n'pr list '*) cat open;;\n\
+                      'repo view '*) cat rules;;\n'pr create '*) echo https://x.invalid/9;;\n\
+                      'pr view '*) cat details;;\nesac\n";
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let details = r#"{"body":"Text","mergeStateStatus":"CLEAN","comments":[],"reviews":[],
+            "reviewRequests":[],"statusCheckRollup":[]}"#;
+        let rules = r#"{"mergeCommitAllowed":false,"squashMergeAllowed":true,
+            "rebaseMergeAllowed":false,"deleteBranchOnMerge":false,"viewerPermission":"ADMIN",
+            "viewerDefaultMergeMethod":"SQUASH"}"#;
+        for (name, text) in [
+            ("open", "[]"),
+            ("merged", "[]"),
+            ("details", details),
+            ("rules", rules),
+        ] {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        verso_github::Hub::with_program(program, folder)
+    }
+
+    #[cfg(unix)]
+    fn pull(number: u64, head: &str, base: &str, commit: &str) -> String {
+        format!(
+            r#"{{"number":{number},"title":"Title","state":"OPEN","isDraft":false,
+            "headRefName":"{head}","headRefOid":"{commit}","baseRefName":"{base}",
+            "isCrossRepository":false,"author":{{"login":"a"}},"url":"https://x.invalid/{number}",
+            "reviewDecision":"","mergeable":"MERGEABLE"}}"#
+        )
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn pull_requests_are_made_merged_and_reviewed(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        cx.executor().allow_parking();
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let map = this.read_with(cx, |this, _| this.map.clone());
+        set_name(&first);
+        // `docs` and `more` form a stack without conflicts.
+        for name in ["docs", "more"] {
+            git(&first, &["switch", "-qc", name]);
+            std::fs::write(first.join(name), "text\n").unwrap();
+            git(&first, &["add", "."]);
+            git(&first, &["commit", "-qm", name]);
+        }
+        let origin = directory.path().join("origin.git");
+        git(
+            directory.path(),
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        );
+        git(
+            &first,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&first, &["push", "-q", "origin", "main", "docs"]);
+        let docs = commit_of(&first, "docs");
+        let hub = stand_in(directory.path());
+        let folder = directory.path().join("hub");
+        let asked = || std::fs::read_to_string(folder.join("asked")).unwrap_or_default();
+        let wait = |cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                settle(cx);
+            }
+        };
+        let write = |name: &str, pulls: &[String]| {
+            std::fs::write(folder.join(name), format!("[{}]", pulls.join(","))).unwrap();
+        };
+        write("open", &[pull(7, "docs", "main", &docs)]);
+        map.update(cx, |map, cx| {
+            map.pulls.hub = Some(hub);
+            map.run(crate::Command::ShowBranches, cx);
+        });
+        wait(cx);
+        map.read_with(cx, |map, _| {
+            assert_eq!(map.pulls.of("docs").map(|pull| pull.number), Some(7));
+            assert!(map.pulls.trouble.is_none(), "{:?}", map.pulls.trouble);
+        });
+
+        // One for the upper branch is pushed first and goes into the lower one.
+        map.update_in(cx, |map, window, cx| {
+            map.start_pull("more", window, cx);
+            map.send(cx);
+        });
+        wait(cx);
+        assert!(asked().contains("pr create --head=more --base=docs --title=more"));
+        let more = commit_of(&first, "more");
+        assert_eq!(commit_of(&origin, "more"), more);
+
+        let both = [
+            pull(8, "more", "docs", &more),
+            pull(7, "docs", "main", &docs),
+        ];
+        write("open", &both);
+        map.update(cx, |map, cx| map.ask_hub(true, cx));
+        wait(cx);
+        map.update(cx, |map, cx| {
+            map.start_merge("docs", cx);
+            map.merge(cx);
+        });
+        // GitHub squashes, and Git learns about it from the remote.
+        wait(cx);
+        let asked = asked();
+        let merge = format!("pr merge 7 --squash --match-head-commit={docs}");
+        assert!(asked.contains(&merge), "{asked}");
+        assert!(asked.contains("pr edit 8 --base=main"), "{asked}");
+
+        // Afterwards the upper one still has the old commit.
+        git(&first, &["switch", "-q", "main"]);
+        git(&first, &["merge", "-q", "--squash", "docs"]);
+        git(&first, &["commit", "-qm", "docs (#7)"]);
+        git(&first, &["push", "-q", "origin", "main"]);
+        git(&first, &["switch", "-q", "more"]);
+        write("open", &[pull(8, "more", "main", &more)]);
+        write("merged", &[pull(7, "docs", "main", &docs)]);
+        map.update(cx, |map, cx| map.ask_hub(true, cx));
+        wait(cx);
+        map.read_with(cx, |map, _| {
+            let node = map.named("more").unwrap();
+            assert_eq!(node.commits.len(), 2);
+            assert_eq!(map.left_over(&node).map(|pull| pull.number), Some(7));
+            // It adds only its own file to what is there.
+            assert_eq!(node.merge, crate::branches::Merge::Clean);
+        });
+
+        // Reviewing shows the changes since it left its base.
+        map.update(cx, |map, cx| map.review("more", cx));
+        wait(cx);
+        this.read_with(cx, |this, cx| {
+            let view = this.current().read(cx);
+            let base = view.snapshot.as_ref().map(|snapshot| snapshot.base.clone());
+            let wanted = Base::Branch {
+                branch: "more".into(),
+                base: "origin/main".into(),
+            };
+            assert_eq!(base, Some(wanted));
+        });
     }
 }

@@ -74,3 +74,12 @@ pub fn push(repository: &Path, remote: &str, branch: &str, how: &Push) -> Done {
         }
     })
 }
+
+/// Gets the commits of a pull request from GitHub, for example one from a copy
+/// of the repository, into a branch here. Refused if that branch has commits
+/// of its own.
+pub fn fetch_request(repository: &Path, remote: &str, number: u64, branch: &str) -> Done {
+    check_name(remote)?;
+    let both = format!("refs/pull/{number}/head:refs/heads/{branch}");
+    run(repository, &["fetch", remote, &both])
+}

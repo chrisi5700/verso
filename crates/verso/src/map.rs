@@ -1,10 +1,12 @@
 //! The map of branches, with the worktrees as tiles below it.
 
 mod git;
+mod pulls;
 
 use crate::branches::{Branches, Known, Merge, Node, Tree, ago, short};
 use crate::command::Command;
 use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
+use crate::project::Base;
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, muted, notice, segment, segments};
 use gpui::{
@@ -47,12 +49,15 @@ pub(crate) enum MapEvent {
     /// Something else is checked out in a worktree, or it is gone.
     Changed(PathBuf),
     Removed(PathBuf),
+    /// Go to a worktree and show its changes since it left something.
+    Review(PathBuf, Base),
 }
 
 impl EventEmitter<MapEvent> for MapView {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
+    Pull,
     Uncommitted,
     Commits,
 }
@@ -61,11 +66,16 @@ enum Part {
 enum Sheet {
     Closed,
     /// Which worktree to check the branch out in.
-    Where,
+    Where {
+        /// Whether to show its changes afterwards.
+        review: bool,
+    },
     New(NewTree),
     Branch(git::NewBranch),
     Rename(git::Rename),
     Commit(git::NewCommit),
+    Write(pulls::Writing),
+    Merge(verso_github::Method),
 }
 
 struct NewTree {
@@ -98,6 +108,7 @@ pub(crate) struct MapView {
     problem: Option<SharedString>,
     days: Entity<InputState>,
     find: Entity<InputState>,
+    pub(crate) pulls: pulls::Pulls,
     selected: Option<String>,
     /// To be selected once it exists.
     wanted: Option<String>,
@@ -167,6 +178,7 @@ impl MapView {
         ];
         Self {
             here: repository.root().to_owned(),
+            pulls: pulls::Pulls::new(repository.root()),
             repository,
             known: Arc::default(),
             branches: None,
@@ -228,15 +240,23 @@ impl MapView {
         self.reading = cx.spawn(async move |this, cx| {
             loop {
                 let started = Instant::now();
-                let Ok(room) = this.read_with(cx, |this, _| this.room) else {
+                let now = this.read_with(cx, |this, _| {
+                    (this.room, this.pulls.links(), this.pulls.numbers())
+                });
+                let Ok((room, links, numbers)) = now else {
                     return;
                 };
                 let (repository, known) = (repository.clone(), known.clone());
                 let read = cx.background_executor().spawn(async move {
-                    let read = Branches::read(&repository, days, &known);
+                    let read = Branches::read(&repository, days, &known, &links);
                     read.map(|branches| {
                         let labels: Vec<_> = (0..branches.nodes.len())
-                            .map(|index| label(&branches, index))
+                            .map(|index| {
+                                let (name, note) = label(&branches, index);
+                                let number = numbers.get(&branches.nodes[index].name);
+                                let number = number.map_or(String::new(), |n| format!("#{n} "));
+                                (name, number + &note)
+                            })
                             .collect();
                         let layout = Layout::new(&branches, &labels, room);
                         (branches, labels, layout)
@@ -254,6 +274,7 @@ impl MapView {
                         }
                         Err(error) => this.problem = Some(error.to_string().into()),
                     }
+                    this.ask_hub(false, cx);
                     this.drawn = false;
                     cx.notify();
                 });
@@ -309,6 +330,7 @@ impl MapView {
         self.part = part;
         self.commit = None;
         self.sheet = Sheet::Closed;
+        self.read_details(false, cx);
         cx.notify();
     }
 
@@ -401,9 +423,10 @@ impl MapView {
         };
         let target = self.target(node);
         let text = format!("{} is on {branch} now.", tree.name);
+        let review = self.review_in(branch);
         self.selected = Some(branch.to_owned());
         self.sheet = Sheet::Closed;
-        self.switch(path.to_owned(), target, text, before, cx);
+        self.switch(path.to_owned(), target, text, before, review, cx);
     }
 
     fn switch(
@@ -412,6 +435,7 @@ impl MapView {
         target: Target,
         text: String,
         before: Option<Target>,
+        review: Option<Base>,
         cx: &mut Context<Self>,
     ) {
         let tree = path.clone();
@@ -423,6 +447,9 @@ impl MapView {
                     Ok(()) => {
                         this.say(text, false);
                         cx.emit(MapEvent::Changed(path.clone()));
+                        if let Some(base) = review {
+                            cx.emit(MapEvent::Review(path.clone(), base));
+                        }
                         if let Some(message) = &mut this.message {
                             message.undo = before.map(|before| git::Undo::CheckOut(path, before));
                         }
@@ -662,6 +689,10 @@ impl MapView {
         let found = branches.nodes.iter().enumerate().filter(|(_, node)| {
             let tree = branches.tree_with(&node.name);
             has(&node.name)
+                || self.pulls.of(&node.name).is_some_and(|pull| {
+                    let number = format!("#{}", pull.number);
+                    has(&pull.title) || has(&pull.author) || has(&number)
+                })
                 || node.commits.iter().any(|c| has(&c.title) || has(&c.author))
                 || tree.is_some_and(|tree| {
                     has(&tree.name) || tree.files.iter().any(|(_, path)| has(&path.to_string()))
@@ -713,6 +744,14 @@ impl MapView {
             0 => "None hidden".into(),
             hidden => format!("{hidden} older hidden"),
         };
+        // Many repositories are simply somewhere else.
+        let trouble = self.pulls.trouble.as_ref();
+        let trouble = trouble.filter(|trouble| **trouble != verso_github::Trouble::Elsewhere);
+        let trouble = trouble.map(|trouble| {
+            let text = trouble.to_string();
+            let first = text.lines().next().unwrap_or_default().to_owned();
+            ellipsis(first).text_color(rgb(theme::MUTED))
+        });
         let fetch = (!branches.remotes.is_empty()).then(|| {
             button("fetch", "Fetch", false)
                 .h(ui(24.))
@@ -737,6 +776,8 @@ impl MapView {
             .border_color(rgb(theme::BORDER))
             .children(place)
             .children(fetch)
+            .children(self.other_pulls(branches, cx))
+            .children(trouble)
             .child(div().flex_1())
             .child(muted("Other branches active in the last"))
             .child(field(&self.days, 56.))
@@ -975,11 +1016,14 @@ impl MapView {
         let tree = branches.tree_with(&node.name);
         let here = tree.is_some_and(|tree| tree.path == self.here);
         let selected = self.selected.as_ref() == Some(&node.name);
+        let pull = self.pulls.of(&node.name);
+        let open = pull.is_some_and(|pull| pull.state == verso_github::State::Open);
         let clash = matches!(node.merge, Merge::Conflicts(_));
         let (fill, line) = match node {
             _ if clash => (theme::CONFLICT, theme::CONFLICT),
             Node { default: true, .. } => (theme::ACCENT, theme::ACCENT),
             Node { main: true, .. } => (theme::SELECTED, theme::ACCENT),
+            _ if open => (theme::ACCENT, theme::ACCENT),
             _ => (theme::EDITOR, theme::LINK),
         };
         let radius = ui(spot.radius);
@@ -1075,13 +1119,7 @@ impl MapView {
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let files = files > 0;
-                    let part = if files {
-                        Part::Uncommitted
-                    } else {
-                        Part::Commits
-                    };
-                    this.select(&clicked, part, cx);
+                    this.select(&clicked, Part::Pull, cx);
                 }))
                 .on_drag(Dragged(dragged), move |dragged, _, _, cx| {
                     let name = dragged.0.clone();
@@ -1367,7 +1405,13 @@ impl MapView {
         let files = tree.map_or(&[][..], |tree| &tree.files);
         let part = match files.is_empty() {
             true => Part::Commits,
+            false if self.part == Part::Pull => Part::Uncommitted,
             false => self.part,
+        };
+        let pull = self.pulls.of(&node.name);
+        let part = match pull {
+            Some(_) if self.part == Part::Pull => Part::Pull,
+            _ => part,
         };
         let tab = |label: String, this: Part, cx: &mut Context<Self>| {
             segment(label, part == this).on_click(cx.listener(move |view, _, _, cx| {
@@ -1380,6 +1424,7 @@ impl MapView {
             false => format!("Commits {}", node.commits.len()),
         };
         let tabs = segments()
+            .children(pull.map(|_| tab("Pull request".into(), Part::Pull, cx)))
             .children((!files.is_empty()).then(|| {
                 tab(
                     format!("Uncommitted {}", files.len()),
@@ -1389,6 +1434,7 @@ impl MapView {
             }))
             .child(tab(commits, Part::Commits, cx));
         let list: Vec<_> = match (part, tree) {
+            (Part::Pull, _) => pull.map(|pull| self.pull_page(pull)).unwrap_or_default(),
             (Part::Uncommitted, Some(tree)) => tree
                 .files
                 .iter()
@@ -1410,6 +1456,7 @@ impl MapView {
             .child(head)
             .children(self.stack(branches, index, cx))
             .children(merge_note(node, base))
+            .children(self.left_over_note(node, cx))
             .child(div().px_5().py_3().flex().child(tabs))
             .child(
                 div()
@@ -1632,7 +1679,7 @@ impl MapView {
                     }
                     None => Some(button("where", "Check out in\u{2026}", true).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.sheet = Sheet::Where;
+                            this.sheet = Sheet::Where { review: false };
                             cx.notify();
                         }),
                     )),
@@ -1656,6 +1703,20 @@ impl MapView {
                     };
                     button("push", label, false).on_click(named(Self::push))
                 });
+                let review = self.can_review(node).then(|| {
+                    button("review", "Review", false)
+                        .on_click(named(|this, name, _, cx| this.review(name, cx)))
+                });
+                let hub = match self.pulls.of(&node.name) {
+                    Some(pull) => self.cannot_merge(node, pull).is_none().then(|| {
+                        button("merge", "Merge\u{2026}", false)
+                            .on_click(named(|this, name, _, cx| this.start_merge(name, cx)))
+                    }),
+                    None => self.cannot_create(node).is_none().then(|| {
+                        button("create-pull", "Pull request\u{2026}", false)
+                            .on_click(named(Self::start_pull))
+                    }),
+                };
                 let menu = self.branch_menu(node, false, cx);
                 let more = Button::new("more")
                     .ghost()
@@ -1668,9 +1729,11 @@ impl MapView {
                     .children(commit)
                     .children(pull)
                     .children(push)
+                    .children(review)
+                    .children(hub)
                     .child(more)
             }
-            Sheet::Where => {
+            Sheet::Where { .. } => {
                 let trees = self.branches.iter().flat_map(|branches| &branches.trees);
                 let rows = trees.enumerate().map(|(index, tree)| {
                     let why = self.refusal(&node.name, tree);
@@ -1704,6 +1767,8 @@ impl MapView {
             Sheet::New(new) => bar.child(self.new_tree(node, new, tree.is_some(), cx)),
             Sheet::Branch(new) => bar.child(self.branch_sheet(node, new, cx)),
             Sheet::Rename(sheet) => bar.child(self.rename_sheet(node, sheet, cx)),
+            Sheet::Write(sheet) => bar.child(self.writing_sheet(node, sheet, cx)),
+            Sheet::Merge(method) => bar.child(self.merge_sheet(node, *method, cx)),
             Sheet::Commit(new) => {
                 bar.children(tree.map(|tree| self.commit_sheet(node, tree, new, cx)))
             }
