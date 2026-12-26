@@ -474,7 +474,8 @@ impl Render for ModelSettings {
                 .child(text)
         };
         let note = "Sorting changes by purpose, when you ask for it, sends the changes and what was \
-                    said in the open chats to models through OpenRouter. The queue sends commands \
+                    said in the open chats to models through OpenRouter. Explaining a step sends the \
+                    step and the scripts and project files it names. The queue sends commands \
                     that Verso does not know, but only while another one waits. The agent has its \
                     own connection, which nothing here affects.";
         let on = settings::get(cx).queue;

@@ -47,8 +47,9 @@ pub(crate) struct ByPurpose {
     menu_on: Option<usize>,
 }
 
+/// Why a model could not be asked.
 #[derive(Clone, Debug, PartialEq)]
-enum Problem {
+pub(crate) enum Problem {
     /// The settings can solve it.
     Settings(&'static str),
     Other(SharedString),
@@ -156,7 +157,7 @@ impl ByPurpose {
     }
 }
 
-fn problem(error: Error) -> Problem {
+pub(crate) fn problem(error: Error) -> Problem {
     match error {
         Error::Refused | Error::ManagementKey => {
             Problem::Settings("OpenRouter does not accept the key")

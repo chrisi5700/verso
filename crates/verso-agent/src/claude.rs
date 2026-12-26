@@ -691,6 +691,7 @@ fn tool(block: &Value, root: &Path) -> Tool {
         detail: detail(input),
         output: String::new(),
         state: crate::ToolState::Running,
+        explanation: None,
     }
 }
 

@@ -3,6 +3,7 @@
 use crate::builds;
 use crate::choices::Choices;
 use crate::command::Command;
+use crate::explain::Explaining;
 use crate::images::{self, mark_names};
 use crate::markdown;
 use crate::rendered::follow_link;
@@ -19,7 +20,7 @@ use gpui_base::SelectableText;
 use gpui_component::input::{Enter, InputEvent, Paste, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use verso_agent::{
@@ -35,7 +36,7 @@ const SAVE_DELAY: Duration = Duration::from_secs(1);
 const OVERDRAW: f32 = 600.;
 
 pub(crate) struct AgentPane {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     pub(crate) choices: Choices,
     /// Where the conversation is kept. `None` in tests.
     file: Option<PathBuf>,
@@ -51,6 +52,8 @@ pub(crate) struct AgentPane {
     list: ListState,
     /// Steps whose details are shown.
     unfolded: HashSet<usize>,
+    /// Steps that a model is explaining, or could not explain.
+    pub(crate) explaining: HashMap<String, Explaining>,
     pub(crate) message: Entity<TextareaState>,
     pub(crate) editing: Option<(u64, Entity<TextareaState>, Subscription)>,
     /// The options chosen so far for each question asked.
@@ -151,6 +154,7 @@ impl AgentPane {
             reports: Task::ready(()),
             list,
             unfolded: HashSet::new(),
+            explaining: HashMap::new(),
             message,
             editing: None,
             chosen: Vec::new(),
@@ -686,6 +690,12 @@ impl AgentPane {
         }
     }
 
+    /// Draws a step again, which may be higher now.
+    pub(crate) fn step_changed(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.list.remeasure_items(index..index + 1);
+        cx.notify();
+    }
+
     fn tool(
         &self,
         index: usize,
@@ -739,22 +749,28 @@ impl AgentPane {
                 if !this.unfolded.remove(&index) {
                     this.unfolded.insert(index);
                 }
-                this.list.remeasure_items(index..index + 1);
-                cx.notify();
+                this.step_changed(index, cx);
             }));
         let details = open.then(|| {
-            let parts = [&tool.detail, &tool.output].into_iter().enumerate();
-            parts
-                .filter(|(_, text)| !text.is_empty())
-                .map(|(part, text)| preformatted(("step-text", index * 2 + part), text.clone()))
-                .collect::<Vec<_>>()
+            let part = |part, text: &String| {
+                let id = ("step-text", index * 2 + part);
+                (!text.is_empty()).then(|| preformatted(id, text.clone()))
+            };
+            let detail = part(0, &tool.detail).map(|detail| {
+                let button = self.explain_button(index, tool, cx);
+                div().relative().child(detail).children(button)
+            });
+            div()
+                .children(detail)
+                .children(self.explanation(index, tool))
+                .children(part(1, &tool.output))
         });
         div()
             .w_full()
             .px_2()
             .py(px(1.))
             .child(line)
-            .children(details.into_iter().flatten())
+            .children(details)
             .into_any_element()
     }
 
@@ -986,7 +1002,7 @@ fn thousands(tokens: u64) -> String {
     }
 }
 
-fn framed(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn framed(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
     button
         .rounded(px(4.))
         .border_1()

@@ -12,6 +12,7 @@ mod comments;
 mod commit;
 mod document;
 mod edit;
+mod explain;
 mod find;
 mod images;
 mod keyring;

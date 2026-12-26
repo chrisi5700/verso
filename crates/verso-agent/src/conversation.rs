@@ -22,6 +22,9 @@ pub struct Tool {
     pub detail: String,
     pub output: String,
     pub state: ToolState,
+    /// What a model said about it when the reader asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +114,17 @@ pub(crate) fn on_branch(name: &str) -> String {
 impl Conversation {
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// Keeps the explanation of a step.
+    pub fn explain(&mut self, id: &str, text: String) {
+        let step = self.items.iter_mut().find_map(|item| match item {
+            Item::Tool(tool) if tool.id == id => Some(tool),
+            _ => None,
+        });
+        if let Some(tool) = step {
+            tool.explanation = Some(text);
+        }
     }
 
     pub fn queue(&self) -> &[Queued] {
@@ -603,6 +617,7 @@ mod tests {
                 detail: String::new(),
                 output: String::new(),
                 state: ToolState::Running,
+                explanation: None,
             })
         };
         let done = Event::ToolDone {
@@ -713,6 +728,7 @@ mod tests {
             detail: String::new(),
             output: String::new(),
             state: ToolState::Running,
+            explanation: None,
         };
         talk.apply(Event::Tool(tool));
         let saved = serde_json::to_string(&talk).unwrap();
