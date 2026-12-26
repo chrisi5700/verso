@@ -21,8 +21,6 @@ pub(crate) struct FileTab {
     id: usize,
     pub file: ChangedFile,
     pub code: CodePane,
-    /// Other tabs give way to the next file that is opened.
-    pub kept: bool,
     opening: [Task<()>; 2],
     /// Set while the text is being prepared after an edit.
     refreshing: Option<Task<()>>,
@@ -64,6 +62,7 @@ impl VersoWindow {
     /// Shows a file in a tab.
     pub(crate) fn open(&mut self, file: ChangedFile, cx: &mut Context<Self>) {
         self.tab = Tab::Code;
+        self.show_code();
         self.focus_code();
         cx.notify();
         let open = |tab: &FileTab| tab.file.path == file.path;
@@ -77,26 +76,13 @@ impl VersoWindow {
             id: self.last_id,
             file,
             code: CodePane::new(settings::get(cx).old_code, hidden),
-            kept: false,
             opening: [Task::ready(()), Task::ready(())],
             refreshing: None,
             destination: None,
         };
-        let replaces = |tab: &FileTab| !tab.kept && !tab.code.is_unsaved();
-        if self.tabs.get(self.current).is_some_and(replaces) {
-            self.tabs[self.current] = tab;
-        } else {
-            self.current = (self.current + 1).min(self.tabs.len());
-            self.tabs.insert(self.current, tab);
-        }
+        self.current = (self.current + 1).min(self.tabs.len());
+        self.tabs.insert(self.current, tab);
         self.load(self.current, cx);
-    }
-
-    /// Keeps the current file open when another one is opened.
-    pub(crate) fn keep_tab(&mut self) {
-        if let Some(tab) = self.tabs.get_mut(self.current) {
-            tab.kept = true;
-        }
     }
 
     /// Reads a file, for the first time or because it changed.
@@ -392,7 +378,7 @@ impl VersoWindow {
     ) {
         let unsaved = self.unsaved();
         self.after_saving(unsaved, window, cx, |this, window, cx| {
-            if !this.agent.read(cx).is_working() {
+            if !this.chats.are_working(cx) {
                 then(this, window, cx);
                 return;
             }
@@ -422,7 +408,7 @@ impl VersoWindow {
             };
             let (unsaved, working) = {
                 let this = this.read(cx);
-                (this.unsaved(), this.agent.read(cx).is_working())
+                (this.unsaved(), this.chats.are_working(cx))
             };
             if unsaved.is_empty() && !working {
                 return true;
@@ -547,7 +533,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn tabs_stay_when_kept_and_ask_before_losing_edits(cx: &mut TestAppContext) {
+    fn tabs_stay_and_ask_before_losing_edits(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         for name in ["b", "c"] {
             std::fs::write(directory.path().join(name), name).unwrap();
@@ -558,17 +544,17 @@ mod tests {
             settle(cx);
         };
         show("b", cx);
-        view.read_with(cx, |view, _| assert_eq!(paths(view), ["b"]));
+        view.read_with(cx, |view, _| assert_eq!(paths(view), ["a.txt", "b"]));
         cx.simulate_input("x");
         show("c", cx);
-        view.read_with(cx, |view, _| assert_eq!(paths(view), ["b", "c"]));
-        cx.simulate_keystrokes("ctrl-tab");
+        view.read_with(cx, |view, _| assert_eq!(paths(view), ["a.txt", "b", "c"]));
+        cx.simulate_keystrokes("ctrl-shift-tab");
         view.read_with(cx, |view, _| assert_eq!(text(view), "xb"));
 
         cx.simulate_keystrokes("ctrl-w");
         cx.simulate_prompt_answer("Cancel");
         settle(cx);
-        view.read_with(cx, |view, _| assert_eq!(paths(view), ["b", "c"]));
+        view.read_with(cx, |view, _| assert_eq!(paths(view), ["a.txt", "b", "c"]));
         cx.simulate_keystrokes("ctrl-w");
         cx.simulate_prompt_answer("Save");
         settle(cx);
@@ -576,8 +562,8 @@ mod tests {
             std::fs::read_to_string(directory.path().join("b")).unwrap(),
             "xb"
         );
-        view.read_with(cx, |view, _| assert_eq!(paths(view), ["c"]));
-        cx.simulate_keystrokes("ctrl-w");
+        view.read_with(cx, |view, _| assert_eq!(paths(view), ["a.txt", "c"]));
+        cx.simulate_keystrokes("ctrl-w ctrl-w");
         settle(cx);
         view.read_with(cx, |view, _| assert!(view.tabs.is_empty()));
     }

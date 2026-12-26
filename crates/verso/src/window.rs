@@ -1,6 +1,7 @@
 //! The window: its state, its frame and the panels around the code.
 
-use crate::agent::{AgentEvent, AgentPane};
+use crate::agent::AgentPane;
+use crate::chats::Chats;
 use crate::choices::Panel;
 use crate::code::{CodePane, Pane, check_mark};
 use crate::command::{Command, Group, Run};
@@ -8,8 +9,8 @@ use crate::find::Find;
 use crate::language::Languages;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
 use crate::project::{Base, ChangedFile, Snapshot};
-use crate::reviewed::{Fingerprint, Reviewed};
-use crate::search::{Search, repo_path};
+use crate::reviewed::Reviewed;
+use crate::search::Search;
 use crate::settings::{self, ThemeChoice};
 use crate::settings_page::SettingsPage;
 use crate::tabs::{FileTab, full_path};
@@ -20,9 +21,9 @@ use futures::StreamExt;
 use futures::future::Either;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, FocusHandle,
-    FontWeight, IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, PromptLevel, Render,
-    SharedString, Stateful, Styled, Subscription, Task, Window, deferred, div, prelude::*, px, svg,
-    uniform_list,
+    FontWeight, IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, Pixels, PromptLevel,
+    Render, ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window, deferred,
+    div, prelude::*, px, svg, uniform_list,
 };
 use gpui_base::{TextSelection, TextSelectionLayer};
 use gpui_component::GlobalState;
@@ -111,8 +112,12 @@ pub struct VersoWindow {
     /// Places the reader left by jumping elsewhere.
     pub(crate) places_behind: Vec<Place>,
     pub(crate) places_ahead: Vec<Place>,
-    pub(crate) agent: Entity<AgentPane>,
-    _agent_events: [Subscription; 2],
+    pub(crate) chats: Chats,
+    /// Around everything that belongs to the files.
+    files_focus: FocusHandle,
+    strip: TabStrip,
+    /// What decides how much room the tabs have.
+    pub(crate) room: Room,
     pub(crate) reviewed: Reviewed,
     reviews: Option<PathBuf>,
     /// How changes were last shown: as a list or a tree.
@@ -132,7 +137,7 @@ pub struct VersoWindow {
     opened: HashSet<SharedString>,
     tree: Rc<Vec<TreeRow>>,
     pub(crate) tab: Tab,
-    layout: Layout,
+    pub(crate) layout: Layout,
     focus: FocusHandle,
     watching: Task<()>,
 }
@@ -148,10 +153,12 @@ impl VersoWindow {
         // Tests keep neither settings nor marks.
         let reviews = settings::path(cx).and(dirs::data_local_dir());
         let reviews = reviews.map(|directory| directory.join("verso").join("reviewed"));
-        let (agent, agent_events) = Self::connect_agent(root.clone(), window, cx);
+        let chats = Chats::open(&root, window, cx);
         let mut this = Self {
-            agent,
-            _agent_events: agent_events,
+            chats,
+            files_focus: cx.focus_handle(),
+            strip: TabStrip::default(),
+            room: (Layout::Code, true, px(0.)),
             search: None,
             languages,
             language_note: None,
@@ -326,7 +333,9 @@ impl VersoWindow {
         self.arrange();
         self.update_tabs(moved, cx);
         if let Some(file) = start {
+            let layout = self.layout;
             self.open(file, cx);
+            self.layout = layout;
         }
         cx.notify();
     }
@@ -373,6 +382,8 @@ impl VersoWindow {
 
     pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.show_code();
+        self.focus_code();
         cx.notify();
     }
 
@@ -439,19 +450,20 @@ impl VersoWindow {
             Command::ToggleRendered => self.tab == Tab::Code && self.code().can_render(),
             Command::Replace => self.shows_file() && self.code().can_edit(),
             Command::FindNext | Command::FindPrevious => !self.code().matches.is_empty(),
+            Command::NextTab | Command::PreviousTab if self.in_chats() => self.chats.len() > 1,
             Command::NextTab | Command::PreviousTab => self.tabs.len() > 1,
             Command::GoToDefinition | Command::FindReferences | Command::FindCallers => {
                 self.reads_code() && self.can_ask_language()
             }
             Command::Back => !self.places_behind.is_empty(),
-            Command::StopAgent => self.agent.read(cx).is_working(),
-            Command::NewConversation => !self.agent.read(cx).is_empty(),
+            Command::StopAgent => self.agent().read(cx).is_working(),
             Command::AddToMessage => self.shows_file(),
             Command::Forward => !self.places_ahead.is_empty(),
             Command::SearchFiles | Command::GoToSymbol => self.snapshot.is_some(),
             Command::MarkReviewed => self.reads_code() && self.code().has_changes(),
             Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
             Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
+            Command::CloseTab if self.in_chats() => self.chats.can_close(cx),
             Command::CloseTab => match self.tab {
                 Tab::Code => !self.tabs.is_empty(),
                 Tab::Status => false,
@@ -474,6 +486,7 @@ impl VersoWindow {
             | Command::NextPermissions
             | Command::UseSkill
             | Command::OpenChat
+            | Command::NewConversation
             | Command::LayoutCode
             | Command::LayoutBoth
             | Command::LayoutAgent => true,
@@ -524,6 +537,13 @@ impl VersoWindow {
             Command::Replace => self.open_find(true, window, cx),
             Command::FindNext => self.find_next(true, window, cx),
             Command::FindPrevious => self.find_next(false, window, cx),
+            Command::NextTab if self.in_chats() => self.turn_chat(1, window, cx),
+            Command::PreviousTab if self.in_chats() => {
+                self.turn_chat(self.chats.len() - 1, window, cx);
+            }
+            Command::CloseTab if self.in_chats() => {
+                self.close_chat(self.chats.current_index(), window, cx);
+            }
             Command::NextTab => self.turn_tab(1, cx),
             Command::PreviousTab => self.turn_tab(self.tabs.len() - 1, cx),
             Command::CloseTab if self.tab == Tab::Code => {
@@ -535,11 +555,7 @@ impl VersoWindow {
                 self.set_tab(Tab::Settings, cx);
             }
             Command::OpenSettingsFile => self.open_settings_file(window, cx),
-            Command::CloseTab => {
-                self.settings = None;
-                self.focus_code();
-                self.set_tab(Tab::Code, cx);
-            }
+            Command::CloseTab => self.close_settings(cx),
             Command::CopyPath => self.copy_path(false, cx),
             Command::CopyFullPath => self.copy_path(true, cx),
             Command::SearchCommands => self.open_palette(Kind::Commands, window, cx),
@@ -554,18 +570,20 @@ impl VersoWindow {
             Command::MarkReviewed => self.mark_reviewed(window, cx),
             Command::WriteToAgent => {
                 self.show_agent(cx);
-                self.agent.update(cx, |agent, cx| agent.focus(window, cx));
+                self.agent()
+                    .clone()
+                    .update(cx, |agent, cx| agent.focus(window, cx));
             }
             Command::AddToMessage => self.add_to_message(window, cx),
-            Command::StopAgent => self.agent.update(cx, AgentPane::stop),
-            Command::NewConversation => self.leave_chat(window, cx, AgentPane::start_over),
+            Command::StopAgent => self.agent().clone().update(cx, AgentPane::stop),
+            Command::NewConversation => self.new_chat(window, cx),
             Command::OpenChat => self.open_palette(Kind::Chats, window, cx),
             Command::ChooseModel
             | Command::ChoosePermissions
             | Command::NextPermissions
             | Command::UseSkill => {
                 self.show_agent(cx);
-                self.agent.update(cx, |agent, cx| match command {
+                self.agent().clone().update(cx, |agent, cx| match command {
                     Command::ChooseModel => agent.toggle_panel(Panel::Model, window, cx),
                     Command::ChoosePermissions => {
                         agent.toggle_panel(Panel::Permissions, window, cx);
@@ -606,31 +624,9 @@ impl VersoWindow {
         }
     }
 
-    fn connect_agent(
-        root: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> (Entity<AgentPane>, [Subscription; 2]) {
-        let name = Fingerprint::new([root.as_os_str().as_encoded_bytes()]);
-        // Tests keep no conversations.
-        let file = settings::path(cx).and(dirs::data_local_dir());
-        let file = file.map(|directory| {
-            let directory = directory.join("verso").join("conversations");
-            directory.join(format!("{name}.json"))
-        });
-        let pane = cx.new(|cx| AgentPane::new(root, file, window, cx));
-        let events = [
-            cx.observe(&pane, |_, _, cx| cx.notify()),
-            cx.subscribe(&pane, |this, _, event, cx| {
-                let AgentEvent::Open(path) = event;
-                let (path, outside) = repo_path(this.repository.root(), path);
-                if this.layout == Layout::Agent {
-                    this.set_layout(Layout::Both, cx);
-                }
-                this.go_to_file(path, outside, cx);
-            }),
-        ];
-        (pane, events)
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = None;
+        self.set_tab(Tab::Code, cx);
     }
 
     /// Mentions the selected lines, or the current one, in the message to the
@@ -654,45 +650,23 @@ impl VersoWindow {
             false => format!("{}:{first}-{last}", file.path),
         };
         self.show_agent(cx);
-        self.agent
+        self.agent()
+            .clone()
             .update(cx, |agent, cx| agent.add_to_message(&place, window, cx));
     }
 
-    fn show_agent(&mut self, cx: &mut Context<Self>) {
+    /// Makes room for the files if only the chats are visible.
+    pub(crate) fn show_code(&mut self) {
+        if self.layout == Layout::Agent {
+            self.layout = Layout::Both;
+        }
+    }
+
+    pub(crate) fn show_agent(&mut self, cx: &mut Context<Self>) {
         if self.layout == Layout::Code {
             self.set_layout(Layout::Both, cx);
         }
         self.wants_focus = false;
-    }
-
-    /// Shows the agent with another chat, after asking if that would stop
-    /// something.
-    fn leave_chat(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        then: impl FnOnce(&mut AgentPane, &mut Window, &mut Context<AgentPane>) + 'static,
-    ) {
-        self.show_agent(cx);
-        let agent = self.agent.clone();
-        if !agent.read(cx).is_busy() {
-            agent.update(cx, |agent, cx| then(agent, window, cx));
-            return;
-        }
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Leave this chat?",
-            Some("The agent stops, and queued messages are dropped. You can return to the chat later."),
-            &["Leave it", "Cancel"],
-            cx,
-        );
-        cx.spawn_in(window, async move |_, cx| {
-            if answer.await == Ok(0) {
-                // Fails only if the window has closed.
-                let _ = agent.update_in(cx, then);
-            }
-        })
-        .detach();
     }
 
     /// Marks the current change, or takes the mark back, and moves on to the
@@ -797,23 +771,29 @@ impl VersoWindow {
             files,
             languages,
             root: self.repository.root().to_owned(),
-            chat: self.agent.read(cx).chat().map(String::from),
+            chat: self.agent().read(cx).chat().map(String::from),
+            open_chats: self
+                .chats
+                .panes(cx)
+                .filter_map(|pane| pane.chat().map(String::from))
+                .collect(),
         };
         let palette = cx.new(|cx| Palette::new(kind, sources, window, cx));
         let events = cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
             this.palette = None;
             this.focus.focus(window, cx);
-            this.focus_code();
+            if this.in_chats() {
+                this.agent()
+                    .clone()
+                    .update(cx, |agent, cx| agent.focus(window, cx));
+            } else {
+                this.focus_code();
+            }
             match event {
                 PaletteEvent::Run(command) => this.run(*command, window, cx),
                 PaletteEvent::Open(path) => this.open_path(path, cx),
                 PaletteEvent::Go(hit) => this.go_to(Some(hit.clone()), cx),
-                PaletteEvent::Chat(chat) => {
-                    let chat = chat.clone();
-                    this.leave_chat(window, cx, |agent, window, cx| {
-                        agent.open_chat(chat, window, cx);
-                    });
-                }
+                PaletteEvent::Chat(chat) => this.open_chat(chat.clone(), window, cx),
                 PaletteEvent::Close => {}
             }
             cx.notify();
@@ -897,7 +877,10 @@ impl VersoWindow {
         let servers = settings::get(cx).servers();
         self.languages = Arc::new(Languages::new(root.clone(), servers));
         self.reviewed = Reviewed::open(self.reviews.as_deref(), &root);
-        (self.agent, self._agent_events) = Self::connect_agent(root.clone(), window, cx);
+        for pane in self.chats.panes(cx) {
+            pane.save();
+        }
+        self.chats = Chats::open(&root, window, cx);
         self.search = None;
         self.places_behind.clear();
         self.places_ahead.clear();
@@ -922,8 +905,8 @@ impl VersoWindow {
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = |label, command, cx: &mut Context<Self>| {
-            command_button(label, command, self.is_on(command), cx)
+        let button = |icon, command, cx: &mut Context<Self>| {
+            command_icon(icon, command, self.is_on(command), cx)
         };
         let menus = div().flex_1().min_w_0().h_full();
         div()
@@ -942,9 +925,9 @@ impl VersoWindow {
             })
             .child(
                 segments()
-                    .child(button("Code", Command::LayoutCode, cx))
-                    .child(button("Both", Command::LayoutBoth, cx))
-                    .child(button("Agent", Command::LayoutAgent, cx)),
+                    .child(button("code", Command::LayoutCode, cx))
+                    .child(button("columns-2", Command::LayoutBoth, cx))
+                    .child(button("claude", Command::LayoutAgent, cx)),
             )
     }
 
@@ -1032,11 +1015,8 @@ impl VersoWindow {
             )
             .children(self.reviewed.contains(file.fingerprint()).then(check_mark))
             .child(line_count(file))
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.open(target.clone(), cx);
-                if event.click_count() > 1 {
-                    this.keep_tab();
-                }
             }));
         self.file_menu(row, file.path.clone(), cx)
     }
@@ -1056,7 +1036,6 @@ impl VersoWindow {
                 // Fails only if the window has closed.
                 let _ = this.update(cx, |this, cx| {
                     this.open_path(&target, cx);
-                    this.keep_tab();
                 });
             });
             let menu = menu.item(open).separator();
@@ -1105,11 +1084,8 @@ impl VersoWindow {
                     .child(ellipsis(name.clone()))
                     .children(done.then(check_mark))
                     .children(change.map(line_count))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_path(&target, cx);
-                        if event.click_count() > 1 {
-                            this.keep_tab();
-                        }
                     }));
                 self.file_menu(row, path.clone(), cx)
             }
@@ -1122,13 +1098,13 @@ impl VersoWindow {
             Files::Search => "Search",
             Files::List | Files::Tree => "Changes",
         };
-        let button = |label, command, cx: &mut Context<Self>| {
-            command_button(label, command, self.is_on(command), cx)
+        let button = |icon, command, cx: &mut Context<Self>| {
+            command_icon(icon, command, self.is_on(command), cx)
         };
         let views = matches!(self.panel, Files::List | Files::Tree).then(|| {
             segments()
-                .child(button("List", Command::ChangesAsList, cx))
-                .child(button("Tree", Command::ChangesAsTree, cx))
+                .child(button("list", Command::ChangesAsList, cx))
+                .child(button("list-tree", Command::ChangesAsTree, cx))
         });
         div()
             .h(ui(34.))
@@ -1197,8 +1173,12 @@ impl VersoWindow {
             )
     }
 
-    fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn tab_strip(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut tabs = Vec::new();
+        let mut names = HashMap::new();
+        for open in &self.tabs {
+            *names.entry(open.file.name_and_directory().0).or_insert(0) += 1;
+        }
         for (index, open) in self.tabs.iter().enumerate() {
             let on = self.tab == Tab::Code && self.current == index;
             let id = ElementId::NamedInteger("file".into(), index as u64);
@@ -1211,17 +1191,20 @@ impl VersoWindow {
                 cx.stop_propagation();
                 this.close_tab(index, window, cx);
             });
-            let name = open.file.name_and_directory().0;
+            let (name, directory) = open.file.name_and_directory();
             let icon = file_icon(&name).mr(ui(6.));
-            let tab = tab(id, name.into(), Some(icon), on)
-                .when(!open.kept, |tab| tab.italic())
+            // Tells files with the same name apart.
+            let directory = (names[&name] > 1).then(|| muted(directory).ml(ui(6.)));
+            let tab = tab(id, name, icon, on)
+                .children(directory)
                 .child(close_button(mark).on_click(close))
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    this.current = index;
-                    if event.click_count() > 1 {
-                        this.keep_tab();
+                .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.is_middle_click() {
+                        this.close_tab(index, window, cx);
                     }
-                    this.focus_code();
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.current = index;
                     this.search_again(cx);
                     this.set_tab(Tab::Code, cx);
                 }));
@@ -1229,38 +1212,34 @@ impl VersoWindow {
         }
         let status = tab(
             "status".into(),
-            "Git status".into(),
-            None,
+            "Git status",
+            tab_icon("git-branch"),
             self.tab == Tab::Status,
         )
         .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Status, cx)));
         tabs.push(status.into_any_element());
         if self.settings.is_some() {
-            let close = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
+            let close = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                this.tab = Tab::Settings;
-                this.run(Command::CloseTab, window, cx);
+                this.close_settings(cx);
             });
             let settings = tab(
                 "settings".into(),
-                "Settings".into(),
-                None,
+                "Settings",
+                tab_icon("settings"),
                 self.tab == Tab::Settings,
             )
             .child(close_button("\u{d7}").on_click(close))
             .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Settings, cx)));
             tabs.push(settings.into_any_element());
         }
-        div()
-            .id("tabs")
-            .h(ui(32.))
-            .flex_none()
-            .flex()
-            .overflow_x_scroll()
-            .bg(rgb(theme::PANEL))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .children(tabs)
+        let shown = match self.tab {
+            Tab::Code => self.current,
+            Tab::Status => self.tabs.len(),
+            Tab::Settings => self.tabs.len() + 1,
+        };
+        let count = tabs.len();
+        self.strip.draw("tabs", (shown, count), self.room, tabs)
     }
 
     fn tab_menu(
@@ -1293,6 +1272,9 @@ impl VersoWindow {
     }
 
     fn main_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.tab != Tab::Code && std::mem::take(&mut self.wants_focus) {
+            self.files_focus.focus(window, cx);
+        }
         if let (Tab::Settings, Some(settings)) = (self.tab, &self.settings) {
             return settings.clone().into_any_element();
         }
@@ -1320,6 +1302,21 @@ impl VersoWindow {
         }
     }
 
+    /// Follows the focus from the files to the chats and back. Elsewhere, as in
+    /// a menu, commands are still about where it was before.
+    fn note_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let focused = match self.chats.focused {
+            true => !self.files_focus.contains_focused(window, cx),
+            false => self.chats.focus.contains_focused(window, cx),
+        };
+        if focused != self.chats.focused {
+            self.chats.focused = focused;
+            // The menus are updated on notice, which has no effect while drawing.
+            let this = cx.weak_entity();
+            cx.defer(move |cx| drop(this.update(cx, |_, cx| cx.notify())));
+        }
+    }
+
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let path = self.file().map(|file| file.path.to_string());
         div()
@@ -1342,14 +1339,14 @@ impl VersoWindow {
                 format!("{branch}, compared with {base}")
             }))
             .child(div().flex_1())
-            .children(self.agent.read(cx).state().map(|state| {
+            .children(self.chats.state(cx).map(|(chat, state)| {
                 div()
                     .id("agent-state")
                     .cursor_pointer()
                     .text_color(rgb(theme::TEXT))
                     .child(state)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run(Command::WriteToAgent, window, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_chat(chat, window, cx);
                     }))
             }))
             .children(self.language_note.clone())
@@ -1360,6 +1357,8 @@ impl VersoWindow {
 impl Render for VersoWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::set_component_scale(window);
+        self.note_focus(window, cx);
+        self.room = (self.layout, self.sidebar, window.viewport_size().width);
         let code = self.layout != Layout::Agent;
         let agent = self.layout != Layout::Code;
         div()
@@ -1395,29 +1394,42 @@ impl Render for VersoWindow {
                     .flex()
                     .when(code, |row| {
                         let panel = self.sidebar.then(|| self.changes_panel(cx));
-                        row.child(self.icon_bar(cx)).children(panel).child(
+                        let files = div()
+                            .track_focus(&self.files_focus)
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .child(self.icon_bar(cx))
+                            .children(panel);
+                        row.child(
+                            files.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .bg(rgb(theme::EDITOR))
+                                    .child(self.tab_strip(cx))
+                                    .child(self.main_pane(window, cx)),
+                            ),
+                        )
+                    })
+                    .when(agent, |row| {
+                        row.child(
                             div()
+                                .track_focus(&self.chats.focus)
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
                                 .flex()
                                 .flex_col()
                                 .bg(rgb(theme::EDITOR))
-                                .child(self.tab_strip(cx))
-                                .child(self.main_pane(window, cx)),
-                        )
-                    })
-                    .when(agent, |row| {
-                        row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .flex()
-                                .bg(rgb(theme::EDITOR))
                                 .border_l_1()
                                 .border_color(rgb(theme::BORDER))
-                                .child(self.agent.clone()),
+                                .child(self.chat_strip(cx))
+                                .child(div().flex_1().min_h_0().child(self.agent().clone())),
                         )
                     }),
             )
@@ -1484,10 +1496,53 @@ pub(crate) fn file_icon(name: &str) -> gpui::Svg {
         .text_color(rgb(color))
 }
 
-fn tab(
+/// The scrolled part of a row of tabs.
+#[derive(Default)]
+pub(crate) struct TabStrip {
+    scroll: ScrollHandle,
+    shown: Option<((usize, usize), Room)>,
+}
+
+pub(crate) type Room = (Layout, bool, Pixels);
+
+impl TabStrip {
+    /// `shown` is the current tab, and how many there are.
+    pub fn draw(
+        &mut self,
+        id: &'static str,
+        shown: (usize, usize),
+        room: Room,
+        tabs: Vec<AnyElement>,
+    ) -> gpui::Div {
+        if self.shown != Some((shown, room)) {
+            self.shown = Some((shown, room));
+            self.scroll.scroll_to_item(shown.0);
+        }
+        let tabs = div()
+            .id(id)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&self.scroll)
+            .children(tabs);
+        div()
+            .h(ui(32.))
+            .w_full()
+            .flex_none()
+            .flex()
+            .bg(rgb(theme::PANEL))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(tabs)
+    }
+}
+
+pub(crate) fn tab(
     id: ElementId,
-    label: SharedString,
-    icon: Option<gpui::Svg>,
+    label: impl IntoElement,
+    icon: gpui::Svg,
     on: bool,
 ) -> Stateful<gpui::Div> {
     div()
@@ -1513,11 +1568,20 @@ fn tab(
             )
         })
         .relative()
-        .children(icon)
+        .child(icon)
         .child(label)
 }
 
-fn close_button(mark: &'static str) -> Stateful<gpui::Div> {
+fn tab_icon(name: &str) -> gpui::Svg {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .flex_none()
+        .size(ui(15.))
+        .mr(ui(6.))
+        .text_color(rgb(theme::LINE_NUMBER))
+}
+
+pub(crate) fn close_button(mark: &'static str) -> Stateful<gpui::Div> {
     let button = div()
         .id("close")
         .ml_2()
@@ -1545,6 +1609,37 @@ pub(crate) fn command_button(
 ) -> Stateful<gpui::Div> {
     hint(segment(label, on), command)
         .on_click(cx.listener(move |this, _, window, cx| this.run(command, window, cx)))
+}
+
+/// A button that shows an icon, and its command when the mouse rests on it.
+pub(crate) fn command_icon(
+    icon: &'static str,
+    command: Command,
+    on: bool,
+    cx: &mut Context<VersoWindow>,
+) -> Stateful<gpui::Div> {
+    hint(icon_segment(command.id(), icon, on), command)
+        .on_click(cx.listener(move |this, _, window, cx| this.run(command, window, cx)))
+}
+
+pub(crate) fn icon_segment(id: &'static str, icon: &'static str, on: bool) -> Stateful<gpui::Div> {
+    let colour = if on { theme::TEXT } else { theme::MUTED };
+    div()
+        .id(id)
+        .h(ui(24.))
+        .px(ui(8.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme::HOVERED)))
+        .when(on, |button| button.bg(rgb(theme::PRESSED)))
+        .child(
+            svg()
+                .path(format!("icons/{icon}.svg"))
+                .size(ui(16.))
+                .text_color(rgb(colour)),
+        )
 }
 
 /// A frame around buttons of which one is on.
@@ -1687,6 +1782,44 @@ mod tests {
             assert_eq!(opened(view), "src/other.rs");
             assert_eq!(view.tree.len(), 3);
         });
+    }
+
+    #[gpui::test]
+    fn the_current_tab_stays_in_view(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        for index in 0..12 {
+            let name = format!("a_file_with_a_long_name_{index:02}.txt");
+            std::fs::write(directory.path().join(name), "text\n").unwrap();
+        }
+        let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
+        let in_view = |cx: &mut gpui::VisualTestContext| {
+            settle(cx);
+            view.read_with(cx, |view, _| {
+                let scroll = &view.strip.scroll;
+                let tab = scroll.bounds_for_item(view.current).unwrap();
+                let (left, room) = (tab.left() + scroll.offset().x, scroll.bounds());
+                assert!(left >= room.left() && left + tab.size.width <= room.right());
+            });
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.run(Command::LayoutCode, window, cx);
+            for index in 0..12 {
+                let name = format!("a_file_with_a_long_name_{index:02}.txt");
+                view.open_path(&RepoPath::new(name.as_str()), cx);
+            }
+            assert_eq!(view.tabs.len(), 13);
+        });
+        in_view(cx);
+        // There is less room beside the agent.
+        for command in [Command::LayoutBoth, Command::LayoutCode] {
+            view.update_in(cx, |view, window, cx| view.run(command, window, cx));
+            in_view(cx);
+        }
+        view.update(cx, |view, cx| {
+            view.current = 0;
+            cx.notify();
+        });
+        in_view(cx);
     }
 
     #[gpui::test]

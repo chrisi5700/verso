@@ -384,7 +384,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
-        let agent = view.read_with(cx, |view, _| view.agent.clone());
+        let agent = view.read_with(cx, |view, _| view.agent().clone());
         agent.update(cx, |agent, _| agent.images = folder.path().to_owned());
         cx.simulate_keystrokes("ctrl-i");
         let paste = |cx: &mut gpui::VisualTestContext| {

@@ -60,6 +60,8 @@ pub struct Sources {
     pub root: PathBuf,
     /// The chat that is shown already.
     pub chat: Option<String>,
+    /// The chats that have a tab.
+    pub open_chats: Vec<String>,
 }
 
 pub struct Palette {
@@ -303,7 +305,11 @@ impl Palette {
                 .children(command.shortcut(window).map(muted)),
             Found::Chat(chat) => row
                 .child(ellipsis(chat.title.clone()))
-                .children(chat.open.then(|| muted("open elsewhere")))
+                .children(if self.sources.open_chats.contains(&chat.id) {
+                    Some(muted("open in a tab"))
+                } else {
+                    chat.open.then(|| muted("open elsewhere"))
+                })
                 .child(muted(chat.branch.clone()))
                 .child(
                     muted(time_since(chat.changed, SystemTime::now()))

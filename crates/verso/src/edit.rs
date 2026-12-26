@@ -458,7 +458,6 @@ impl VersoWindow {
     /// Redraws after the text was edited, and has it prepared again.
     pub(crate) fn code_edited(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.code().reveal_caret(MARGIN, window);
-        self.keep_tab();
         self.refresh_code(cx);
     }
 

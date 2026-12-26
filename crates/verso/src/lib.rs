@@ -1,6 +1,7 @@
 //! The Verso application window.
 
 mod agent;
+mod chats;
 mod choices;
 mod code;
 mod command;
@@ -29,8 +30,10 @@ pub use command::Command;
 pub use window::VersoWindow;
 
 use gpui::{
-    App, AppContext, AssetSource, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext, AssetSource, Bounds, SharedString, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
 };
+use gpui_kit_assets::AllAssets;
 use std::borrow::Cow;
 use std::path::PathBuf;
 use verso_git::Repository;
@@ -67,7 +70,23 @@ pub fn run(repository: Repository) {
 
 /// The icons.
 pub fn assets() -> impl AssetSource {
-    gpui_kit_assets::AllAssets
+    Assets
+}
+
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == chats::CLAUDE_ICON {
+            let icon = include_bytes!("../assets/icons/claude.svg");
+            return Ok(Some(Cow::Borrowed(icon)));
+        }
+        AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        AllAssets.list(path)
+    }
 }
 
 /// Sets up fonts and reads the settings, or uses the default ones if there is

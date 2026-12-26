@@ -7,7 +7,7 @@ use crate::markdown;
 use crate::rendered::follow_link;
 use crate::settings;
 use crate::theme::{self, rgb, ui};
-use crate::window::{count, ellipsis, hint, muted, segment, warn};
+use crate::window::{count, ellipsis, hint, muted, segment};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -21,8 +21,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use verso_agent::{
-    Ask, Chat, Conversation, Event, Item, Launch, Question, Queued, Reply, Session, Tool,
-    ToolState, Turn,
+    Ask, Conversation, Event, Item, Launch, Question, Queued, Reply, Session, Tool, ToolState, Turn,
 };
 
 /// Reports that arrive together are shown together.
@@ -56,8 +55,6 @@ pub(crate) struct AgentPane {
     since: Instant,
     clock: Task<()>,
     saving: Task<()>,
-    /// Reads an earlier conversation.
-    opening: Task<()>,
     _events: [Subscription; 2],
 }
 
@@ -67,7 +64,7 @@ pub(crate) enum AgentEvent {
 
 impl EventEmitter<AgentEvent> for AgentPane {}
 
-fn read(file: &PathBuf) -> Option<Conversation> {
+pub(crate) fn read(file: &PathBuf) -> Option<Conversation> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
@@ -84,11 +81,10 @@ impl AgentPane {
     pub fn new(
         root: PathBuf,
         file: Option<PathBuf>,
+        talk: Conversation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let talk = file.as_ref().and_then(read);
-        let talk = talk.map(Conversation::restored).unwrap_or_default();
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 12)
@@ -145,12 +141,11 @@ impl AgentPane {
             since: Instant::now(),
             clock: Task::ready(()),
             saving: Task::ready(()),
-            opening: Task::ready(()),
             _events: events,
         }
     }
 
-    fn save(&self) {
+    pub fn save(&self) {
         if let Some(file) = &self.file {
             // Without a place to save, the conversation still goes on.
             let _ = write(file, &self.talk);
@@ -180,9 +175,8 @@ impl AgentPane {
         self.talk.items().is_empty()
     }
 
-    /// Whether leaving the conversation would lose something.
-    pub fn is_busy(&self) -> bool {
-        self.is_working() || !self.talk.queue().is_empty()
+    pub fn file(&self) -> Option<&PathBuf> {
+        self.file.as_ref()
     }
 
     /// The conversation shown, as the agent knows it.
@@ -387,33 +381,48 @@ impl AgentPane {
         cx.notify();
     }
 
-    /// Starts a new conversation with the same choices.
-    pub fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let new = self.talk.with_same_choices();
-        self.show(new, window, cx);
+    /// Ends the chat and deletes what was kept of it here.
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        self.reports = Task::ready(());
+        self.session = None;
+        self.saving = Task::ready(());
+        if let Some(file) = self.file.take() {
+            let images = self.images.clone();
+            let delete = move || {
+                // What is left if this fails does no harm.
+                let _ = std::fs::remove_file(file);
+                let _ = std::fs::remove_dir_all(images);
+            };
+            cx.background_executor()
+                .spawn(async move { delete() })
+                .detach();
+        }
     }
 
-    /// Goes on with an earlier conversation once it has been read.
-    pub fn open_chat(&mut self, chat: Chat, window: &mut Window, cx: &mut Context<Self>) {
-        let root = self.root.clone();
-        let read = cx
-            .background_executor()
-            .spawn(async move { verso_agent::open_chat(&chat, &root) });
-        self.opening = cx.spawn_in(window, async move |this, cx| {
-            let read = read.await;
-            // Fails only if the window has closed.
-            let _ = this.update_in(cx, |this, window, cx| match read {
-                Ok(talk) => this.show(talk, window, cx),
-                Err(error) => warn("The chat could not be read", &error.to_string(), window, cx),
-            });
-        });
+    /// What closing the chat would lose, if anything.
+    pub fn loss(&self) -> Option<String> {
+        let talk = &self.talk;
+        let losses = [
+            (self.is_working(), "The agent stops."),
+            (!talk.queue().is_empty(), "Queued messages are dropped."),
+            (
+                !talk.draft.trim().is_empty() || self.adding > 0,
+                "The message you have not sent is lost.",
+            ),
+            (
+                !self.is_empty() && talk.session.is_none(),
+                "The chat cannot be opened again.",
+            ),
+        ];
+        let losses = losses.into_iter().filter(|(lost, _)| *lost);
+        let losses: Vec<_> = losses.map(|(_, what)| what).collect();
+        (!losses.is_empty()).then(|| losses.join(" "))
     }
 
     /// Shows another conversation, but keeps the message being written.
-    fn show(&mut self, talk: Conversation, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show(&mut self, talk: Conversation, window: &mut Window, cx: &mut Context<Self>) {
         self.reports = Task::ready(());
         self.session = None;
-        self.opening = Task::ready(());
         let mut old = std::mem::replace(&mut self.talk, talk);
         self.talk.take_draft(&mut old);
         self.set_message(self.talk.draft.clone(), window, cx);
@@ -868,11 +877,6 @@ impl Render for AgentPane {
             let button = framed(segment(if again { "Force stop" } else { "Stop" }, false));
             hint(button, Command::StopAgent).on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         });
-        let new = (!empty).then(|| action_button("New chat", false, Command::NewConversation));
-        let title = match self.talk.title() {
-            Some(title) => title.to_owned(),
-            None => "New chat".into(),
-        };
         let ask = self.talk.ask().cloned();
         let ask = ask.map(|ask| self.question(&ask, cx).into_any_element());
         let usage = self.usage().join("  \u{b7}  ");
@@ -927,22 +931,6 @@ impl Render for AgentPane {
             .flex_col()
             .text_size(ui(14.))
             .line_height(ui(21.))
-            .child(
-                div()
-                    .h(ui(34.))
-                    .flex_none()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .bg(rgb(theme::CHROME))
-                    .border_b_1()
-                    .border_color(rgb(theme::BORDER))
-                    .text_size(ui(13.))
-                    .gap_1()
-                    .child(ellipsis(title).font_weight(FontWeight::SEMIBOLD))
-                    .child(action_button("Chats", false, Command::OpenChat))
-                    .children(new),
-            )
             .child(div().flex_1().min_h_0().relative().child(conversation))
             .children(ask)
             .children(self.queue(cx))
@@ -982,7 +970,7 @@ mod tests {
     fn messages_are_written_queued_and_sent_in_turn(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let (view, cx) = open(directory.path(), ["a\n", "a\nb\n"], cx);
-        let agent = view.read_with(cx, |view, _| view.agent.clone());
+        let agent = view.read_with(cx, |view, _| view.agent().clone());
         let said = |cx: &mut gpui::VisualTestContext| {
             agent.read_with(cx, |agent, _| {
                 let sent = agent.talk.items().iter().filter_map(|item| match item {
@@ -1035,7 +1023,7 @@ mod tests {
     fn text_is_selected_across_messages_with_the_mouse(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
-        let agent = view.read_with(cx, |view, _| view.agent.clone());
+        let agent = view.read_with(cx, |view, _| view.agent().clone());
         cx.simulate_keystrokes("ctrl-i");
         cx.simulate_input("question");
         cx.simulate_keystrokes("enter");

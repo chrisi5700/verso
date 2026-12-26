@@ -390,6 +390,11 @@ impl Conversation {
         }
     }
 
+    /// Whether nothing was said or written yet.
+    pub fn is_blank(&self) -> bool {
+        self.items.is_empty() && self.queue.is_empty() && self.draft.trim().is_empty()
+    }
+
     /// What it is about: its title, or else how it began.
     pub fn title(&self) -> Option<&str> {
         let began = || {

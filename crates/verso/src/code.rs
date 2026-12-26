@@ -1,13 +1,13 @@
 //! The code pane: a complete file with its changes marked, and the old code.
 
-use crate::command::Command;
+use crate::command::{Command, Run};
 use crate::document::{Change, Derived, Document};
 use crate::rendered::{Page, is_markdown};
 use crate::reviewed::Reviewed;
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
-    Mode, VersoWindow, command_button, count, ellipsis, hint, list_row, muted, notice,
-    panel_heading, segment, segments,
+    Mode, VersoWindow, command_button, command_icon, count, ellipsis, icon_segment, list_row,
+    muted, notice, panel_heading, segment, segments,
 };
 use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, IntoElement, ListHorizontalSizingBehavior,
@@ -15,6 +15,7 @@ use gpui::{
     prelude::*, px, uniform_list,
 };
 use gpui_component::scroll::{ScrollableElement, ScrollbarAxis};
+use gpui_component::tooltip::Tooltip;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -802,30 +803,32 @@ impl CodePane {
             .bg(rgb(theme::PANEL))
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .children(self.can_render().then(|| {
-                let rendered = self.is_rendered();
-                let part = |label, on| {
-                    hint(segment(label, on), Command::ToggleRendered).when(!on, |part| {
-                        part.on_click(cx.listener(|this, _, _, cx| this.toggle_rendered(cx)))
-                    })
-                };
-                segments()
-                    .child(part("Text", !rendered))
-                    .child(part("Rendered", rendered))
-            }))
             .children((!both && !self.is_rendered()).then(|| muted(only)))
             .children((!document.editable && document.after.exists).then(|| muted("Read only")))
             .children(toggle)
             .child(div().flex_1())
             .when(!document.blocks.is_empty(), |bar| {
-                bar.child(command_button(
-                    "Previous",
-                    Command::PreviousChange,
-                    false,
-                    cx,
-                ))
-                .child(command_button("Next", Command::NextChange, false, cx))
+                let step =
+                    |icon, command, cx: &mut Context<_>| command_icon(icon, command, false, cx);
+                bar.child(step("arrow-up", Command::PreviousChange, cx))
+                    .child(step("arrow-down", Command::NextChange, cx))
             })
+            .children(self.can_render().then(|| {
+                let rendered = self.is_rendered();
+                let part = |name, icon, on| {
+                    let part = icon_segment(name, icon, on).tooltip(move |window, cx| {
+                        Tooltip::new(name)
+                            .action(&Run(Command::ToggleRendered), None)
+                            .build(window, cx)
+                    });
+                    part.when(!on, |part| {
+                        part.on_click(cx.listener(|this, _, _, cx| this.toggle_rendered(cx)))
+                    })
+                };
+                segments()
+                    .child(part("Show as text", "code", !rendered))
+                    .child(part("Show rendered", "book-open-text", rendered))
+            }))
     }
 
     /// Describes the current change below the code.

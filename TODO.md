@@ -73,6 +73,7 @@ Everything below hangs off this, so it comes first.
 - [x] Formulas in LaTeX, in answers, plans and Markdown files.
 - [x] Select text across messages with the mouse.
 - [x] Pictures in messages, pasted or dropped, shown small above the text.
+- [x] Several chats at once, each in a tab apart from the files.
 - [ ] Show the pictures of chats that are returned to. Only their names are
       shown so far.
 - [ ] Comments on changes, sent together (US15).

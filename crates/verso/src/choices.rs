@@ -557,7 +557,7 @@ mod tests {
     fn models_permissions_and_skills_are_chosen_with_the_keyboard(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
-        let agent = view.read_with(cx, |view, _| view.agent.clone());
+        let agent = view.read_with(cx, |view, _| view.agent().clone());
         let using = Event::Using {
             model: Some("small-full".into()),
             effort: Some("high".into()),
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(draft(cx), "/deploy now");
         agent.read_with(cx, |agent, _| {
             assert_eq!(agent.talk.queue()[0].text, "/deploy");
-            assert!(agent.is_busy());
+            assert!(!agent.talk.queue().is_empty());
         });
     }
 }
