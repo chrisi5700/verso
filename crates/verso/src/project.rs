@@ -103,8 +103,8 @@ pub struct LineCount {
 }
 
 impl Snapshot {
-    /// Reads the repository. Without a preference, compares with the main
-    /// branch when the current one has commits of its own.
+    /// Reads the repository. Without a preference, compares with the last
+    /// commit.
     pub fn read(repository: &Repository, preferred: Option<Base>) -> Result<Self> {
         let status = repository.status()?;
         let head = repository.head()?;
