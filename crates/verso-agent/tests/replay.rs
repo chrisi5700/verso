@@ -11,6 +11,8 @@ fn start(command: &str) -> (Session, Receiver<Event>) {
         arguments: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/session.jsonl").into()],
         root: env!("CARGO_MANIFEST_DIR").into(),
         resume: None,
+        fork: false,
+        read_only: false,
         picks: Default::default(),
     };
     // Fails once the test has seen enough.
@@ -28,7 +30,11 @@ fn wait(talk: &mut Conversation, events: &Receiver<Event>, until: impl Fn(&Conve
 fn a_recorded_session_is_followed_to_its_end() {
     let (session, events) = start(env!("CARGO_BIN_EXE_replay-agent"));
     let mut talk = Conversation::default();
-    session.send(&talk.submit("Write a file".into()).unwrap(), Vec::new());
+    session.send(
+        &talk.submit("Write a file".into()).unwrap(),
+        Vec::new(),
+        None,
+    );
     assert_eq!(talk.turn(), Turn::Sent);
     talk.submit("Count".into());
     talk.submit("Say ok".into());
@@ -47,7 +53,7 @@ fn a_recorded_session_is_followed_to_its_end() {
     assert_eq!(talk.items()[2], Item::Agent("Done".into()));
     assert!(talk.cost.unwrap() > 0. && talk.context.unwrap() > 10_000);
 
-    session.send(&talk.next(None).unwrap(), Vec::new());
+    session.send(&talk.next(None).unwrap(), Vec::new(), None);
     wait(&mut talk, &events, |talk| {
         matches!(talk.items().last(), Some(Item::Agent(_)))
     });
@@ -58,7 +64,7 @@ fn a_recorded_session_is_followed_to_its_end() {
     assert_eq!(talk.items().last(), Some(&Item::Note("Stopped".into())));
 
     talk.resume();
-    session.send(&talk.next(None).unwrap(), Vec::new());
+    session.send(&talk.next(None).unwrap(), Vec::new(), None);
     wait(&mut talk, &events, |talk| !talk.is_working());
     assert_eq!(talk.items().last(), Some(&Item::Agent("ok".into())));
 
@@ -69,7 +75,7 @@ fn a_recorded_session_is_followed_to_its_end() {
 #[test]
 fn killing_and_failing_to_start_are_reported() {
     let (session, events) = start(env!("CARGO_BIN_EXE_replay-agent"));
-    session.send("a", Vec::new());
+    session.send("a", Vec::new(), None);
     events.recv_timeout(Duration::from_secs(20)).unwrap();
     session.kill();
     assert!(matches!(events.iter().last(), Some(Event::Exited(Some(_)))));

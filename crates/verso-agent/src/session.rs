@@ -1,9 +1,10 @@
-use crate::{Ask, Event, Image, Pick, Picks, Reply, claude, claude_chats};
+use crate::{Ask, Event, Image, Notice, Pick, Picks, Reply, claude, claude_chats};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,11 +23,15 @@ pub struct Launch {
     pub root: PathBuf,
     /// The earlier conversation to go on with.
     pub resume: Option<String>,
+    /// Go on with a copy of it and leave the original alone.
+    pub fork: bool,
+    /// Refuse every step that could change something.
+    pub read_only: bool,
     pub picks: Picks,
 }
 
 enum Outgoing {
-    Message(String, Vec<Image>),
+    Message(String, Vec<Image>, Option<Notice>),
     Other(Value),
     /// Nothing follows.
     End,
@@ -36,6 +41,7 @@ enum Outgoing {
 pub struct Session {
     outgoing: Option<mpsc::Sender<Outgoing>>,
     child: Arc<Mutex<Option<Child>>>,
+    read_only: Arc<AtomicBool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -51,17 +57,20 @@ impl Session {
         let (outgoing, messages) = mpsc::channel::<Outgoing>();
         let child = Arc::new(Mutex::new(None));
         let shared = child.clone();
+        let read_only = Arc::new(AtomicBool::new(launch.read_only));
+        let guard = read_only.clone();
         // This keeps the channel open, so dropping the session sends a mark.
         let answers = outgoing.clone();
         // Cannot fail, as the other end is still here.
-        let _ = outgoing.send(Outgoing::Other(claude::hello()));
+        let _ = outgoing.send(Outgoing::Other(claude::hello(launch.read_only)));
         thread::spawn(move || {
-            let ended = run(launch, messages, answers, &shared, &mut report);
+            let ended = run(launch, messages, answers, &shared, &guard, &mut report);
             report(Event::Exited(ended.err()));
         });
         Self {
             outgoing: Some(outgoing),
             child,
+            read_only,
         }
     }
 
@@ -72,8 +81,13 @@ impl Session {
         }
     }
 
-    pub fn send(&self, text: &str, images: Vec<Image>) {
-        self.write(Outgoing::Message(text.to_owned(), images));
+    pub fn send(&self, text: &str, images: Vec<Image>, notice: Option<Notice>) {
+        self.write(Outgoing::Message(text.to_owned(), images, notice));
+    }
+
+    /// Ends being read-only. What may be done is then checked as usual.
+    pub fn allow_changes(&self) {
+        self.read_only.store(false, Ordering::Relaxed);
     }
 
     pub fn reply(&self, ask: &Ask, reply: &Reply) {
@@ -127,13 +141,14 @@ fn run(
     messages: mpsc::Receiver<Outgoing>,
     answers: mpsc::Sender<Outgoing>,
     shared: &Mutex<Option<Child>>,
+    read_only: &AtomicBool,
     report: &mut impl FnMut(Event),
 ) -> Result<(), String> {
     let resume = launch.resume.as_deref();
     // Two programs writing to one conversation would garble it.
-    let mut copied = resume.is_some_and(claude_chats::is_open);
+    let mut copied = !launch.fork && resume.is_some_and(claude_chats::is_open);
     let mut child = background_command(&launch.command)
-        .args(claude::arguments(resume, copied))
+        .args(claude::arguments(resume, launch.fork || copied))
         .args(&launch.arguments)
         .args(claude::picked(&launch.picks))
         .current_dir(&launch.root)
@@ -151,7 +166,7 @@ fn run(
     thread::spawn(move || {
         for message in messages {
             let message = match message {
-                Outgoing::Message(text, images) => claude::message(&text, &images),
+                Outgoing::Message(text, images, notice) => claude::message(&text, &images, notice),
                 Outgoing::Other(message) => message,
                 // Closing the pipe ends the program.
                 Outgoing::End => break,
@@ -174,7 +189,7 @@ fn run(
         let Ok(message) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if let Some(answer) = claude::answer(&message) {
+        if let Some(answer) = claude::answer(&message, read_only.load(Ordering::Relaxed)) {
             // Fails if the program has ended.
             let _ = answers.send(Outgoing::Other(answer));
         }

@@ -115,6 +115,7 @@ commands! {
         NextPermissions "Switch to the next permissions" "shift-tab",
         UseSkill "Use a skill",
         OpenChat "Go on with an earlier chat" "mod-r",
+        ForkChat "Ask on the side in a fork of this chat" "alt-i",
         NewConversation "Start a new conversation",
     }
     Go {

@@ -81,9 +81,12 @@ Everything below hangs off this, so it comes first.
       shown so far.
 - [ ] Comments on changes, sent together (US15).
 - [ ] What changed since the last message or review.
-- [ ] Side chats: fork the open chat to ask something without adding to it
-      (US04). Find out what a fork knows while a turn is running, and how to
-      keep it from editing.
+- [x] Side chats: fork the open chat to ask something without adding to it
+      (US04).
+- [ ] Put the code in view into a message as it is when sent, with the side of
+      the comparison (US04). For now only the place is mentioned, and the agent
+      reads the file as it is then.
+- [ ] Send an answer from a side chat to its original.
 - [ ] What helper agents are doing (US08). Their steps are left out for now.
 - [ ] A second agent, such as Codex.
 

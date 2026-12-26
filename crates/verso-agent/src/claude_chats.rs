@@ -5,7 +5,7 @@
 //! record per line. None of this is documented, so it is only read, and
 //! whatever looks unfamiliar is passed over.
 
-use crate::{Conversation, Event, claude, image_names};
+use crate::{Conversation, Event, Notice, Side, claude, image_names};
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -33,6 +33,8 @@ pub struct Chat {
     pub changed: SystemTime,
     /// Whether some program is running it now.
     pub open: bool,
+    /// Whether it began as a copy of another one.
+    pub fork: bool,
     file: PathBuf,
 }
 
@@ -135,6 +137,7 @@ fn chat(file: PathBuf, open: &HashSet<String>) -> Option<Chat> {
 
     let (mut first, mut title, mut own_title) = (None, None, None);
     let mut branch = String::new();
+    let (mut fork, mut asked) = (false, None);
     // Records cut in two cannot be read and are passed over.
     let lines = start
         .split(|b| *b == b'\n')
@@ -147,6 +150,17 @@ fn chat(file: PathBuf, open: &HashSet<String>) -> Option<Chat> {
             name.clone_into(&mut branch);
         }
         match record["type"].as_str() {
+            Some("derived-from") => {
+                // It also names how the chats came about that led to this one.
+                let own = |session: &&Value| {
+                    session["started"]
+                        .as_str()
+                        .is_none_or(|started| started == id)
+                };
+                let sessions = record["sessions"].as_array().into_iter().flatten();
+                fork |= sessions.filter(own).any(|session| session["via"] == "fork");
+            }
+            Some("last-prompt") => asked = record["lastPrompt"].as_str().map(String::from),
             Some("ai-title") => title = record["aiTitle"].as_str().map(String::from),
             Some("custom-title") => {
                 own_title = record["customTitle"].as_str().map(String::from);
@@ -154,10 +168,13 @@ fn chat(file: PathBuf, open: &HashSet<String>) -> Option<Chat> {
             _ => {}
         }
     }
-    let title = own_title.or(title).or(first)?;
+    // It begins like the original, and may have its title.
+    let asked = asked.filter(|text| fork && !text.trim().is_empty());
+    let title = own_title.or(asked).or(title).or(first)?;
     let title = title.trim().lines().next().unwrap_or_default();
     Some(Chat {
         open: open.contains(&id),
+        fork,
         id,
         title: title.chars().take(MAX_TITLE).collect(),
         branch,
@@ -259,6 +276,14 @@ pub fn open_chat(chat: &Chat, root: &Path) -> io::Result<Conversation> {
     }
     let mut talk = Conversation::default();
     for record in current(&records, &parents) {
+        if let Some(notice) = claude::notice(record) {
+            let (side, note) = match notice {
+                Notice::Side => (Some(Side::default()), "Side chat."),
+                Notice::Ordinary => (None, "This is an ordinary chat from here on."),
+            };
+            talk.side = side;
+            talk.apply(Event::Note(note.into()));
+        }
         if let Some(text) = said(record) {
             match text.starts_with("[Request interrupted by user") {
                 true => drop(talk.apply(Event::Note("Stopped".into()))),
@@ -266,7 +291,10 @@ pub fn open_chat(chat: &Chat, root: &Path) -> io::Result<Conversation> {
             }
         }
         for event in claude::events(record, root) {
-            talk.apply(event);
+            // Written into a copy of a chat that was at work.
+            if event != Event::TextDone("No response requested.".into()) {
+                talk.apply(event);
+            }
         }
         let model = record["message"]["model"].as_str();
         if let Some(model) = model.filter(|model| !model.starts_with('<')) {
@@ -428,14 +456,49 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_side_chat_is_found_by_its_question_and_only_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut question = claude::message("Why?", &[], Some(Notice::Side));
+        question["uuid"] = json!("c");
+        question["parentUuid"] = json!("b");
+        let text = json!({ "type": "text", "text": "answer" });
+        let records = [
+            json!({ "type": "derived-from", "sessions": [
+                { "id": "x", "via": "subprocess", "started": "main" },
+                { "id": "main", "via": "fork" },
+            ]}),
+            user("a", Value::Null, "Pick a library"),
+            agent("b", "a", "answer-1", text),
+            question,
+            json!({ "type": "ai-title", "aiTitle": "Libraries" }),
+            json!({ "type": "last-prompt", "lastPrompt": "Why?" }),
+        ];
+        let write = |name: &str, records: &[Value]| {
+            let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+            let file = directory.path().join(name);
+            std::fs::write(&file, lines).unwrap();
+            chat(file, &HashSet::new()).unwrap()
+        };
+        let side = write("side.jsonl", &records);
+        assert_eq!((&side.title[..], side.fork), ("Why?", true));
+        let talk = open_chat(&side, Path::new("/")).unwrap();
+        assert_eq!(talk.side, Some(Side::default()));
+        assert_eq!(talk.items()[2..].len(), 2);
+
+        let main = write("main.jsonl", &records[1..]);
+        assert_eq!((&main.title[..], main.fork), ("Libraries", false));
+    }
+
+    #[test]
     fn pictures_leave_only_their_names() {
         let image = Image {
             number: 2,
             file: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
         };
         let text = format!("Look at {}", image.name());
-        let message = claude::message(&text, &[image]);
-        assert_eq!(message["message"]["content"].as_array().unwrap().len(), 3);
+        let message = claude::message(&text, &[image], Some(Notice::Side));
+        assert_eq!(message["message"]["content"].as_array().unwrap().len(), 4);
+        assert_eq!(claude::notice(&message), Some(Notice::Side));
         assert_eq!(said(&message), Some(text));
     }
 

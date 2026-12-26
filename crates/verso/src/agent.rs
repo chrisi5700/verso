@@ -17,6 +17,7 @@ use gpui::{
 use gpui_base::SelectableText;
 use gpui_component::input::{Enter, InputEvent, Paste, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::tooltip::Tooltip;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -270,7 +271,7 @@ impl AgentPane {
         });
         self.prepare(cx);
         if let Some(session) = &self.session {
-            session.send(text, self.talk.images_in(text));
+            session.send(text, self.talk.images_in(text), self.talk.notice);
         }
     }
 
@@ -286,7 +287,9 @@ impl AgentPane {
             command: settings.agent_command.clone(),
             arguments: settings.agent_arguments.clone(),
             root: self.root.clone(),
-            resume: self.talk.session.clone(),
+            resume: self.talk.session.clone().or(self.talk.fork_of.clone()),
+            fork: self.talk.session.is_none() && self.talk.fork_of.is_some(),
+            read_only: self.talk.side.is_some(),
             picks: self.talk.picks.clone(),
         };
         let (sender, reports) = mpsc::unbounded();
@@ -402,21 +405,64 @@ impl AgentPane {
     /// What closing the chat would lose, if anything.
     pub fn loss(&self) -> Option<String> {
         let talk = &self.talk;
+        // Closing a side chat is not worth a question, unless something was
+        // written that would be gone.
+        let side = talk.side.is_some();
         let losses = [
-            (self.is_working(), "The agent stops."),
+            (self.is_working() && !side, "The agent stops."),
             (!talk.queue().is_empty(), "Queued messages are dropped."),
             (
                 !talk.draft.trim().is_empty() || self.adding > 0,
                 "The message you have not sent is lost.",
             ),
             (
-                !self.is_empty() && talk.session.is_none(),
+                !self.is_empty() && talk.session.is_none() && !side,
                 "The chat cannot be opened again.",
             ),
         ];
         let losses = losses.into_iter().filter(|(lost, _)| *lost);
         let losses: Vec<_> = losses.map(|(_, what)| what).collect();
         (!losses.is_empty()).then(|| losses.join(" "))
+    }
+
+    /// Lets a side chat change things like any other.
+    pub fn make_ordinary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.list.item_count();
+        self.talk.make_ordinary();
+        self.list
+            .splice(old..old, self.talk.items().len().saturating_sub(old));
+        if let Some(session) = &self.session {
+            session.allow_changes();
+        }
+        self.focus(window, cx);
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    /// Says what this is beside, above the message.
+    fn side(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let side = self.talk.side.as_ref()?;
+        let what = match &side.of {
+            Some(of) => format!("Beside \u{201c}{of}\u{201d}"),
+            None => "Side chat".into(),
+        };
+        let button = framed(segment("Allow changes", false))
+            .tooltip(|window, cx| {
+                let about = "Makes this an ordinary chat, which works in the same folder";
+                Tooltip::new(about).build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.make_ordinary(window, cx)));
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(ui(12.))
+                .text_color(rgb(theme::MUTED))
+                .child(ellipsis(what))
+                .child(muted("Only reads"))
+                .child(button),
+        )
     }
 
     /// Shows another conversation, but keeps the message being written.
@@ -894,6 +940,7 @@ impl Render for AgentPane {
             .gap_2()
             .border_t_1()
             .border_color(rgb(theme::BORDER))
+            .children(self.side(cx))
             .children(state)
             .children(self.draft_images(cx))
             .child(Textarea::new(&self.message))

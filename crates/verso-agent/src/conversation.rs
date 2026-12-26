@@ -1,4 +1,4 @@
-use crate::{Ask, Event, Image, Picks, image_names};
+use crate::{Ask, Event, Image, Notice, Picks, image_names};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -52,6 +52,13 @@ pub enum Turn {
     Stopping,
 }
 
+/// Makes a conversation one for questions beside another. It only reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Side {
+    /// What the other conversation is called, if that is known.
+    pub of: Option<String>,
+}
+
 /// What has been said, and what is still to be sent.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -65,6 +72,12 @@ pub struct Conversation {
     pub draft: String,
     images: Vec<Image>,
     pub session: Option<String>,
+    /// The session to begin with a copy of. It has none of its own until the
+    /// first message.
+    pub fork_of: Option<String>,
+    pub side: Option<Side>,
+    /// To tell the agent with the next message.
+    pub notice: Option<Notice>,
     /// Set if the agent gave it one.
     pub title: Option<String>,
     pub picks: Picks,
@@ -139,6 +152,10 @@ impl Conversation {
 
     fn begin(&mut self, text: String) -> String {
         self.turn_start = self.items.len();
+        if self.side.is_some() && self.title.is_none() {
+            // How the other conversation began says nothing about this one.
+            self.title = text.trim().lines().next().map(String::from);
+        }
         self.items.push(Item::User(text.clone()));
         self.turn = Turn::Sent;
         text
@@ -243,6 +260,8 @@ impl Conversation {
                 mode,
             } => {
                 self.session = Some(session);
+                self.fork_of = None;
+                self.notice = None;
                 self.model = model;
                 self.mode = mode;
                 self.turn = working(self.turn, Turn::Working);
@@ -390,6 +409,54 @@ impl Conversation {
         }
     }
 
+    /// A side chat that knows what the agent knows now. `None` before the
+    /// agent has begun.
+    pub fn forked(&self) -> Option<Self> {
+        let session = self.session.clone()?;
+        let mut items = self.items.clone();
+        if self.turn == Turn::Sent {
+            items.truncate(self.turn_start);
+        } else if self.writing {
+            items.pop();
+        }
+        // The copy does not get to see how these end.
+        items.retain(|item| !matches!(item, Item::Tool(tool) if tool.state == ToolState::Running));
+        let mut note = "Side chat. It knows what was said up to here, and nothing you say below \
+                        reaches the original."
+            .to_owned();
+        if self.is_working() {
+            note += " The original was in the middle of its work. What it does after this point \
+                     is not known here.";
+        }
+        items.push(Item::Note(note));
+        Some(Self {
+            items,
+            images: self.images.clone(),
+            fork_of: Some(session),
+            side: Some(Side {
+                of: self.title().map(String::from),
+            }),
+            notice: Some(Notice::Side),
+            context: self.context,
+            window: self.window,
+            ..self.with_same_choices()
+        })
+    }
+
+    /// Lets a side chat change things like any other.
+    pub fn make_ordinary(&mut self) {
+        let Some(side) = self.side.take() else {
+            return;
+        };
+        self.notice = Some(Notice::Ordinary);
+        if self.title.is_none() {
+            let of = side.of.unwrap_or_default();
+            self.title = Some(format!("Copy of {of}"));
+        }
+        self.items
+            .push(Item::Note("This is an ordinary chat from here on.".into()));
+    }
+
     /// Whether nothing was said or written yet.
     pub fn is_blank(&self) -> bool {
         self.items.is_empty() && self.queue.is_empty() && self.draft.trim().is_empty()
@@ -403,7 +470,8 @@ impl Conversation {
                 _ => None,
             })
         };
-        self.title.as_deref().or_else(began)
+        let side = self.side.as_ref().map(|_| "Side chat");
+        self.title.as_deref().or(side).or_else(began)
     }
 
     /// Prepares a conversation that was saved while a turn was running.
@@ -464,6 +532,65 @@ mod tests {
             model: "m".into(),
             mode: "default".into(),
         }
+    }
+
+    #[test]
+    fn a_side_chat_begins_with_what_the_agent_has_finished() {
+        let mut talk = Conversation::default();
+        talk.submit("Pick a library".into());
+        assert!(talk.forked().is_none());
+        let step = |id: &str| {
+            Event::Tool(Tool {
+                id: id.into(),
+                name: "Bash".into(),
+                summary: String::new(),
+                path: None,
+                detail: String::new(),
+                output: String::new(),
+                state: ToolState::Running,
+            })
+        };
+        let done = Event::ToolDone {
+            id: "one".into(),
+            failed: false,
+            output: String::new(),
+        };
+        for event in [started(), step("one"), step("two"), done] {
+            talk.apply(event);
+        }
+        talk.apply(Event::Text("Half a sen".into()));
+        talk.draft = "unsent".into();
+        talk.submit("queued".into());
+        let before = serde_json::to_value(&talk).unwrap();
+
+        let mut side = talk.forked().unwrap();
+        assert_eq!(serde_json::to_value(&talk).unwrap(), before);
+        let [Item::User(_), Item::Tool(tool), Item::Note(note)] = side.items() else {
+            panic!("{:?}", side.items());
+        };
+        assert_eq!(tool.id, "one");
+        assert!(note.contains("in the middle"));
+        assert!(side.draft.is_empty() && side.queue().is_empty() && !side.is_working());
+        assert_eq!(
+            side.side.as_ref().unwrap().of.as_deref(),
+            Some("Pick a library")
+        );
+        assert_eq!(side.title(), Some("Side chat"));
+
+        // A message that never arrived is sent again as the first one.
+        side.submit("Why not the other?".into());
+        side.apply(Event::Exited(Some("No".into())));
+        assert_eq!(
+            (side.fork_of.as_deref(), side.notice),
+            (Some("s"), Some(Notice::Side))
+        );
+        side.resume();
+        side.next(None);
+        side.apply(started());
+        assert_eq!((side.fork_of.as_deref(), side.notice), (None, None));
+        assert_eq!(side.title(), Some("Why not the other?"));
+        side.make_ordinary();
+        assert_eq!((&side.side, side.notice), (&None, Some(Notice::Ordinary)));
     }
 
     #[test]

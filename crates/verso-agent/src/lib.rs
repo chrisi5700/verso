@@ -9,10 +9,11 @@ mod claude;
 mod claude_chats;
 mod conversation;
 mod image;
+mod read_only;
 mod session;
 
 pub use claude_chats::{Chat, chats, open_chat};
-pub use conversation::{Conversation, Item, Queued, Tool, ToolState, Turn};
+pub use conversation::{Conversation, Item, Queued, Side, Tool, ToolState, Turn};
 pub use image::{Image, image_names};
 pub use session::{Launch, Session};
 
@@ -67,6 +68,15 @@ pub enum Event {
     },
     /// The program has ended, with its last words if it failed.
     Exited(Option<String>),
+}
+
+/// Something to tell the agent together with the next message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Notice {
+    /// This is a side chat from here on, which only reads.
+    Side,
+    /// It is one no longer.
+    Ordinary,
 }
 
 /// What the reader chose. The agent decides about the rest.

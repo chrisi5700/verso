@@ -485,10 +485,11 @@ impl AgentPane {
             .overflow_hidden()
             .gap_1()
             .child(button(model, Panel::Model, Command::ChooseModel))
-            .child(
+            // A side chat only reads, whatever is chosen.
+            .children(talk.side.is_none().then(|| {
                 button(mode, Panel::Permissions, Command::ChoosePermissions)
-                    .when(unchecked, |button| button.text_color(rgb(theme::REMOVED))),
-            )
+                    .when(unchecked, |button| button.text_color(rgb(theme::REMOVED)))
+            }))
             .child(button("Skills".into(), Panel::Skills, Command::UseSkill))
     }
 }

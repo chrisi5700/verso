@@ -305,6 +305,7 @@ impl Palette {
                 .children(command.shortcut(window).map(muted)),
             Found::Chat(chat) => row
                 .child(ellipsis(chat.title.clone()))
+                .children(chat.fork.then(|| muted("fork")))
                 .children(if self.sources.open_chats.contains(&chat.id) {
                     Some(muted("open in a tab"))
                 } else {

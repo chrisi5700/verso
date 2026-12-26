@@ -459,6 +459,11 @@ impl VersoWindow {
             }
             Command::Back => !self.places_behind.is_empty(),
             Command::StopAgent => self.agent().read(cx).is_working(),
+            Command::ForkChat => self.agent().read(cx).chat().is_some(),
+            // A side chat only reads, whatever is chosen.
+            Command::ChoosePermissions | Command::NextPermissions => {
+                self.agent().read(cx).talk.side.is_none()
+            }
             Command::AddToMessage => self.shows_file(),
             Command::Forward => !self.places_ahead.is_empty(),
             Command::SearchFiles | Command::GoToSymbol => self.snapshot.is_some(),
@@ -484,8 +489,6 @@ impl VersoWindow {
             | Command::ShowGitStatus
             | Command::WriteToAgent
             | Command::ChooseModel
-            | Command::ChoosePermissions
-            | Command::NextPermissions
             | Command::UseSkill
             | Command::OpenChat
             | Command::NewConversation
@@ -580,6 +583,7 @@ impl VersoWindow {
             Command::AddToMessage => self.add_to_message(window, cx),
             Command::StopAgent => self.agent().clone().update(cx, AgentPane::stop),
             Command::NewConversation => self.new_chat(window, cx),
+            Command::ForkChat => self.fork_chat(self.chats.current_index(), window, cx),
             Command::OpenChat => self.open_palette(Kind::Chats, window, cx),
             Command::ChooseModel
             | Command::ChoosePermissions

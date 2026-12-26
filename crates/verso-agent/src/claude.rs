@@ -4,7 +4,10 @@
 //! SDK, not by its documentation, so they are read leniently.
 
 use crate::image_names;
-use crate::{Ask, Event, Image, Mode, Model, Offer, Pick, Picks, Question, Reply, Skill, Tool};
+use crate::read_only;
+use crate::{
+    Ask, Event, Image, Mode, Model, Notice, Offer, Pick, Picks, Question, Reply, Skill, Tool,
+};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -106,8 +109,50 @@ fn request(id: &str, request: Value) -> Value {
 }
 
 /// Asks what there is to choose from. This does not involve a model.
-pub fn hello() -> Value {
-    request("hello", json!({ "subtype": "initialize" }))
+///
+/// If it is `guarded`, it also has to ask before every step, whatever the
+/// permissions are. Taking tools away instead would change the beginning of
+/// every request, so that nothing of the conversation is found in the cache.
+pub fn hello(guarded: bool) -> Value {
+    let mut hello = json!({ "subtype": "initialize" });
+    if guarded {
+        hello["hooks"] = json!({
+            "PreToolUse": [{ "matcher": null, "hookCallbackIds": ["read-only"] }],
+        });
+    }
+    request("hello", hello)
+}
+
+fn notice_text(notice: Notice) -> &'static str {
+    match notice {
+        Notice::Side => {
+            "<system-reminder>\nFrom here on this is a side chat: a copy of the conversation so \
+             far. The original goes on without it and sees nothing of it, so do not continue its \
+             work here. The user has questions. You can read files and search, but not change \
+             anything. If a change is wanted, point to the button \"Allow changes\" above the \
+             message. A step without a result was still running when the copy was made, and may \
+             have ended since.\n</system-reminder>"
+        }
+        Notice::Ordinary => {
+            "<system-reminder>\nThe user has made this side chat an ordinary chat. Files can be \
+             changed and commands run again, with the usual permissions. The original may still be \
+             at work in the same folder.\n</system-reminder>"
+        }
+    }
+}
+
+/// Finds what was told together with a message.
+pub fn notice(message: &Value) -> Option<Notice> {
+    let texts = blocks(message)
+        .iter()
+        .filter_map(|block| block["text"].as_str());
+    let mut notices = texts.filter_map(|text| {
+        let known = [Notice::Side, Notice::Ordinary];
+        known
+            .into_iter()
+            .find(|notice| text == notice_text(*notice))
+    });
+    notices.next()
 }
 
 pub fn pick(pick: Pick, value: &str) -> Value {
@@ -136,7 +181,7 @@ pub fn is_label(text: &str) -> bool {
 }
 
 /// A message with its pictures, which are read from their files.
-pub fn message(text: &str, images: &[Image]) -> Value {
+pub fn message(text: &str, images: &[Image], notice: Option<Notice>) -> Value {
     let mut content = vec![json!({ "type": "text", "text": text })];
     for image in images {
         let Ok(bytes) = std::fs::read(&image.file) else {
@@ -158,6 +203,17 @@ pub fn message(text: &str, images: &[Image]) -> Value {
                 "data": BASE64_STANDARD.encode(bytes),
             },
         }));
+    }
+    if let Some(notice) = notice {
+        let notice = json!({ "type": "text", "text": notice_text(notice) });
+        // Claude Code takes the first text for what the user wrote, but looks
+        // for a command in the last.
+        let place = if text.starts_with('/') {
+            0
+        } else {
+            content.len()
+        };
+        content.insert(place, notice);
     }
     json!({
         "type": "user",
@@ -201,7 +257,10 @@ pub fn reply(ask: &Ask, reply: &Reply) -> Value {
 }
 
 /// What to write back at once, if anything.
-pub fn answer(message: &Value) -> Option<Value> {
+pub fn answer(message: &Value, read_only: bool) -> Option<Value> {
+    if message["type"] == "control_request" && message["request"]["subtype"] == "hook_callback" {
+        return Some(guard(message, read_only));
+    }
     let response = &message["response"];
     let id = response["request_id"].as_str().unwrap_or_default();
     if message["type"] == "control_response"
@@ -212,6 +271,31 @@ pub fn answer(message: &Value) -> Option<Value> {
         return Some(request("settings", json!({ "subtype": "get_settings" })));
     }
     refusal(message)
+}
+
+/// Says whether a step may go on to be checked as usual.
+fn guard(message: &Value, read_only: bool) -> Value {
+    let step = &message["request"]["input"];
+    let tool = step["tool_name"].as_str().unwrap_or_default();
+    let refusal = read_only.then(|| read_only::refusal(tool, &step["tool_input"]));
+    let response = match refusal.flatten() {
+        Some(reason) => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            },
+        }),
+        None => json!({}),
+    };
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": message["request_id"],
+            "response": response,
+        },
+    })
 }
 
 /// Answers a request this program does not know, so that it is not waited for.
@@ -634,6 +718,42 @@ mod tests {
     }
 
     #[test]
+    fn a_side_chat_is_refused_everything_but_reading() {
+        let step = |tool: &str, input: Value| {
+            let message = json!({
+                "type": "control_request", "request_id": "r",
+                "request": {
+                    "subtype": "hook_callback", "callback_id": "read-only",
+                    "input": { "tool_name": tool, "tool_input": input },
+                },
+            });
+            assert_eq!(events(&message, Path::new("/")), []);
+            let decision = |read_only| {
+                let answer = answer(&message, read_only).unwrap();
+                assert_eq!(answer["response"]["request_id"], "r");
+                let response = &answer["response"]["response"]["hookSpecificOutput"];
+                response["permissionDecision"] == "deny"
+            };
+            (decision(true), decision(false))
+        };
+        assert_eq!(step("Edit", json!({})), (true, false));
+        assert_eq!(step("Bash", json!({ "command": "rm a" })), (true, false));
+        assert_eq!(step("Bash", json!({ "command": "ls" })), (false, false));
+        assert_eq!(hello(false)["request"]["hooks"], Value::Null);
+    }
+
+    #[test]
+    fn a_notice_hides_neither_a_command_nor_a_question() {
+        let place = |text: &str| {
+            let message = message(text, &[], Some(Notice::Side));
+            assert_eq!(notice(&message), Some(Notice::Side));
+            let mut blocks = blocks(&message).iter();
+            blocks.position(|block| block["text"] == text)
+        };
+        assert_eq!((place("why?"), place("/review")), (Some(0), Some(1)));
+    }
+
+    #[test]
     fn steps_of_helpers_and_unknown_messages_are_left_out() {
         let helper = json!({
             "type": "assistant", "parent_tool_use_id": "t",
@@ -667,7 +787,7 @@ mod tests {
             "subtype": "success", "request_id": "hello", "response": body,
         }});
         assert_eq!(
-            answer(&message).unwrap()["request"]["subtype"],
+            answer(&message, false).unwrap()["request"]["subtype"],
             "get_settings"
         );
         let mut events = events(&message, Path::new("/")).into_iter();
@@ -700,7 +820,7 @@ mod tests {
         let message = json!({ "type": "control_response", "response": {
             "subtype": "error", "request_id": "set-model", "error": "Model 'x' not found",
         }});
-        assert_eq!(answer(&message), None);
+        assert_eq!(answer(&message, false), None);
         let [Event::Note(note)] = &events(&message, Path::new("/"))[..] else {
             panic!()
         };

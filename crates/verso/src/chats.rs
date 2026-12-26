@@ -9,7 +9,7 @@ use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::window::{Layout, TabStrip, VersoWindow, close_button, command_icon, tab, warn};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, ElementId, Entity, FocusHandle, PromptLevel,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, FocusHandle, MouseButton, PromptLevel,
     Subscription, Task, Window, div, prelude::*, svg,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use verso_agent::{Chat, Conversation};
 
 pub(crate) const CLAUDE_ICON: &str = "icons/claude.svg";
+const SIDE_ICON: &str = "icons/git-fork.svg";
 const CLAUDE_COLOUR: u32 = 0xd97757;
 
 pub(crate) struct Chats {
@@ -31,6 +32,9 @@ pub(crate) struct Chats {
     /// Whether commands for tabs are about chats and not files.
     pub focused: bool,
     strip: TabStrip,
+    /// The tab that was clicked for its menu, until the mouse leaves it. What
+    /// it says about itself would cover the menu.
+    menu_on: Option<usize>,
     /// Reads an earlier chat.
     opening: Task<()>,
 }
@@ -54,15 +58,7 @@ impl Folder {
         let entries = std::fs::read_dir(&self.path).into_iter().flatten();
         let files = entries.filter_map(|entry| {
             let path = entry.ok()?.path();
-            let name = path.file_name()?.to_str()?;
-            let number = name.strip_prefix(&self.name)?.strip_suffix(".json")?;
-            let number = match number.strip_prefix('-') {
-                Some(number) => number.parse::<u128>().ok()?,
-                // From before there could be several.
-                None if number.is_empty() => 0,
-                None => return None,
-            };
-            Some((number, path))
+            Some((self.number(&path)?, path))
         });
         let mut files: Vec<_> = files.collect();
         files.sort();
@@ -71,8 +67,22 @@ impl Folder {
 
     fn new_file(&self) -> PathBuf {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let now = now.map_or(0, |now| now.as_nanos());
-        self.path.join(format!("{}-{now}.json", self.name))
+        self.numbered(now.map_or(0, |now| now.as_nanos()))
+    }
+
+    fn numbered(&self, number: u128) -> PathBuf {
+        self.path.join(format!("{}-{number}.json", self.name))
+    }
+
+    /// The number that says where a chat belongs in the order.
+    fn number(&self, path: &Path) -> Option<u128> {
+        let name = path.file_name()?.to_str()?;
+        let number = name.strip_prefix(&self.name)?.strip_suffix(".json")?;
+        match number.strip_prefix('-') {
+            Some(number) => number.parse().ok(),
+            // From before there could be several.
+            None => number.is_empty().then_some(0),
+        }
     }
 
     /// Names the file of the chat that was shown last.
@@ -129,10 +139,11 @@ impl Chats {
             focus: cx.focus_handle(),
             focused: false,
             strip: TabStrip::default(),
+            menu_on: None,
             opening: Task::ready(()),
         };
         for (file, talk) in kept {
-            chats.push(root, Some(file), talk, window, cx);
+            chats.insert(chats.len(), root, Some(file), talk, window, cx);
         }
         if chats.tabs.is_empty() {
             chats.add(root, Conversation::default(), window, cx);
@@ -149,12 +160,42 @@ impl Chats {
         cx: &mut Context<VersoWindow>,
     ) {
         let file = self.folder.as_ref().map(Folder::new_file);
-        self.push(root, file, talk, window, cx);
+        self.insert(self.len(), root, file, talk, window, cx);
     }
 
-    /// Adds a chat at the end, where it also is after a restart.
-    fn push(
+    /// Adds a chat right of another and those that were added there before.
+    /// It has the same place after a restart. Returns its index.
+    fn add_beside(
         &mut self,
+        index: usize,
+        root: &Path,
+        talk: Conversation,
+        window: &mut Window,
+        cx: &mut Context<VersoWindow>,
+    ) -> usize {
+        let mut place = index + 1;
+        let number = |index: usize, cx: &App| {
+            let folder = self.folder.as_ref()?;
+            folder.number(self.tabs.get(index)?.pane.read(cx).file()?)
+        };
+        // Chats begun on their own are far more than one apart.
+        let next = number(index, cx).map(|mut next| {
+            next += 1;
+            while number(place, cx) == Some(next) {
+                next += 1;
+                place += 1;
+            }
+            next
+        });
+        let file = self.folder.as_ref().zip(next);
+        let file = file.map(|(folder, next)| folder.numbered(next));
+        self.insert(place, root, file, talk, window, cx);
+        place
+    }
+
+    fn insert(
+        &mut self,
+        index: usize,
         root: &Path,
         file: Option<PathBuf>,
         talk: Conversation,
@@ -170,10 +211,11 @@ impl Chats {
                 this.go_to_file(path, outside, cx);
             }),
         ];
-        self.tabs.push(ChatTab {
+        let tab = ChatTab {
             pane,
             _events: events,
-        });
+        };
+        self.tabs.insert(index, tab);
     }
 
     /// The chat that is shown.
@@ -264,6 +306,24 @@ impl VersoWindow {
         self.show_chat(index, window, cx);
     }
 
+    /// Opens a side chat that knows what has been said in this one.
+    pub(crate) fn fork_chat(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.chats.tabs.get(index) else {
+            return;
+        };
+        let Some(talk) = tab.pane.read(cx).talk.forked() else {
+            return;
+        };
+        let root = self.repository.root();
+        let index = self.chats.add_beside(index, root, talk, window, cx);
+        // The copy is made when the program starts, so what it knows does not
+        // depend on when the first question is asked.
+        self.chats.tabs[index]
+            .pane
+            .update(cx, |pane, cx| pane.prepare(cx));
+        self.show_chat(index, window, cx);
+    }
+
     fn tab_with(&self, chat: &Chat, cx: &App) -> Option<usize> {
         let mut panes = self.chats.panes(cx);
         panes.position(|pane| pane.chat() == Some(&chat.id))
@@ -351,10 +411,19 @@ impl VersoWindow {
             self.chats.add(self.repository.root(), talk, window, cx);
         }
         self.chats.tabs.remove(index);
+        // A side chat leads back to what it was opened beside.
+        let side = pane.read(cx).talk.side.is_some();
+        let mut before = self.chats.tabs[..index].iter();
+        let origin = before
+            .rposition(|tab| tab.pane.read(cx).talk.side.is_none())
+            .filter(|_| side);
         pane.update(cx, |pane, cx| pane.discard(cx));
         let shown = self.chats.current;
         if index < shown || shown == self.chats.len() {
             self.chats.current = shown.saturating_sub(1);
+        }
+        if let (true, Some(origin)) = (index == shown, origin) {
+            self.chats.current = origin;
         }
         if index == shown {
             self.show_chat(self.chats.current, window, cx);
@@ -386,8 +455,9 @@ impl VersoWindow {
                     .rounded_full()
                     .bg(rgb(colour))
             });
+            let side = pane.talk.side.is_some();
             let icon = svg()
-                .path(CLAUDE_ICON)
+                .path(if side { SIDE_ICON } else { CLAUDE_ICON })
                 .flex_none()
                 .size(ui(14.))
                 .mr(ui(6.))
@@ -406,7 +476,21 @@ impl VersoWindow {
             let tab = tab(id, title, icon, index == self.chats.current)
                 .children(dot)
                 .children(close)
-                .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                .when(self.chats.menu_on != Some(index), |tab| {
+                    tab.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        this.chats.menu_on = Some(index);
+                        cx.notify();
+                    }),
+                )
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    if !over && this.chats.menu_on.take().is_some() {
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show_chat(index, window, cx);
                 }))
@@ -415,7 +499,8 @@ impl VersoWindow {
                         this.close_chat(index, window, cx);
                     }
                 }));
-            tabs.push(self.chat_menu(tab, index, can_close, cx));
+            let can_fork = pane.chat().is_some();
+            tabs.push(self.chat_menu(tab, index, can_fork, can_close, cx));
         }
         let current = (self.chats.current, self.chats.len());
         self.chats
@@ -436,12 +521,18 @@ impl VersoWindow {
         &self,
         tab: gpui::Stateful<gpui::Div>,
         index: usize,
+        can_fork: bool,
         can_close: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let this = cx.weak_entity();
         tab.context_menu(move |menu, _, _| {
-            let this = this.clone();
+            let (this, forked) = (this.clone(), this.clone());
+            let fork = PopupMenuItem::new("Fork to ask on the side").disabled(!can_fork);
+            let menu = menu.item(fork.on_click(move |_, window, cx| {
+                // Fails only if the window has closed.
+                let _ = forked.update(cx, |this, cx| this.fork_chat(index, window, cx));
+            }));
             let close = PopupMenuItem::new("Close").disabled(!can_close);
             menu.item(close.on_click(move |_, window, cx| {
                 // Fails only if the window has closed.
@@ -521,6 +612,69 @@ mod tests {
         cx.simulate_keystrokes("ctrl-w");
         settle(cx);
         view.read_with(cx, |view, _| assert!(view.tabs.is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_side_chat_opens_beside_its_original_and_closes_at_once(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
+        let run = |command, cx: &mut VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                assert!(view.can_run(command, cx));
+                view.run(command, window, cx);
+            });
+            settle(cx);
+        };
+        let titles = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let panes = view.chats.panes(cx);
+                let titles = panes.map(|pane| pane.talk.title().unwrap_or("").to_owned());
+                (titles.collect::<Vec<_>>(), view.chats.current)
+            })
+        };
+        cx.simulate_keystrokes("ctrl-i");
+        cx.simulate_input("first");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            assert!(!view.can_run(Command::ForkChat, cx));
+        });
+        let main = view.read_with(cx, |view, _| view.agent().clone());
+        main.update(cx, |pane, cx| {
+            let started = Event::Started {
+                session: "s".into(),
+                model: "m".into(),
+                mode: "default".into(),
+            };
+            pane.apply(vec![started, Event::TextDone("answer".into())], cx);
+        });
+        run(Command::NewConversation, cx);
+        run(Command::PreviousTab, cx);
+        let before = main.read_with(cx, |pane, _| pane.talk.items().len());
+        run(Command::ForkChat, cx);
+        cx.simulate_input("why?");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(titles(cx).0, ["first", "why?", ""]);
+        view.read_with(cx, |view, cx| {
+            assert!(!view.can_run(Command::NextPermissions, cx));
+            assert_eq!(main.read(cx).talk.items().len(), before);
+        });
+
+        // Even while it is answering.
+        cx.simulate_keystrokes("ctrl-w");
+        settle(cx);
+        assert_eq!(titles(cx), (["first", ""].map(String::from).to_vec(), 0));
+
+        run(Command::ForkChat, cx);
+        let side = view.read_with(cx, |view, _| view.agent().clone());
+        side.update_in(cx, |pane, window, cx| pane.make_ordinary(window, cx));
+        settle(cx);
+        assert_eq!(titles(cx).0[1], "Copy of first");
+        view.read_with(cx, |view, cx| {
+            assert!(view.can_run(Command::NextPermissions, cx));
+            assert!(side.read(cx).loss().is_some());
+        });
     }
 
     #[test]
