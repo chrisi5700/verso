@@ -142,8 +142,6 @@ OpenRouter. Everything must also work without a model.
       searching for it, and step to the ones before and after it.
 - [x] Look at several commits at once, and at what is new since the last look.
 - [x] Comments on lines of code, for the agent.
-- [ ] Comments on a pull request on GitHub, and answering those there.
-- [ ] Show the agent's answer beside the comment it is about.
 - [x] Review a branch or pull request without checking it out.
 - [x] Tell a chat when its worktree has another branch than before.
 - [x] Say when an agent out of view stops, fails or asks: as a notification of
