@@ -4,6 +4,7 @@
 //! to line numbers. So it survives edits elsewhere in the file, and an edit to
 //! the same function opens the change again.
 
+use crate::project::Looked;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,9 +47,12 @@ impl Fingerprint {
 struct Stored {
     /// When each mark was made, in seconds since 1970.
     marks: BTreeMap<String, u64>,
+    #[serde(default)]
+    looked: Looked,
 }
 
-/// The marks of one repository.
+/// The marks of one repository. All its worktrees share them, so that what was
+/// reviewed in one is not new once it was merged in another.
 #[derive(Default)]
 pub struct Reviewed {
     /// `None` keeps them in memory, for tests.
@@ -62,16 +66,48 @@ fn now() -> u64 {
 }
 
 impl Reviewed {
-    /// Reads the marks kept in `directory` for the repository at `root`.
+    /// Reads the marks kept in `directory` for the repository whose first
+    /// worktree is at `root`.
     pub fn open(directory: Option<&Path>, root: &Path) -> Self {
         let name = Fingerprint::new([root.as_os_str().as_encoded_bytes()]);
         let path = directory.map(|directory| directory.join(format!("{name}.json")));
-        let text = path.as_ref().and_then(|path| std::fs::read(path).ok());
-        let stored = text.and_then(|text| serde_json::from_slice(&text).ok());
-        let mut stored: Stored = stored.unwrap_or_default();
-        let oldest = now().saturating_sub(KEEP.as_secs());
-        stored.marks.retain(|_, made| *made >= oldest);
-        Self { path, stored }
+        let mut this = Self {
+            path,
+            stored: Stored::default(),
+        };
+        this.read_again();
+        this
+    }
+
+    /// Takes in what was marked in other worktrees.
+    pub fn read_again(&mut self) {
+        let text = self.path.as_ref().and_then(|path| std::fs::read(path).ok());
+        let stored = text.and_then(|text| serde_json::from_slice::<Stored>(&text).ok());
+        if let Some(mut stored) = stored {
+            let oldest = now().saturating_sub(KEEP.as_secs());
+            stored.marks.retain(|_, made| *made >= oldest);
+            self.stored = stored;
+        }
+    }
+
+    pub fn looked(&self) -> &Looked {
+        &self.stored.looked
+    }
+
+    /// Notes that everything on a branch was looked at up to a commit.
+    pub fn set_looked(&mut self, branch: &str, commit: &str) -> std::io::Result<()> {
+        if self
+            .stored
+            .looked
+            .get(branch)
+            .is_some_and(|at| at == commit)
+        {
+            return Ok(());
+        }
+        self.read_again();
+        let looked = &mut self.stored.looked;
+        looked.insert(branch.to_owned(), commit.to_owned());
+        self.write()
     }
 
     pub fn contains(&self, change: Fingerprint) -> bool {
@@ -79,13 +115,24 @@ impl Reviewed {
     }
 
     /// Fails if the mark cannot be kept for next time.
-    pub fn set(&mut self, change: Fingerprint, reviewed: bool) -> std::io::Result<()> {
-        let key = change.to_string();
-        if reviewed {
-            self.stored.marks.insert(key, now());
-        } else {
-            self.stored.marks.remove(&key);
+    pub fn set(
+        &mut self,
+        changes: impl IntoIterator<Item = Fingerprint>,
+        reviewed: bool,
+    ) -> std::io::Result<()> {
+        self.read_again();
+        for change in changes {
+            let key = change.to_string();
+            if reviewed {
+                self.stored.marks.insert(key, now());
+            } else {
+                self.stored.marks.remove(&key);
+            }
         }
+        self.write()
+    }
+
+    fn write(&self) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -108,10 +155,24 @@ mod tests {
         let open = |root| Reviewed::open(Some(directory.path()), Path::new(root));
         let change = Fingerprint::new([&b"a"[..], b"b"]);
         assert_ne!(change, Fingerprint::new([&b"ab"[..], b""]));
-        open("/one").set(change, true).unwrap();
+        open("/one").set([change], true).unwrap();
         assert!(open("/one").contains(change));
         assert!(!open("/two").contains(change));
-        open("/one").set(change, false).unwrap();
+        open("/one").set([change], false).unwrap();
         assert!(!open("/one").contains(change));
+    }
+
+    #[test]
+    fn worktrees_do_not_undo_each_others_marks() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || Reviewed::open(Some(directory.path()), Path::new("/one"));
+        let [a, b] = [&b"a"[..], b"b"].map(|text| Fingerprint::new([text]));
+        let (mut one, mut two) = (open(), open());
+        one.set([a], true).unwrap();
+        two.set([b], true).unwrap();
+        two.set_looked("main", "abc").unwrap();
+        one.read_again();
+        assert!(one.contains(a) && one.contains(b));
+        assert_eq!(one.looked()["main"], "abc");
     }
 }

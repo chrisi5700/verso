@@ -153,6 +153,11 @@ impl Workspaces {
             MapEvent::Review(path, base) => {
                 this.go(path, What::Changes(base.clone()), window, cx);
             }
+            MapEvent::Look(branch) => {
+                this.current().clone().update(cx, |view, cx| {
+                    view.show_branch(branch.clone(), None, window, cx);
+                });
+            }
             MapEvent::Commit(commit, file) => {
                 // Every worktree has all commits.
                 this.current().clone().update(cx, |view, cx| {

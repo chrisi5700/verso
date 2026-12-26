@@ -14,6 +14,7 @@ use crate::map::MapView;
 use crate::model_settings::ModelSettings;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
 use crate::project::{Base, ChangedFile, Snapshot, short};
+use crate::review::Progress;
 use crate::reviewed::Reviewed;
 use crate::search::Search;
 use crate::settings::{self, ThemeChoice};
@@ -150,6 +151,9 @@ pub struct VersoWindow {
     /// What decides how much room the tabs have.
     pub(crate) room: Room,
     pub(crate) reviewed: Reviewed,
+    /// Where marks are kept, until they have been read.
+    marks: Option<PathBuf>,
+    pub(crate) progress: Progress,
     pub(crate) by_purpose: ByPurpose,
     /// How changes were last shown: as a list or a tree.
     pub(crate) changes_panel: Files,
@@ -206,7 +210,9 @@ impl VersoWindow {
             language_note: None,
             places_behind: Vec::new(),
             places_ahead: Vec::new(),
-            reviewed: Reviewed::open(reviews.as_deref(), &root),
+            reviewed: Reviewed::default(),
+            marks: reviews,
+            progress: Progress::default(),
             by_purpose: ByPurpose::open(purposes.as_deref(), &root),
             servers,
             repository: Arc::new(repository),
@@ -264,6 +270,7 @@ impl VersoWindow {
     pub(crate) fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.active = active;
         if active {
+            self.reviewed.read_again();
             // The menus still show what the other one could do.
             self.menu_state.clear();
             self.map_open = false;
@@ -351,12 +358,29 @@ impl VersoWindow {
             // Tests move a clock of their own, which files know nothing of.
             let watch = async move { (!cfg!(test)).then(|| Watch::new(&root).ok()).flatten() };
             let mut watching = cx.background_executor().spawn(watch).await;
+            let marks = this.update(cx, |this, _| this.marks.take());
+            if let Ok(Some(marks)) = marks {
+                let repository = repository.clone();
+                let read = cx.background_executor().spawn(async move {
+                    let trees = repository.worktrees().unwrap_or_default();
+                    let first = trees.first().map(|tree| tree.path.as_path());
+                    Reviewed::open(Some(&marks), first.unwrap_or(repository.root()))
+                });
+                let read = read.await;
+                if this.update(cx, |this, _| this.reviewed = read).is_err() {
+                    return;
+                }
+            }
             loop {
                 let started = Instant::now();
                 let (repository, base) = (repository.clone(), base.clone());
+                let looked = this.update(cx, |this, _| this.reviewed.looked().clone());
+                let Ok(looked) = looked else {
+                    return;
+                };
                 let read = cx
                     .background_executor()
-                    .spawn(async move { Snapshot::read(&repository, base) })
+                    .spawn(async move { Snapshot::read(&repository, base, &looked) })
                     .await;
                 let updated = this.update(cx, |this, cx| {
                     settings::reload(cx);
@@ -437,8 +461,10 @@ impl VersoWindow {
         let start = snapshot.files.first();
         let start = start.filter(|_| first && !self.map_open).cloned();
         self.snapshot = Some(snapshot);
+        self.begin_looking();
         self.arrange();
         self.follow_changes(cx);
+        self.follow_progress(cx);
         self.update_tabs(moved, cx);
         if moved {
             self.follow_commit(cx);
@@ -531,6 +557,14 @@ impl VersoWindow {
         cx.notify();
     }
 
+    /// Whether there are commits the reader has not seen, and others on screen.
+    pub(crate) fn can_show_new(&self) -> bool {
+        let new = self.snapshot.as_ref().is_some_and(|s| s.new_commits > 0);
+        let base = self.snapshot.as_ref().map(|s| &s.base);
+        let on = matches!(base, Some(Base::LastLook(_))) && self.commit.changes.is_none();
+        new && !on
+    }
+
     fn set_base(&mut self, base: Base, cx: &mut Context<Self>) {
         self.preferred_base = Some(base);
         self.leave_commit(cx);
@@ -592,6 +626,12 @@ impl VersoWindow {
             Command::MarkReviewed => self.reads_code() && self.code().has_changes(),
             Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
             Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
+            Command::ShowNew => self.can_show_new(),
+            Command::ShowFrom => {
+                let shown = self.commit.changes.as_ref();
+                shown.is_some_and(|c| c.neighbours.last || c.neighbours.later.is_some())
+            }
+            Command::MarkAll => self.progress().is_some_and(|(done, all)| done < all),
             Command::EarlierCommit => self.can_step(true),
             Command::LaterCommit => self.can_step(false),
             Command::ShowWorkingTree => self.commit.changes.is_some(),
@@ -807,6 +847,19 @@ impl VersoWindow {
             }
             Command::CompareWithLastCommit => self.set_base(Base::LastCommit, cx),
             Command::CompareWithMain => self.set_base(Base::MainBranch, cx),
+            Command::ShowNew => {
+                let looked = self.snapshot.as_ref().and_then(|s| s.looked.clone());
+                if let Some(looked) = looked {
+                    self.review(Base::LastLook(looked), cx);
+                }
+            }
+            Command::ShowFrom => {
+                let shown = self.commit.changes.as_ref();
+                if let Some(commit) = shown.map(|shown| shown.commit.oid.clone()) {
+                    self.review(Base::From(commit), cx);
+                }
+            }
+            Command::MarkAll => self.mark_all(window, cx),
             Command::ShowCommit => self.open_palette(Kind::Commits, window, cx),
             Command::EarlierCommit => self.step(true, window, cx),
             Command::LaterCommit => self.step(false, window, cx),
@@ -888,7 +941,7 @@ impl VersoWindow {
         };
         let on = !self.reviewed.contains(change);
         let unsaved = code.is_unsaved();
-        let mut result = self.reviewed.set(change, on);
+        let mut result = self.reviewed.set([change], on);
         let open = |index: &usize| !changes[*index].is_some_and(|c| self.reviewed.contains(c));
         let next = (current..changes.len()).chain(0..current).find(open);
         // The file is done when all its changes are.
@@ -897,10 +950,15 @@ impl VersoWindow {
             .filter(|_| !unsaved)
             .map(ChangedFile::fingerprint)
         {
-            result = result.and(self.reviewed.set(file, next.is_none()));
+            result = result.and(self.reviewed.set([file], next.is_none()));
         }
-        if let Some(next) = next.filter(|_| on) {
-            self.code_mut().select(next);
+        match next {
+            Some(next) if on => self.code_mut().select(next),
+            None if on => {
+                self.next_open_file(cx);
+                self.note_look(cx);
+            }
+            _ => {}
         }
         if let Err(error) = result {
             warn(
@@ -1210,7 +1268,7 @@ impl VersoWindow {
                             .child(directory)
                     })),
             )
-            .children(self.reviewed.contains(file.fingerprint()).then(check_mark))
+            .children(self.is_done(file).then(check_mark))
             .child(line_count(file))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open(target.clone(), cx);
@@ -1298,7 +1356,7 @@ impl VersoWindow {
                     |file: &ChangedFile| file.path == *path && file.commit.as_ref() == commit;
                 let open = self.file().is_some_and(same);
                 let (target, changed) = (path.clone(), change.cloned());
-                let done = change.is_some_and(|file| self.reviewed.contains(file.fingerprint()));
+                let done = change.is_some_and(|file| self.is_done(file));
                 let row = list_row(("tree", index), open)
                     .debug_selector(|| "changed-file".into())
                     .pl(indent(*depth) + ui(18.))
@@ -1581,11 +1639,18 @@ impl VersoWindow {
             .children(self.snapshot.as_ref().map(|snapshot| {
                 let branch = snapshot.branch.clone().unwrap_or("Detached HEAD".into());
                 if let Some(shown) = &self.commit.changes {
-                    return format!("{branch}, showing commit {}", short(&shown.commit.oid));
+                    return match &shown.branch {
+                        Some(shown) => format!("{branch}, showing {}", shown.name),
+                        None => format!("{branch}, showing commit {}", short(&shown.commit.oid)),
+                    };
                 }
                 let base = match (&snapshot.base, snapshot.main) {
                     (Base::Branch { base, .. }, _) => base,
                     (Base::MainBranch, Some(main)) => main,
+                    (Base::LastLook(_), _) => "what you last looked at",
+                    (Base::From(commit), _) => {
+                        return format!("{branch}, everything from {} on", short(commit));
+                    }
                     _ => "last commit",
                 };
                 format!("{branch}, compared with {base}")

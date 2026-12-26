@@ -58,6 +58,8 @@ impl fmt::Debug for Oid {
 pub enum Error {
     #[error("could not run git: {0}")]
     Spawn(#[source] std::io::Error),
+    #[error("{0} is not a commit")]
+    NoCommit(String),
     #[error("git {command} failed: {message}")]
     Git {
         command: &'static str,

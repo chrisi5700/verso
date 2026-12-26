@@ -285,7 +285,11 @@ impl Palette {
     fn search_commits(&mut self, query: String, cx: &mut Context<Self>) {
         self.note = "No commit was found".into();
         // What the changes can show instead comes first.
-        let others = [Command::CompareWithLastCommit, Command::CompareWithMain];
+        let others = [
+            Command::ShowNew,
+            Command::CompareWithLastCommit,
+            Command::CompareWithMain,
+        ];
         let others = others
             .into_iter()
             .filter(|command| query.is_empty() && self.sources.commands.contains(command));

@@ -3,7 +3,8 @@
 
 use crate::reviewed::Fingerprint;
 use crate::tree::Folder;
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 use verso_core::{LineRange, RepoPath};
@@ -28,9 +29,17 @@ pub enum Base {
         branch: String,
         base: String,
     },
+    /// The commit up to which the reader had looked at everything when this was
+    /// chosen. What is reviewed since stays in view.
+    LastLook(Oid),
+    /// A commit, whose own changes are included.
+    From(Oid),
 }
 
-/// What one commit changed.
+/// The commit up to which everything was looked at, for every branch.
+pub type Looked = BTreeMap<String, String>;
+
+/// What one commit changed, or all commits of a branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitChanges {
     pub commit: Commit,
@@ -40,6 +49,20 @@ pub struct CommitChanges {
     /// The files above, arranged in folders.
     pub tree: Folder,
     pub neighbours: Neighbours,
+    /// What it was compared with.
+    pub start: Oid,
+    /// Set if this is a whole branch, of which `commit` is the last one.
+    pub branch: Option<Whole>,
+}
+
+/// A branch that need not be checked out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Whole {
+    pub name: String,
+    /// Finds it, such as `origin/feat/one`.
+    pub revision: String,
+    /// What it will go into.
+    pub base: String,
 }
 
 /// The commits around one, following the first parent of each.
@@ -60,6 +83,14 @@ pub struct Snapshot {
     /// The main branch, if there is one to compare with.
     pub main: Option<&'static str>,
     pub base: Base,
+    /// The commit that is compared with.
+    pub start: Oid,
+    /// Where the branch left the main one.
+    pub fork: Option<Oid>,
+    /// Up to where the reader has looked at everything, if that is known.
+    pub looked: Option<Oid>,
+    /// How many commits came after that, up to [`Self::MOST_NEW`].
+    pub new_commits: usize,
     pub files: Vec<ChangedFile>,
     /// The files above, arranged in folders.
     pub changed_tree: Folder,
@@ -103,9 +134,11 @@ pub struct LineCount {
 }
 
 impl Snapshot {
+    pub const MOST_NEW: usize = 100;
+
     /// Reads the repository. Without a preference, compares with the last
     /// commit.
-    pub fn read(repository: &Repository, preferred: Option<Base>) -> Result<Self> {
+    pub fn read(repository: &Repository, preferred: Option<Base>, looked: &Looked) -> Result<Self> {
         let status = repository.status()?;
         let head = repository.head()?;
         let fork = status.head.as_ref().and_then(|head| {
@@ -114,10 +147,29 @@ impl Snapshot {
                 Some((name, repository.merge_base(&main, head).ok()?))
             })
         });
+        let looked = looked.get(status.branch.as_deref().unwrap_or_default());
+        let looked = looked.and_then(|looked| repository.resolve(looked).ok());
+        let new_commits = match &looked {
+            Some(looked) if *looked != head => {
+                let new = repository.commits(&[&head], &[looked], Self::MOST_NEW);
+                new.map_or(0, |new| new.len())
+            }
+            _ => 0,
+        };
         let other = match (&preferred, &status.branch, &status.head) {
             (Some(Base::Branch { branch, base }), Some(on), Some(head)) if branch == on => {
                 let base = repository.resolve(base).ok();
                 base.and_then(|base| repository.merge_base(&base, head).ok())
+            }
+            // Its commits may have been replaced since.
+            (Some(Base::LastLook(looked)), _, Some(head)) => {
+                repository.merge_base(looked, head).ok()
+            }
+            (Some(Base::From(commit)), _, Some(head)) => {
+                let on_it = repository.merge_base(commit, head).ok().as_ref() == Some(commit);
+                let commit = on_it.then(|| repository.commits(&[commit], &[], 1).ok());
+                let commit = commit.flatten().and_then(|mut commits| commits.pop());
+                commit.and_then(|commit| parent(repository, &commit).ok())
             }
             _ => None,
         };
@@ -126,7 +178,8 @@ impl Snapshot {
             (Some(preferred), Some(start)) => (preferred, start),
             (preferred, _) => choose_base(preferred.as_ref(), head.clone(), fork_at),
         };
-        let comparison = Comparison::new(Endpoint::Revision(start), Endpoint::WorkTree)?;
+        let before = Endpoint::Revision(start.clone());
+        let comparison = Comparison::new(before, Endpoint::WorkTree)?;
         let changes = repository.diff(&comparison)?;
 
         let mut files: Vec<_> = changes
@@ -144,8 +197,12 @@ impl Snapshot {
         Ok(Self {
             head,
             branch: status.branch,
-            main: fork.map(|(name, _)| name),
+            main: fork.as_ref().map(|(name, _)| *name),
             base,
+            start,
+            fork: fork.map(|(_, oid)| oid),
+            looked,
+            new_commits,
             files,
             changed_tree,
             full_tree: Arc::new(full_tree),
@@ -164,20 +221,57 @@ impl Snapshot {
 
 impl CommitChanges {
     pub fn read(repository: &Repository, commit: Commit) -> Result<Self> {
-        let changes = repository.changes_in(&commit)?.files.into_iter();
-        let files = changes.filter_map(|change| {
-            let mut file = ChangedFile::compared(change)?;
-            file.commit = Some(commit.oid.clone());
-            Some(file)
-        });
-        let files: Vec<_> = files.collect();
+        let start = parent(repository, &commit)?;
+        let files = Self::files(repository, &start, &commit.oid)?;
         Ok(Self {
             message: repository.message(&commit.oid)?,
             tree: changed_tree(&files),
             neighbours: Neighbours::read(repository, &commit)?,
             files,
+            start,
             commit,
+            branch: None,
         })
+    }
+
+    /// Everything a branch would bring into its base.
+    pub fn read_branch(repository: &Repository, branch: Whole) -> Result<Self> {
+        const MOST_TITLES: usize = 100;
+        let tip = repository.resolve(&branch.revision)?;
+        let base = repository.resolve(&branch.base)?;
+        let start = repository.merge_base(&base, &tip)?;
+        let files = Self::files(repository, &start, &tip)?;
+        let commits = repository.commits(&[&tip], &[&base], MOST_TITLES)?;
+        let titles = commits.iter().map(|commit| format!("- {}", commit.title));
+        let titles: Vec<_> = titles.collect();
+        let last = repository.commits(&[&tip], &[], 1)?.pop();
+        Ok(Self {
+            commit: last.ok_or_else(|| verso_git::Error::NoCommit(branch.revision.clone()))?,
+            message: titles.join("\n"),
+            tree: changed_tree(&files),
+            neighbours: Neighbours::default(),
+            files,
+            start,
+            branch: Some(branch),
+        })
+    }
+
+    fn files(repository: &Repository, start: &Oid, end: &Oid) -> Result<Vec<ChangedFile>> {
+        let [before, after] = [start, end].map(|oid| Endpoint::Revision(oid.clone()));
+        let changes = repository.diff(&Comparison::new(before, after)?)?;
+        let files = changes.files.into_iter().filter_map(|change| {
+            let mut file = ChangedFile::compared(change)?;
+            file.commit = Some(end.clone());
+            Some(file)
+        });
+        Ok(files.collect())
+    }
+
+    pub fn name(&self) -> String {
+        match &self.branch {
+            Some(branch) => branch.name.clone(),
+            None => format!("Commit {}", short(&self.commit.oid)),
+        }
     }
 }
 
@@ -204,6 +298,14 @@ impl Neighbours {
 /// Enough of a commit's name to recognise it.
 pub fn short(commit: &Oid) -> &str {
     &commit.as_str()[..8]
+}
+
+/// The commit before one, or nothing at all before the first.
+fn parent(repository: &Repository, commit: &Commit) -> Result<Oid> {
+    match commit.parents.first() {
+        Some(parent) => Ok(parent.clone()),
+        None => repository.empty_tree(),
+    }
 }
 
 fn changed_tree(files: &[ChangedFile]) -> Folder {
@@ -410,7 +512,7 @@ mod tests {
         git(&["switch", "-qc", "topic"]);
         commit("second");
         let repository = Repository::discover(directory.path()).unwrap();
-        let read = |base| Snapshot::read(&repository, base).unwrap();
+        let read = |base| Snapshot::read(&repository, base, &Looked::new()).unwrap();
 
         let snapshot = read(None);
         assert_eq!(snapshot.base, Base::LastCommit);

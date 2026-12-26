@@ -190,7 +190,8 @@ impl MapView {
         })
     }
 
-    /// Shows the changes of a branch, once it is checked out somewhere.
+    /// Shows the changes of a branch, in the worktree it is checked out in if
+    /// there is one.
     pub(crate) fn review(&mut self, name: &str, cx: &mut Context<Self>) {
         let node = self.named(name);
         let Some(base) = node.and_then(|node| self.review_base(&node)) else {
@@ -199,18 +200,21 @@ impl MapView {
         match self.tree_of(name).map(|tree| tree.path.clone()) {
             Some(tree) => cx.emit(MapEvent::Review(tree, base)),
             None => {
-                self.select(name, self.part, cx);
-                self.sheet = Sheet::Where { review: true };
+                let (Some(node), Base::Branch { base, .. }) = (self.named(name), base) else {
+                    return;
+                };
+                let revision = match &node.remote {
+                    Some(remote) if !node.local => format!("{remote}/{name}"),
+                    _ => format!("refs/heads/{name}"),
+                };
+                cx.emit(MapEvent::Look(Whole {
+                    name: name.to_owned(),
+                    revision,
+                    base,
+                }));
             }
         }
         cx.notify();
-    }
-
-    /// Goes on to the review once its branch was checked out in a worktree.
-    pub(super) fn review_in(&self, name: &str) -> Option<Base> {
-        let wanted = matches!(self.sheet, Sheet::Where { review: true });
-        let node = wanted.then(|| self.named(name)).flatten()?;
-        self.review_base(&node)
     }
 
     /// Why nothing can be changed on GitHub, if so.
@@ -237,11 +241,7 @@ impl MapView {
         let name = node.name.clone();
         let mut entries = Vec::new();
         if let Some(base) = self.base_of(node).filter(|_| self.can_review(node)) {
-            let label = format!("Review against {}\u{2026}", short(&base.name));
-            let label = match self.tree_of(&name) {
-                Some(_) => label.trim_end_matches('\u{2026}').to_owned(),
-                None => label,
-            };
+            let label = format!("Review against {}", short(&base.name));
             let name = name.clone();
             entries.push(entry(label, None, move |this, _, cx| {
                 this.review(&name, cx)

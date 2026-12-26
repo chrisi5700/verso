@@ -4,7 +4,7 @@
 
 use crate::branches::ago;
 use crate::command::Command;
-use crate::project::{Base, ChangedFile, CommitChanges, Neighbours, short};
+use crate::project::{Base, ChangedFile, CommitChanges, Neighbours, Whole, short};
 use crate::theme::{self, rgb, ui};
 use crate::window::{VersoWindow, command_icon, ellipsis, hint, icon_segment, muted, warn};
 use gpui::{
@@ -51,7 +51,7 @@ impl VersoWindow {
         self.map_open = false;
         cx.notify();
         let shown = self.commit.changes.as_ref();
-        if shown.is_some_and(|shown| shown.commit.oid == commit.oid) {
+        if shown.is_some_and(|c| c.commit.oid == commit.oid && c.branch.is_none()) {
             // An earlier request must not replace it any more.
             self.commit.reading = Task::ready(());
             self.show_files(self.changes_panel, cx);
@@ -59,9 +59,41 @@ impl VersoWindow {
             return;
         }
         let repository = self.repository.clone();
-        let read = cx
-            .background_executor()
-            .spawn(async move { CommitChanges::read(&repository, commit) });
+        self.show_read(
+            move || CommitChanges::read(&repository, commit),
+            path,
+            window,
+            cx,
+        );
+    }
+
+    /// Shows everything on a branch, which need not be checked out.
+    pub(crate) fn show_branch(
+        &mut self,
+        branch: Whole,
+        path: Option<RepoPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.map_open = false;
+        cx.notify();
+        let repository = self.repository.clone();
+        self.show_read(
+            move || CommitChanges::read_branch(&repository, branch),
+            path,
+            window,
+            cx,
+        );
+    }
+
+    fn show_read(
+        &mut self,
+        read: impl FnOnce() -> verso_git::Result<CommitChanges> + Send + 'static,
+        path: Option<RepoPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let read = cx.background_executor().spawn(async move { read() });
         self.commit.reading = cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             // Fails only if the window has closed.
@@ -73,10 +105,11 @@ impl VersoWindow {
                     }
                     this.commit.changes = Some(changes);
                     this.show_files(this.changes_panel, cx);
+                    this.follow_progress(cx);
                     this.open_from_commit(path.as_ref(), cx);
                 }
                 Err(error) => warn(
-                    "This commit could not be read",
+                    "These commits could not be read",
                     &error.to_string(),
                     window,
                     cx,
@@ -105,6 +138,7 @@ impl VersoWindow {
         }
         self.arrange();
         self.follow_changes(cx);
+        self.follow_progress(cx);
         cx.notify();
         self.search_again(cx);
     }
@@ -156,7 +190,8 @@ impl VersoWindow {
     /// Finds out what is around the commit on screen after something else was
     /// committed or checked out.
     pub(crate) fn follow_commit(&mut self, cx: &mut Context<Self>) {
-        let Some(shown) = &self.commit.changes else {
+        let shown = self.commit.changes.as_ref();
+        let Some(shown) = shown.filter(|shown| shown.branch.is_none()) else {
             return;
         };
         let (repository, commit) = (self.repository.clone(), shown.commit.clone());
@@ -184,11 +219,13 @@ impl VersoWindow {
     pub(crate) fn commit_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let shown = self.commit.changes.as_ref();
         let label = match (shown, &self.snapshot) {
-            (Some(shown), _) => format!("Commit {}", short(&shown.commit.oid)),
+            (Some(shown), _) => shown.name(),
             (None, None) => String::new(),
             (None, Some(snapshot)) => match (&snapshot.base, snapshot.main) {
                 (Base::Branch { base, .. }, _) => format!("Changes since {base}"),
                 (Base::MainBranch, Some(main)) => format!("Changes since {main}"),
+                (Base::LastLook(_), _) => "New since your last look".to_owned(),
+                (Base::From(commit), _) => format!("Everything from {} on", short(commit)),
                 _ => "Uncommitted changes".to_owned(),
             },
         };
@@ -245,6 +282,7 @@ impl VersoWindow {
             .border_color(rgb(theme::BORDER))
             .child(bar)
             .children(shown.map(about))
+            .children(self.progress_bar(cx))
     }
 }
 
@@ -271,7 +309,11 @@ fn joined(message: &str) -> String {
 /// The title, author, time and message of a commit.
 fn about(shown: &CommitChanges) -> impl IntoElement + use<> {
     let commit = &shown.commit;
-    let merge = commit.parents.len() > 1;
+    let merge = commit.parents.len() > 1 && shown.branch.is_none();
+    let title = match &shown.branch {
+        Some(branch) => format!("Compared with {}", branch.base),
+        None => commit.title.clone(),
+    };
     let message = SharedString::from(joined(&shown.message));
     div()
         .px_3()
@@ -279,11 +321,7 @@ fn about(shown: &CommitChanges) -> impl IntoElement + use<> {
         .flex()
         .flex_col()
         .gap_1()
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(commit.title.clone()),
-        )
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
         .child(
             muted(format!("{}, {}", commit.author, ago(commit.time)))
                 .truncate()

@@ -93,7 +93,8 @@ impl Repository {
         })
     }
 
-    pub(crate) fn empty_tree(&self) -> Result<Oid> {
+    /// What a commit without a parent is compared with.
+    pub fn empty_tree(&self) -> Result<Oid> {
         let args = ["-t", "tree", "--stdin"];
         let tree = run_with_input(&self.root, Query::HashObject, args, b"")?;
         parse_oid(Query::HashObject, &tree)

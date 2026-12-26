@@ -4,6 +4,7 @@
 use crate::project::ChangedFile;
 use crate::reviewed::Fingerprint;
 use gpui::{HighlightStyle, SharedString};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -105,6 +106,13 @@ pub struct Visible {
 impl Document {
     pub fn path(&self) -> &RepoPath {
         &self.path
+    }
+
+    /// Identifies every change in a file, for telling how much is reviewed.
+    pub fn fingerprints(repository: &Repository, file: &ChangedFile) -> Vec<Fingerprint> {
+        let document = Self::load(repository, file);
+        let changes = document.map_or(Vec::new(), |document| document.changes);
+        changes.iter().filter_map(|c| c.fingerprint).collect()
     }
 
     /// Fails with a message for the reader.
@@ -302,6 +310,13 @@ impl Derived {
             let (mut change, function) = source.change(block, side);
             let old = &before.text[before.index.bytes(block.before)?];
             let new = &after.text[after.index.bytes(block.after)?];
+            // On Windows the file on disk often has other line endings than
+            // the same text in a commit.
+            let texts = [function, old, new].map(|text| match text.contains('\r') {
+                true => Cow::Owned(text.replace("\r\n", "\n")),
+                false => Cow::Borrowed(text),
+            });
+            let [function, old, new] = &texts;
             let parts = [
                 path.as_bytes(),
                 function.as_bytes(),

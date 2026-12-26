@@ -110,6 +110,8 @@ commands! {
         ToggleRendered "Show Markdown rendered or as text" "alt-m",
         CompareWithLastCommit "Compare with the last commit",
         CompareWithMain "Compare with the main branch",
+        ShowNew "Show what is new since my last look" "alt-n",
+        ShowFrom "Show everything from this commit on",
         ShowCommit "Show what a commit changed" "mod-shift-h",
         EarlierCommit "Show the commit before this one" "alt-pagedown",
         LaterCommit "Show the commit after this one" "alt-pageup",
@@ -147,6 +149,7 @@ commands! {
         NextChange "Next change" "f7",
         PreviousChange "Previous change" "shift-f7",
         MarkReviewed "Mark change as reviewed" "alt-r",
+        MarkAll "Mark all changes as reviewed",
     }
 }
 
@@ -189,7 +192,7 @@ impl Command {
                 | Self::LayoutCode
                 | Self::ToggleOldCode
                 | Self::CompareWithLastCommit
-                | Self::ShowCommit
+                | Self::ShowNew
                 | Self::Fetch
                 | Self::ChooseModel
                 | Self::OpenChat

@@ -83,7 +83,8 @@ Everything below hangs off this, so it comes first.
 - [ ] Show the pictures of chats that are returned to. Only their names are
       shown so far.
 - [ ] Comments on changes, sent together (US15).
-- [ ] What changed since the last message or review.
+- [x] What changed since the last review.
+- [ ] What changed since the last message.
 - [x] Side chats: fork the open chat to ask something without adding to it
       (US04).
 - [ ] Put the code in view into a message as it is when sent, with the side of
@@ -139,9 +140,9 @@ OpenRouter. Everything must also work without a model.
 - [x] Get the branch of a pull request that is not here, also from a fork.
 - [x] Look at what a single commit changed, from the changes, the map or by
       searching for it, and step to the ones before and after it.
-- [ ] Look at several commits at once, and at what is new since the last look.
+- [x] Look at several commits at once, and at what is new since the last look.
 - [ ] Comments on lines of code, and answering them.
-- [ ] Review a pull request without checking it out.
+- [x] Review a branch or pull request without checking it out.
 - [x] Tell a chat when its worktree has another branch than before.
 - [x] Say when an agent out of view stops, fails or asks: as a notification of
       the system, in the status bar and on the map.

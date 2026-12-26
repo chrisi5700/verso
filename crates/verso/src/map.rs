@@ -6,7 +6,7 @@ mod pulls;
 use crate::branches::{Branches, Known, Merge, Node, Tree, ago, short};
 use crate::command::Command;
 use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
-use crate::project::{Base, short as short_name};
+use crate::project::{Base, Whole, short as short_name};
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, muted, notice, segment, segments};
 use gpui::{
@@ -52,6 +52,8 @@ pub(crate) enum MapEvent {
     Removed(PathBuf),
     /// Go to a worktree and show its changes since it left something.
     Review(PathBuf, Base),
+    /// Show the changes of a branch that is not checked out.
+    Look(Whole),
     /// Show what a commit changed, and a file in it.
     Commit(Commit, Option<RepoPath>),
 }
@@ -69,10 +71,7 @@ enum Part {
 enum Sheet {
     Closed,
     /// Which worktree to check the branch out in.
-    Where {
-        /// Whether to show its changes afterwards.
-        review: bool,
-    },
+    Where,
     New(NewTree),
     Branch(git::NewBranch),
     Rename(git::Rename),
@@ -438,10 +437,9 @@ impl MapView {
         };
         let target = self.target(node);
         let text = format!("{} is on {branch} now.", tree.name);
-        let review = self.review_in(branch);
         self.selected = Some(branch.to_owned());
         self.sheet = Sheet::Closed;
-        self.switch(path.to_owned(), target, text, before, review, cx);
+        self.switch(path.to_owned(), target, text, before, cx);
     }
 
     fn switch(
@@ -450,7 +448,6 @@ impl MapView {
         target: Target,
         text: String,
         before: Option<Target>,
-        review: Option<Base>,
         cx: &mut Context<Self>,
     ) {
         let tree = path.clone();
@@ -462,9 +459,6 @@ impl MapView {
                     Ok(()) => {
                         this.say(text, false);
                         cx.emit(MapEvent::Changed(path.clone()));
-                        if let Some(base) = review {
-                            cx.emit(MapEvent::Review(path.clone(), base));
-                        }
                         if let Some(message) = &mut this.message {
                             message.undo = before.map(|before| git::Undo::CheckOut(path, before));
                         }
@@ -1851,7 +1845,7 @@ impl MapView {
                     }
                     None => Some(button("where", "Check out in\u{2026}", true).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.sheet = Sheet::Where { review: false };
+                            this.sheet = Sheet::Where;
                             cx.notify();
                         }),
                     )),
@@ -1907,7 +1901,7 @@ impl MapView {
                     .children(hub)
                     .child(more)
             }
-            Sheet::Where { .. } => {
+            Sheet::Where => {
                 let trees = self.branches.iter().flat_map(|branches| &branches.trees);
                 let rows = trees.enumerate().map(|(index, tree)| {
                     let why = self.refusal(&node.name, tree);

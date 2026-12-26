@@ -514,7 +514,7 @@ impl VersoWindow {
                 };
                 let path = first.path.clone();
                 let file = self.files().iter().find(|file| file.path == path);
-                let done = file.is_some_and(|file| self.reviewed.contains(file.fingerprint()));
+                let done = file.is_some_and(|file| self.is_done(file));
                 let current = self
                     .file()
                     .zip(file)

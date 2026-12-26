@@ -24,6 +24,7 @@ mod palette;
 mod project;
 mod purpose;
 mod rendered;
+mod review;
 mod reviewed;
 mod search;
 mod settings;
