@@ -58,6 +58,9 @@ Everything below hangs off this, so it comes first.
 - [x] Watch for file changes instead of asking Git every two seconds.
 - [x] Connect an agent (US06): Claude Code, with a queue, stopping, questions
       and usage. `replay-agent` plays back a recorded session without an account.
+- [x] Markdown files rendered or as text. A file with changes opens as text.
+- [ ] Keep the reader's place when switching between the two.
+- [ ] Pictures from the web and embedded ones in rendered Markdown.
 
 ## 6. More with the agent
 
@@ -66,6 +69,7 @@ Everything below hangs off this, so it comes first.
 - [x] Installed skills: `/` at the start of a message.
 - [x] Return to earlier chats, including those from a terminal. One that is
       still open elsewhere is continued as a copy.
+- [x] Formulas in LaTeX, in answers, plans and Markdown files.
 - [ ] Comments on changes, sent together (US15).
 - [ ] What changed since the last message or review.
 - [ ] Side questions that do not interrupt the agent (US04).

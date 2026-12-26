@@ -103,6 +103,10 @@ pub struct Visible {
 }
 
 impl Document {
+    pub fn path(&self) -> &RepoPath {
+        &self.path
+    }
+
     /// Fails with a message for the reader.
     pub fn load(repository: &Repository, file: &ChangedFile) -> Result<Self, String> {
         if file.binary {

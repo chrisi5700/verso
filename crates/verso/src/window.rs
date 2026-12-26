@@ -37,7 +37,7 @@ use verso_core::RepoPath;
 use verso_git::Repository;
 
 /// How often the repository is checked for changes made elsewhere.
-const REFRESH: Duration = Duration::from_secs(2);
+pub(crate) const REFRESH: Duration = Duration::from_secs(2);
 
 /// The same when the system reports changes, in case it missed one.
 const RARE_REFRESH: Duration = Duration::from_secs(30);
@@ -81,6 +81,10 @@ pub enum Mode {
     Unfolded,
 }
 
+/// A path, whether it is outside the repository, and the byte the caret was at
+/// unless the file was rendered.
+pub(crate) type Place = (RepoPath, bool, Option<usize>);
+
 pub struct VersoWindow {
     pub(crate) repository: Arc<Repository>,
     pub(crate) snapshot: Option<Snapshot>,
@@ -103,10 +107,9 @@ pub struct VersoWindow {
     pub(crate) languages: Arc<Languages>,
     /// What a language server is doing, or why it could not answer.
     pub(crate) language_note: Option<SharedString>,
-    /// Places the reader left by jumping elsewhere: path, whether it is
-    /// outside the repository, and byte.
-    pub(crate) places_behind: Vec<(RepoPath, bool, usize)>,
-    pub(crate) places_ahead: Vec<(RepoPath, bool, usize)>,
+    /// Places the reader left by jumping elsewhere.
+    pub(crate) places_behind: Vec<Place>,
+    pub(crate) places_ahead: Vec<Place>,
     pub(crate) agent: Entity<AgentPane>,
     _agent_events: [Subscription; 2],
     pub(crate) reviewed: Reviewed,
@@ -400,6 +403,10 @@ impl VersoWindow {
 
     /// Whether the text of a file is on screen.
     fn reads_code(&self) -> bool {
+        self.shows_file() && !self.code().is_rendered()
+    }
+
+    fn shows_file(&self) -> bool {
         self.tab == Tab::Code && self.code().document().is_some()
     }
 
@@ -407,10 +414,10 @@ impl VersoWindow {
     pub fn can_run(&self, command: Command, cx: &App) -> bool {
         match command {
             Command::NextChange | Command::PreviousChange => self.code().has_changes(),
-            Command::ToggleOldCode
-            | Command::OldCodeBelow
-            | Command::OldCodeInPlace
-            | Command::OldCodeUnfolded => self.code().can_compare(),
+            Command::ToggleOldCode => self.code().can_compare() && !self.code().is_rendered(),
+            Command::OldCodeBelow | Command::OldCodeInPlace | Command::OldCodeUnfolded => {
+                self.code().can_compare()
+            }
             Command::CopyPath | Command::CopyFullPath => self.file().is_some(),
             Command::Save => self.code().is_unsaved(),
             Command::SaveAll => !self.unsaved().is_empty(),
@@ -424,12 +431,12 @@ impl VersoWindow {
                 }
             }
             Command::Cut | Command::Paste => self.reads_code() && self.code().can_edit(),
-            Command::Copy
-            | Command::Find
-            | Command::SelectAll
-            | Command::SelectLine
-            | Command::SelectWord => self.reads_code(),
-            Command::Replace => self.reads_code() && self.code().can_edit(),
+            Command::Copy | Command::SelectAll | Command::SelectLine | Command::SelectWord => {
+                self.reads_code()
+            }
+            Command::Find => self.shows_file(),
+            Command::ToggleRendered => self.tab == Tab::Code && self.code().can_render(),
+            Command::Replace => self.shows_file() && self.code().can_edit(),
             Command::FindNext | Command::FindPrevious => !self.code().matches.is_empty(),
             Command::NextTab | Command::PreviousTab => self.tabs.len() > 1,
             Command::GoToDefinition | Command::FindReferences | Command::FindCallers => {
@@ -438,10 +445,10 @@ impl VersoWindow {
             Command::Back => !self.places_behind.is_empty(),
             Command::StopAgent => self.agent.read(cx).is_working(),
             Command::NewConversation => !self.agent.read(cx).is_empty(),
-            Command::AddToMessage => self.tab == Tab::Code && self.code().document().is_some(),
+            Command::AddToMessage => self.shows_file(),
             Command::Forward => !self.places_ahead.is_empty(),
             Command::SearchFiles | Command::GoToSymbol => self.snapshot.is_some(),
-            Command::MarkReviewed => self.tab == Tab::Code && self.code().has_changes(),
+            Command::MarkReviewed => self.reads_code() && self.code().has_changes(),
             Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
             Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
             Command::CloseTab => match self.tab {
@@ -585,6 +592,7 @@ impl VersoWindow {
             Command::LayoutBoth => self.set_layout(Layout::Both, cx),
             Command::LayoutAgent => self.set_layout(Layout::Agent, cx),
             Command::ToggleOldCode => self.toggle_old_code(cx),
+            Command::ToggleRendered => self.toggle_rendered(cx),
             Command::OldCodeBelow => settings::set(None, "old-code", Some("below".into()), cx),
             Command::OldCodeInPlace => settings::set(None, "old-code", Some("in-place".into()), cx),
             Command::OldCodeUnfolded => {
@@ -639,6 +647,8 @@ impl VersoWindow {
             last -= 1;
         }
         let place = match first == last {
+            // There are no lines to be seen.
+            _ if self.code().is_rendered() => file.path.to_string(),
             true => format!("{}:{first}", file.path),
             false => format!("{}:{first}-{last}", file.path),
         };
@@ -1302,8 +1312,9 @@ impl VersoWindow {
                     self.code_focus.focus(window, cx);
                 }
                 let find = self.find_bar(cx);
+                let root = self.repository.root();
                 self.code()
-                    .render(&self.code_focus, find, &self.reviewed, window, cx)
+                    .render(&self.code_focus, find, &self.reviewed, root, window, cx)
             }
         }
     }

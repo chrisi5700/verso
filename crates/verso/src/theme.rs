@@ -184,6 +184,14 @@ pub fn apply(look: &Look, cx: &mut App) {
         theme.muted_foreground = color(MUTED);
         theme.caret = color(TEXT);
         theme.selection = color(SELECTED);
+        theme.muted = color(CHROME);
+        theme.link = color(LINK);
+        theme.link_hover = color(LINK);
+        theme.table = color(EDITOR);
+        theme.table_even = color(EDITOR);
+        theme.table_hover = color(PANEL);
+        theme.table_head = color(CHROME);
+        theme.table_head_foreground = color(TEXT);
     });
 }
 

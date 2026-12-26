@@ -2,6 +2,8 @@
 
 use crate::choices::Choices;
 use crate::command::Command;
+use crate::markdown;
+use crate::rendered::follow_link;
 use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, hint, muted, segment, warn};
@@ -9,11 +11,10 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, FollowMode, FontWeight, ListAlignment, ListState,
-    SharedString, StyleRefinement, Subscription, Task, Window, div, list, prelude::*, px,
+    SharedString, Subscription, Task, Window, div, list, prelude::*, px,
 };
 use gpui_component::input::{Enter, InputEvent, Textarea, TextareaState};
 use gpui_component::scroll::ScrollableElement;
-use gpui_component::text::TextView;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -453,10 +454,16 @@ impl AgentPane {
                 )
                 .into_any_element(),
             Item::Agent(text) => {
-                let text = TextView::markdown(("agent-text", index), text.clone());
-                let code = StyleRefinement::default().bg(rgb(theme::CHROME));
-                row.child(text.selectable(true).inline_code_style(code))
-                    .into_any_element()
+                let text = markdown::prepare(text).into_owned();
+                let text = markdown::view(("agent-text", index), text);
+                let (root, pane) = (self.root.clone(), cx.weak_entity());
+                let text = text.on_link_click(move |url, _, window, cx| {
+                    follow_link(url, &root, &root, window, cx, |path, cx| {
+                        // Fails only if the window has closed.
+                        let _ = pane.update(cx, |_, cx| cx.emit(AgentEvent::Open(path)));
+                    });
+                });
+                row.child(text).into_any_element()
             }
             Item::Tool(tool) => self.tool(index, tool, window, cx),
             Item::Note(text) => row
@@ -569,12 +576,12 @@ impl AgentPane {
             .children(always);
         let detail = (ask.questions.is_empty() && !ask.detail.is_empty()).then(|| {
             if ask.tool == "ExitPlanMode" {
-                let plan = TextView::markdown("plan", ask.detail.clone()).selectable(true);
+                let plan = markdown::prepare(&ask.detail).into_owned();
                 let plan = div()
                     .id("plan-frame")
                     .max_h(ui(320.))
                     .overflow_y_scroll()
-                    .child(plan);
+                    .child(markdown::view("plan", plan));
                 plan.into_any_element()
             } else {
                 preformatted("ask-detail", ask.detail.clone()).into_any_element()

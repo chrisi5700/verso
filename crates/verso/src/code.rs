@@ -2,11 +2,12 @@
 
 use crate::command::Command;
 use crate::document::{Change, Derived, Document};
+use crate::rendered::{Page, is_markdown};
 use crate::reviewed::Reviewed;
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
-    Mode, VersoWindow, command_button, count, ellipsis, list_row, muted, notice, panel_heading,
-    segment, segments,
+    Mode, VersoWindow, command_button, count, ellipsis, hint, list_row, muted, notice,
+    panel_heading, segment, segments,
 };
 use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, IntoElement, ListHorizontalSizingBehavior,
@@ -45,6 +46,9 @@ pub(crate) struct CodePane {
     pub marked: Option<std::ops::Range<usize>>,
     /// What the search bar found in the version being read.
     pub matches: Vec<std::ops::Range<usize>>,
+    /// Whether the file is shown as formatted text if it is Markdown.
+    rendered: bool,
+    pub page: Page,
 }
 
 /// The file was changed by something else while it had unsaved edits.
@@ -101,6 +105,8 @@ impl Default for CodePane {
             conflict: None,
             marked: None,
             matches: Vec::new(),
+            rendered: false,
+            page: Page::default(),
         }
     }
 }
@@ -223,6 +229,8 @@ impl CodePane {
         let disk = after.exists.then(|| after.buffer.text().clone());
         let earlier = std::mem::replace(&mut self.disk, disk.clone());
         let Some(open) = self.document_mut() else {
+            // Changes are reviewed in the text.
+            self.rendered = document.blocks.is_empty();
             self.content = Content::Ready(Box::new(document));
             if self.document().is_some_and(|d| !d.after.exists) {
                 self.active = Side::Before;
@@ -382,6 +390,20 @@ impl CodePane {
         self.document().is_some_and(|d| !d.blocks.is_empty())
     }
 
+    /// Whether the file can be shown as formatted text.
+    pub fn can_render(&self) -> bool {
+        let document = self.document().filter(|d| d.after.exists);
+        document.is_some_and(|d| is_markdown(&d.path().to_string()))
+    }
+
+    pub fn is_rendered(&self) -> bool {
+        self.rendered && self.can_render()
+    }
+
+    pub fn set_rendered(&mut self, rendered: bool) {
+        self.rendered = rendered;
+    }
+
     /// Whether there is old code to show beside the new.
     pub fn can_compare(&self) -> bool {
         self.document()
@@ -505,6 +527,7 @@ impl CodePane {
     }
 
     pub fn select(&mut self, block: usize) {
+        self.rendered = false;
         self.current = block;
         let start = self.document().and_then(|d| d.blocks.get(block)).copied();
         if let Some(block) = start {
@@ -519,6 +542,7 @@ impl CodePane {
 
     /// Selects text and shows it with some lines around it.
     pub fn go_to(&mut self, bytes: std::ops::Range<usize>) {
+        self.rendered = false;
         let side = self.search_side();
         self.show_side(side);
         let Some(document) = self.document_mut() else {
@@ -649,6 +673,7 @@ impl CodePane {
         focus: &FocusHandle,
         find: Option<AnyElement>,
         reviewed: &Reviewed,
+        root: &std::path::Path,
         window: &mut Window,
         cx: &mut Context<VersoWindow>,
     ) -> AnyElement {
@@ -660,6 +685,19 @@ impl CodePane {
             Content::Problem(problem) => return notice(problem.clone()).into_any_element(),
             Content::Ready(document) => document,
         };
+        if self.is_rendered() {
+            let path = document.path().to_path();
+            let path = path.map_or(root.to_owned(), |path| root.join(path));
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .children(self.conflict_bar(cx))
+                .child(self.controls(document, false, cx))
+                .child(self.page(focus, path, root.to_owned(), cx))
+                .into_any_element();
+        }
         let focused = focus.is_focused(window);
         let both = self.can_compare();
         let old = both && self.mode == Mode::Below && !self.hidden;
@@ -764,7 +802,18 @@ impl CodePane {
             .bg(rgb(theme::PANEL))
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .children((!both).then(|| muted(only)))
+            .children(self.can_render().then(|| {
+                let rendered = self.is_rendered();
+                let part = |label, on| {
+                    hint(segment(label, on), Command::ToggleRendered).when(!on, |part| {
+                        part.on_click(cx.listener(|this, _, _, cx| this.toggle_rendered(cx)))
+                    })
+                };
+                segments()
+                    .child(part("Text", !rendered))
+                    .child(part("Rendered", rendered))
+            }))
+            .children((!both && !self.is_rendered()).then(|| muted(only)))
             .children((!document.editable && document.after.exists).then(|| muted("Read only")))
             .children(toggle)
             .child(div().flex_1())

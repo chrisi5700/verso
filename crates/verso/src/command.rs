@@ -102,6 +102,7 @@ commands! {
         OldCodeBelow "Show old code below",
         OldCodeInPlace "Show old code in place",
         OldCodeUnfolded "Show old code unfolded",
+        ToggleRendered "Show Markdown rendered or as text" "alt-m",
         CompareWithLastCommit "Compare with the last commit",
         CompareWithMain "Compare with the main branch",
     }

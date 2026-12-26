@@ -35,6 +35,7 @@ impl VersoWindow {
         cx: &mut Context<Self>,
     ) {
         self.tab = Tab::Code;
+        self.code_mut().set_rendered(false);
         let selected = self.code().document().map(|document| {
             let buffer = &document.side(self.code().active).buffer;
             buffer.selected_text().to_owned()

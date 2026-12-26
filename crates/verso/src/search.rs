@@ -5,7 +5,7 @@ use crate::language::{Languages, Question};
 use crate::project::ChangedFile;
 use crate::theme::{self, rgb, ui};
 use crate::window::{
-    Files, VersoWindow, count, ellipsis, file_icon, list_row, muted, segment, segments,
+    Files, Place, VersoWindow, count, ellipsis, file_icon, list_row, muted, segment, segments,
 };
 use futures::channel::oneshot;
 use gpui::{
@@ -380,6 +380,10 @@ impl VersoWindow {
     /// Opens a file where the reader left it.
     pub(crate) fn go_to_file(&mut self, path: RepoPath, outside: bool, cx: &mut Context<Self>) {
         self.remember_place();
+        self.show_file(path, outside, cx);
+    }
+
+    fn show_file(&mut self, path: RepoPath, outside: bool, cx: &mut Context<Self>) {
         let file = match outside {
             true => Some(ChangedFile::outside(path)),
             false => self.snapshot.as_ref().and_then(|s| s.file(&path)),
@@ -410,10 +414,11 @@ impl VersoWindow {
         }
     }
 
-    fn place(&self) -> Option<(RepoPath, bool, usize)> {
+    fn place(&self) -> Option<Place> {
         let file = self.file()?;
         let document = self.code().document()?;
         let head = document.after.buffer.selection().head;
+        let head = (!self.code().is_rendered()).then_some(head);
         Some((file.path.clone(), file.outside, head))
     }
 
@@ -431,7 +436,10 @@ impl VersoWindow {
         };
         if let Some((path, outside, at)) = from.pop() {
             to.extend(here);
-            self.open_at(path, outside, at..at, cx);
+            match at {
+                Some(at) => self.open_at(path, outside, at..at, cx),
+                None => self.show_file(path, outside, cx),
+            }
         }
     }
 
