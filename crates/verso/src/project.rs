@@ -256,7 +256,7 @@ impl CommitChanges {
         })
     }
 
-    fn files(repository: &Repository, start: &Oid, end: &Oid) -> Result<Vec<ChangedFile>> {
+    pub fn files(repository: &Repository, start: &Oid, end: &Oid) -> Result<Vec<ChangedFile>> {
         let [before, after] = [start, end].map(|oid| Endpoint::Revision(oid.clone()));
         let changes = repository.diff(&Comparison::new(before, after)?)?;
         let files = changes.files.into_iter().filter_map(|change| {

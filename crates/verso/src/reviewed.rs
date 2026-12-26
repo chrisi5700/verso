@@ -43,7 +43,7 @@ impl Fingerprint {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Stored {
     /// When each mark was made, in seconds since 1970.
     marks: BTreeMap<String, u64>,
@@ -53,7 +53,7 @@ struct Stored {
 
 /// The marks of one repository. All its worktrees share them, so that what was
 /// reviewed in one is not new once it was merged in another.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Reviewed {
     /// `None` keeps them in memory, for tests.
     path: Option<PathBuf>,
