@@ -466,7 +466,7 @@ impl AgentPane {
         if model.is_empty() {
             model = "Model".into();
         } else if !talk.effort.is_empty() {
-            model = format!("{model}, {}", capitalized(&talk.effort).to_lowercase());
+            model = format!("{model}, {}", capitalized(&talk.effort));
         }
         let mode = offer.and_then(|offer| offer.mode(&talk.mode));
         let unchecked = mode.is_some_and(|mode| mode.unchecked);
