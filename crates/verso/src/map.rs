@@ -35,7 +35,7 @@ const DAYS: u32 = 14;
 /// Commits drawn between a branch and what it builds on.
 const MOST_DOTS: usize = 12;
 /// Files listed on a tile.
-const MOST_FILES: usize = 4;
+const MOST_FILES: usize = 3;
 
 const SIDE_WIDTH: f32 = 420.;
 const TOP_HEIGHT: f32 = 40.;
@@ -1203,19 +1203,34 @@ impl MapView {
             Some(None) => "Drop to check it out".into(),
             Some(Some(why)) => why.clone(),
         };
-        let back = match tree.files.is_empty() {
-            true => theme::SELECTED,
-            false => theme::UNCOMMITTED,
+        let (back, mark, mark_colour) = match tree.files.is_empty() {
+            true => (theme::SELECTED, "circle-check", theme::ADDED),
+            false => (theme::UNCOMMITTED, "file-pen", theme::REMOVED),
+        };
+        let (mark, mark_colour) = match (tree.missing || tree.problem.is_some(), &why) {
+            (_, Some(None)) => ("arrow-down-to-line", theme::TEXT),
+            (_, Some(Some(_))) => ("ban", theme::MUTED),
+            (true, None) => ("triangle-alert", theme::CONFLICT),
+            (false, None) => (mark, mark_colour),
         };
         let more = tree.files.len().saturating_sub(MOST_FILES);
-        let files = tree.files.iter().take(MOST_FILES).map(|(_, path)| {
+        let files = tree.files.iter().take(MOST_FILES).map(|(mark, path)| {
             let path = path.to_string();
-            let name = short(&path).to_owned();
             div()
+                .flex()
+                .gap_2()
                 .font_family(theme::code_font())
                 .text_size(ui(12.))
-                .truncate()
-                .child(name)
+                .child(
+                    div()
+                        .w(ui(14.))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .text_color(rgb(mark_color(*mark)))
+                        .child(mark.to_string()),
+                )
+                .child(ellipsis(short(&path).to_owned()))
         });
         let clash = node.is_some_and(|node| matches!(node.merge, Merge::Conflicts(_)));
         let path = tree.path.clone();
@@ -1236,50 +1251,104 @@ impl MapView {
         };
         let tile = div()
             .id(SharedString::from(format!("tree-{}", tree.path.display())))
-            .w(ui(208.))
+            .w(ui(232.))
             .flex_none()
             .h_full()
-            .p_3()
             .flex()
             .flex_col()
-            .rounded(px(5.))
-            .bg(rgb(back))
+            .overflow_hidden()
+            .rounded(px(6.))
+            .bg(rgb(theme::PANEL))
             .border_2()
-            .border_color(rgb(if here { theme::TEXT } else { back }))
+            .border_color(rgb(if here {
+                theme::TEXT
+            } else {
+                theme::CONTROL_LINE
+            }))
             .when(refused, |tile| tile.opacity(0.45))
-            .when(!can, |tile| tile.cursor_pointer())
+            .when(!can, |tile| {
+                tile.cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::HOVERED)))
+            })
             .can_drop(refuse)
             .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(theme::ACCENT)))
             .on_drop(cx.listener(move |this, dragged: &Dragged, _, cx| {
                 this.dragged = None;
                 this.check_out(&dragged.0, &target, cx);
             }))
+            // Its colour says at a glance whether anything is uncommitted.
             .child(
                 div()
+                    .h(ui(30.))
+                    .flex_none()
+                    .px_2()
                     .flex()
-                    .child(ellipsis(tree.name.clone()))
-                    .children(here.then(|| muted("here"))),
+                    .items_center()
+                    .gap_2()
+                    .bg(rgb(back))
+                    .child(icon("folder", 14., theme::TEXT))
+                    .child(ellipsis(tree.name.clone()).font_weight(FontWeight::SEMIBOLD))
+                    .children(here.then(|| {
+                        div()
+                            .flex_none()
+                            .px(ui(6.))
+                            .rounded_full()
+                            .bg(rgb(theme::TEXT))
+                            .text_color(rgb(theme::EDITOR))
+                            .text_size(ui(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("here")
+                    })),
             )
             .child(
                 div()
-                    .font_family(theme::code_font())
-                    .font_weight(FontWeight::BOLD)
-                    .truncate()
-                    .child(match (&tree.branch, &tree.head) {
-                        (Some(branch), _) => branch.clone(),
-                        (None, Some(head)) => format!("Commit {}", &head.as_str()[..8]),
-                        (None, None) => "No commit yet".into(),
-                    }),
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon("git-branch", 14., theme::MUTED))
+                            .child(
+                                ellipsis(match (&tree.branch, &tree.head) {
+                                    (Some(branch), _) => branch.clone(),
+                                    (None, Some(head)) => {
+                                        format!("Commit {}", &head.as_str()[..8])
+                                    }
+                                    (None, None) => "No commit yet".into(),
+                                })
+                                .font_family(theme::code_font()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(icon(mark, 14., mark_colour).mt(ui(3.)))
+                            .child(div().flex_1().min_w_0().child(state)),
+                    )
+                    .children(files)
+                    .children((more > 0).then(|| {
+                        muted(format!("and {more} more"))
+                            .pl(ui(22.))
+                            .text_size(ui(12.))
+                    }))
+                    .child(div().flex_1())
+                    .children(clash.then(|| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_color(rgb(theme::CONFLICT))
+                            .child(icon("triangle-alert", 14., theme::CONFLICT))
+                            .child("Conflicts with its base")
+                    })),
             )
-            .child(div().mt_1().font_weight(FontWeight::SEMIBOLD).child(state))
-            .children(files)
-            .children((more > 0).then(|| muted(format!("and {more} more"))))
-            .child(div().flex_1())
-            .children(clash.then(|| {
-                div()
-                    .text_color(rgb(theme::CONFLICT))
-                    .child("Conflicts with its base")
-            }))
             .on_click(cx.listener(move |_, _, _, cx| {
                 if !can {
                     cx.emit(MapEvent::Go(path.clone(), None));
@@ -1346,12 +1415,20 @@ impl MapView {
         Some(
             div()
                 .id("new-tree")
-                .w(ui(120.))
+                .w(ui(148.))
                 .flex_none()
                 .h_full()
                 .p_3()
-                .rounded(px(5.))
-                .bg(rgb(theme::PANEL))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .rounded(px(6.))
+                .border_2()
+                .border_dashed()
+                .border_color(rgb(theme::CONTROL_LINE))
+                .text_color(rgb(theme::MUTED))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(theme::HOVERED)))
                 .drag_over::<Dragged>(|style, _, _, _| style.bg(rgb(theme::ACCENT)))
@@ -1359,6 +1436,7 @@ impl MapView {
                     this.dragged = None;
                     this.start_tree(&dragged.0, window, cx);
                 }))
+                .child(icon("folder-plus", 28., theme::MUTED))
                 .child("New worktree\u{2026}")
                 .children(note.map(muted))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1553,12 +1631,7 @@ impl MapView {
         tree: &Tree,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let colour = match mark {
-            '+' => theme::ADDED,
-            '!' => theme::CONFLICT,
-            'D' => theme::REMOVED,
-            _ => theme::MUTED,
-        };
+        let colour = mark_color(mark);
         let tick = self.tick(path, tree).map(|on| {
             let path = path.clone();
             Checkbox::new(("tick", index))
@@ -1931,6 +2004,24 @@ impl Edge {
         line(at(go, -bar), at(go, bar), theme::CONFLICT);
         line(at(go, px(0.)), at(end, px(0.)), theme::CONFLICT);
     }
+}
+
+/// The colour of the letter that says what happened to a file.
+fn mark_color(mark: char) -> theme::Color {
+    match mark {
+        '+' => theme::ADDED,
+        '!' => theme::CONFLICT,
+        'D' => theme::REMOVED,
+        _ => theme::MUTED,
+    }
+}
+
+fn icon(name: &str, size: f32, colour: theme::Color) -> gpui::Svg {
+    gpui::svg()
+        .path(format!("icons/{name}.svg"))
+        .flex_none()
+        .size(ui(size))
+        .text_color(rgb(colour))
 }
 
 fn lower(text: &str) -> String {
