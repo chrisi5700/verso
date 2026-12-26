@@ -15,6 +15,13 @@ const GAP: f32 = 12.;
 /// The window is wider than it is high.
 const STRETCH: f32 = 1.15;
 const ROUNDS: usize = 200;
+/// What has this many branches on top of each other is drawn as a column.
+const STACK: usize = 4;
+/// Between two rows of a column, and the least there can be.
+const ROW: f32 = 62.;
+const LEAST_ROW: f32 = 47.;
+/// How far a branch is beside the one it leaves a column from.
+const LANE: f32 = 46.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -43,11 +50,64 @@ struct Rect {
     bottom: f32,
 }
 
+impl Rect {
+    fn shift(&mut self, x: f32, y: f32) {
+        self.left += x;
+        self.right += x;
+        self.top += y;
+        self.bottom += y;
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        let across = self.left < other.right && other.left < self.right;
+        across && self.top < other.bottom && other.top < self.bottom
+    }
+
+    /// Whether a straight line goes through it.
+    fn is_crossed(&self, from: (f32, f32), to: (f32, f32)) -> bool {
+        let (mut enter, mut leave) = (0.0_f32, 1.0_f32);
+        for (start, end, low, high) in [
+            (from.0, to.0, self.left, self.right),
+            (from.1, to.1, self.top, self.bottom),
+        ] {
+            let way = end - start;
+            if way.abs() < 0.001 {
+                if start <= low || start >= high {
+                    return false;
+                }
+                continue;
+            }
+            let (a, b) = ((low - start) / way, (high - start) / way);
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+        enter < leave
+    }
+}
+
 impl Spot {
     /// How far the name is from the middle.
     pub fn label_distance(&self) -> f32 {
         // Room for the frame around what is checked out.
         self.radius + 14.
+    }
+
+    /// Only its name.
+    fn label(&self) -> Rect {
+        let (reach, wide) = (self.label_distance(), self.label_width);
+        let half = LABEL_HEIGHT / 2.;
+        let (left, top) = match self.side {
+            Side::Right => (self.x + reach, self.y - half),
+            Side::Left => (self.x - reach - wide, self.y - half),
+            Side::Below => (self.x - wide / 2., self.y + reach),
+            Side::Above => (self.x - wide / 2., self.y - reach - LABEL_HEIGHT),
+        };
+        Rect {
+            left,
+            top,
+            right: left + wide,
+            bottom: top + LABEL_HEIGHT,
+        }
     }
 
     /// The circle and its name.
@@ -93,33 +153,96 @@ impl Layout {
     /// `labels` are the two lines beside each branch. If there is less room
     /// than it would like, everything moves closer together.
     pub fn new(branches: &Branches, labels: &[(String, String)], room: (f32, f32)) -> Self {
-        let mut layout = Self::spaced(branches, labels, 1., room);
-        for space in [0.85, 0.7, 0.55] {
-            if layout.width <= room.0 && layout.height <= room.1 {
+        // How much too large it is, in the direction in which that is worse.
+        let excess = |layout: &Self| (layout.width / room.0).max(layout.height / room.1);
+        let mut best: Option<Self> = None;
+        // Columns may be as high as the room, or go on beside themselves.
+        let heights = match Family::new(branches).stacks().is_empty() {
+            true => &[1.][..],
+            false => &[1., 0.7, 0.45],
+        };
+        for space in [1., 0.85, 0.7, 0.55] {
+            // Far too many need no attempts with more room.
+            if space > 0.6 && best.as_ref().is_some_and(|best| excess(best) > 2.) {
+                continue;
+            }
+            for &high in heights {
+                let layout = Self::clear(branches, labels, (space, high * room.1), room);
+                let is_better = |best| excess(&layout) < excess(best) - 0.01;
+                if best.as_ref().is_none_or(is_better) {
+                    best = Some(layout);
+                }
+                if best.as_ref().is_some_and(|best| excess(best) <= 1.) {
+                    return best.unwrap_or_default();
+                }
+            }
+        }
+        best.unwrap_or_default()
+    }
+
+    /// Makes columns of more stacks as long as lines go through names.
+    fn clear(
+        branches: &Branches,
+        labels: &[(String, String)],
+        (space, high): (f32, f32),
+        room: (f32, f32),
+    ) -> Self {
+        let family = Family::new(branches);
+        let mut columns = family.stacks();
+        let mut best = Self::spaced(branches, labels, &family, &columns, (space, high), room);
+        let mut crossed = best.crossed(&family);
+        for _ in 0..3 {
+            let before = columns.len();
+            for index in crossed.iter().flat_map(|&(line, name)| [line, name]) {
+                let top = family.top[index];
+                if family.size[top] > 1 && family.base[top].is_some() && !columns.contains(&top) {
+                    columns.push(top);
+                }
+            }
+            if columns.len() == before {
                 break;
             }
-            layout = Self::spaced(branches, labels, space, room);
+            let layout = Self::spaced(branches, labels, &family, &columns, (space, high), room);
+            let now = layout.crossed(&family);
+            if now.len() < crossed.len() {
+                (best, crossed) = (layout, now);
+            }
         }
-        layout
+        best
+    }
+
+    /// Where the line below a branch goes through the name of another.
+    fn crossed(&self, family: &Family) -> Vec<(usize, usize)> {
+        let spots = &self.spots;
+        let labels: Vec<_> = spots.iter().map(Spot::label).collect();
+        let lines = family.base.iter().enumerate();
+        let lines = lines.filter_map(|(index, base)| Some((index, (*base)?)));
+        let crossed = lines.flat_map(|(index, base)| {
+            let (from, to) = (&spots[base], &spots[index]);
+            let labels = labels.iter().enumerate();
+            let crossed =
+                labels.filter(|(_, name)| name.is_crossed((from.x, from.y), (to.x, to.y)));
+            crossed.map(move |(name, _)| (index, name))
+        });
+        crossed.collect()
     }
 
     fn spaced(
         branches: &Branches,
         labels: &[(String, String)],
-        space: f32,
+        family: &Family,
+        columns: &[usize],
+        (space, high): (f32, f32),
         room: (f32, f32),
     ) -> Self {
         let nodes = &branches.nodes;
-        let mut children = vec![Vec::new(); nodes.len()];
-        for (index, node) in nodes.iter().enumerate() {
-            if let Some(base) = node.base {
-                children[base].push(index);
-            }
-        }
+        let has_columns = |index: usize| columns.iter().any(|&top| family.base[top] == Some(index));
+        let in_column = |index: usize| columns.contains(&family.top[index]);
+        // Those around each branch. Columns are placed after them.
+        let mut children = family.children.clone();
         for children in &mut children {
-            children.sort_by(|&a, &b| nodes[a].name.cmp(&nodes[b].name));
+            children.retain(|&child| !columns.contains(&child));
         }
-        // Everything comes after what it builds on.
         let mut leaves = vec![1.0_f32; nodes.len()];
         for index in (0..nodes.len()).rev() {
             let sum: f32 = children[index].iter().map(|&child| leaves[child]).sum();
@@ -129,8 +252,8 @@ impl Layout {
             let node = &nodes[index];
             let radius = match (node.main, node.default) {
                 (_, true) => 26.,
-                (true, _) => 18. + children[index].len().min(6) as f32,
-                _ => 13. + children[index].len().min(4) as f32,
+                (true, _) => 18. + family.children[index].len().min(6) as f32,
+                _ => 13. + family.children[index].len().min(4) as f32,
             };
             let (name, note) = &labels[index];
             let letters = name.chars().count().min(MOST_LETTERS);
@@ -152,6 +275,8 @@ impl Layout {
             // Around a main branch except where its name is, and away from the
             // base of others.
             let (mut from, spread) = match node.base {
+                // Columns are level with it, so its name is above.
+                None if has_columns(index) => (0.45, 1.5 * PI - 1.35),
                 None => (0.45, TAU - 0.9),
                 Some(_) => {
                     let spread = (0.7 * own.len() as f32).min(PI * 0.9);
@@ -186,21 +311,309 @@ impl Layout {
             };
             groups[group[index]].push(index);
         }
+        // The columns of each group, and the lines to them.
+        let blocks: Vec<_> = groups
+            .iter()
+            .map(|members| {
+                let own = columns.iter().copied();
+                let own = own.filter(|&top| family.base[top] == Some(members[0]));
+                let blocks =
+                    own.map(|top| Block::new(top, branches, family, &spots, (space, high)));
+                Blocks::new(blocks.collect())
+            })
+            .collect();
+        let around: Vec<Vec<usize>> = groups
+            .iter()
+            .map(|members| members.iter().copied().filter(|&m| !in_column(m)).collect())
+            .collect();
         // Names move to where no line is, which changes how much room they need.
         for _ in 0..3 {
-            for index in 0..nodes.len() {
-                let near = children[index].iter().copied().chain(nodes[index].base);
-                spots[index].side = free_side(&spots, index, near);
+            for &index in around.iter().flatten() {
+                if has_columns(index) {
+                    spots[index].side = Side::Above;
+                    continue;
+                }
+                let near = children[index].iter().copied();
+                spots[index].side = free_side(&spots, index, near.chain(nodes[index].base));
             }
-            for members in &groups {
-                separate(&mut spots, members);
+            for (members, blocks) in around.iter().zip(&blocks) {
+                let lines = blocks.lines(&spots[members[0]]);
+                separate(&mut spots, members, &lines);
             }
+        }
+        for ((members, all), blocks) in around.iter().zip(&groups).zip(&blocks) {
+            let lines = blocks.lines(&spots[members[0]]);
+            clear_names(&mut spots, members, members, family, &lines);
+            blocks.place(&mut spots, members, space);
+            // Lines to further columns are not level.
+            clear_names(&mut spots, members, all, family, &lines);
         }
         let (width, height) = arrange(&mut spots, &groups, room);
         Self {
             spots,
             width,
             height,
+        }
+    }
+}
+
+/// What builds on what.
+struct Family {
+    base: Vec<Option<usize>>,
+    /// In the order of their names.
+    children: Vec<Vec<usize>>,
+    /// How many there are with all that builds on it, and how many of them are
+    /// on top of each other.
+    size: Vec<usize>,
+    height: Vec<usize>,
+    /// The branch right on a main one that each belongs to, or itself.
+    top: Vec<usize>,
+}
+
+impl Family {
+    fn new(branches: &Branches) -> Self {
+        let nodes = &branches.nodes;
+        let mut children = vec![Vec::new(); nodes.len()];
+        let mut top: Vec<_> = (0..nodes.len()).collect();
+        // Everything comes after what it builds on.
+        for (index, node) in nodes.iter().enumerate() {
+            if let Some(base) = node.base {
+                children[base].push(index);
+                if nodes[base].base.is_some() {
+                    top[index] = top[base];
+                }
+            }
+        }
+        for children in &mut children {
+            children.sort_by(|&a, &b| nodes[a].name.cmp(&nodes[b].name));
+        }
+        let (mut size, mut height) = (vec![1; nodes.len()], vec![1; nodes.len()]);
+        for index in (0..nodes.len()).rev() {
+            if let Some(base) = nodes[index].base {
+                size[base] += size[index];
+                height[base] = height[base].max(height[index] + 1);
+            }
+        }
+        Self {
+            base: nodes.iter().map(|node| node.base).collect(),
+            children,
+            size,
+            height,
+            top,
+        }
+    }
+
+    /// What is too high to be drawn around its main branch.
+    fn stacks(&self) -> Vec<usize> {
+        let all = 0..self.base.len();
+        let high = |&index: &usize| {
+            let on_main = self.base[index].is_some() && self.top[index] == index;
+            on_main && self.height[index] >= STACK
+        };
+        all.filter(high).collect()
+    }
+}
+
+/// A stack as a column: each branch has a row of its own, below the one it
+/// builds on. What else builds on that one is further out. If there is no room
+/// below, it goes on beside itself in the other direction.
+struct Block {
+    rows: Vec<Row>,
+    height: f32,
+    /// How far names reach back beyond the first one.
+    before: f32,
+}
+
+#[derive(Clone)]
+struct Row {
+    index: usize,
+    /// Seen from the first one, which is at 0.
+    x: f32,
+    y: f32,
+    turn: Turn,
+}
+
+/// Whether the column goes on beside this row, and in which direction it went.
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    No,
+    AtEnd,
+    AtStart,
+}
+
+impl Block {
+    fn new(
+        top: usize,
+        branches: &Branches,
+        family: &Family,
+        spots: &[Spot],
+        (space, high): (f32, f32),
+    ) -> Self {
+        let mut rows: Vec<Row> = Vec::new();
+        let mut last = 0.0_f32;
+        // With where it leaves its base, and how far out it is from there.
+        let mut open = vec![(top, 0., 0., 0.)];
+        while let Some((index, x, from, out)) = open.pop() {
+            let commits = branches.nodes[index].commits.len().min(8) as f32;
+            let row = ((ROW + commits * 5.) * space).max(LEAST_ROW);
+            let y = match rows.is_empty() {
+                true => 0.,
+                // Steep enough to miss the name of its base.
+                false => (last + row).max(from + out * 0.8),
+            };
+            let turn = Turn::No;
+            rows.push(Row { index, x, y, turn });
+            last = y;
+            // The largest is last and goes straight on. So a line passes only
+            // what is further out than itself.
+            let mut children = family.children[index].clone();
+            children.sort_by_key(|&child| family.size[child]);
+            for (place, &child) in children.iter().rev().enumerate() {
+                let out = place as f32 * LANE;
+                open.push((child, x + out, y, out));
+            }
+        }
+        // What leaves it can make the way back longer than the way there. Then
+        // it would get where other columns are.
+        let folded = Self::folded(&rows, family, spots, high);
+        folded.unwrap_or(Self {
+            rows,
+            height: last,
+            before: 0.,
+        })
+    }
+
+    fn folded(rows: &[Row], family: &Family, spots: &[Spot], high: f32) -> Option<Self> {
+        let mut rows = rows.to_vec();
+        let mut most = (high - 150.).max(3. * LEAST_ROW);
+        // Where the current part starts, before and after folding.
+        let (mut start, mut from, mut left, mut down) = (0., 0., 0., true);
+        let (mut right, mut height, mut before) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for place in 0..rows.len() {
+            let next = rows.get(place + 1).map(|next| next.y);
+            let row = &mut rows[place];
+            let (spot, y) = (&spots[row.index], row.y - start);
+            right = right.max(row.x + spot.label_distance() + spot.label_width);
+            // All that follows has to build on this one, and only one directly.
+            let straight = row.x == 0. && family.children[row.index].len() == 1;
+            let turns = straight && next.is_some_and(|next| next - start > most);
+            row.x += left;
+            row.y = if down { from + y } else { from - y };
+            height = height.max(row.y);
+            if let (true, Some(next)) = (turns, next) {
+                row.turn = if down { Turn::AtEnd } else { Turn::AtStart };
+                let half = spot.label_width / 2.;
+                if left == 0. {
+                    before = half;
+                    // The way back must not get beyond the first one.
+                    most = row.y;
+                }
+                (start, from) = (next, row.y);
+                left += right.max(half) + 40.;
+                right = 0.;
+                down = !down;
+            }
+        }
+        let fits = rows.iter().all(|row| row.y >= 0.);
+        fits.then_some(Self {
+            rows,
+            height,
+            before,
+        })
+    }
+}
+
+/// The columns beside one main branch. Each hangs or stands in a corner, so
+/// that a level line leads to it.
+struct Blocks {
+    /// To the right and down, left and down, right and up, left and up.
+    corners: [Vec<Block>; 4],
+}
+
+impl Blocks {
+    const WAYS: [(f32, f32); 4] = [(1., 1.), (-1., 1.), (1., -1.), (-1., -1.)];
+
+    fn new(mut blocks: Vec<Block>) -> Self {
+        blocks.sort_by(|a, b| b.height.total_cmp(&a.height));
+        let mut corners: [Vec<Block>; 4] = Default::default();
+        for block in blocks {
+            let height = |corner: &[Block]| -> f32 {
+                corner.iter().map(|block| block.height + 2. * ROW).sum()
+            };
+            let lowest =
+                (0..4).min_by(|&a, &b| height(&corners[a]).total_cmp(&height(&corners[b])));
+            corners[lowest.unwrap_or(0)].push(block);
+        }
+        for corner in &mut corners {
+            corner.sort_by(|a, b| b.before.total_cmp(&a.before));
+        }
+        Self { corners }
+    }
+
+    /// How far from the middle the first row in a corner is.
+    fn first_row(&self, corner: usize) -> f32 {
+        let other = (corner + 2) % 4;
+        match self.corners[other].is_empty() {
+            true => 0.,
+            false => LEAST_ROW / 2. + 4.,
+        }
+    }
+
+    /// The room that the lines to the columns need.
+    fn lines(&self, main: &Spot) -> Vec<Rect> {
+        let used = (0..4).filter(|&corner| !self.corners[corner].is_empty());
+        let lines = used.map(|corner| {
+            let far = main.x + Self::WAYS[corner].0 * 20. * NEAR;
+            let half = self.first_row(corner) + 6.;
+            Rect {
+                left: main.x.min(far),
+                top: main.y - half,
+                right: main.x.max(far),
+                bottom: main.y + half,
+            }
+        });
+        lines.collect()
+    }
+
+    /// Puts the columns outside of what is around the main branch, which is
+    /// the first of `around`.
+    fn place(&self, spots: &mut [Spot], around: &[usize], space: f32) {
+        let main = spots[around[0]];
+        let rects: Vec<_> = around.iter().map(|&index| spots[index].rect()).collect();
+        for (corner, (across, down)) in Self::WAYS.into_iter().enumerate() {
+            let mut from = self.first_row(corner);
+            let blocks = &self.corners[corner];
+            let height: f32 = blocks.iter().map(|block| block.height + 2. * ROW).sum();
+            let (a, b) = (
+                main.y + down * (from - ROW),
+                main.y + down * (from + height),
+            );
+            let beside = rects
+                .iter()
+                .filter(|rect| rect.bottom > a.min(b) && rect.top < a.max(b));
+            let far = beside.map(|rect| match across > 0. {
+                true => rect.right - main.x,
+                false => main.x - rect.left,
+            });
+            let far = far.fold(0., f32::max) + 30. + 50. * space;
+            for block in blocks {
+                // The lines to those below pass the name at its turn.
+                let spare = if blocks.len() == 1 { 30. } else { 0. };
+                let far = far + (block.before - spare).max(0.);
+                for row in &block.rows {
+                    let spot = &mut spots[row.index];
+                    spot.x = main.x + across * (far + row.x);
+                    spot.y = main.y + down * (from + row.y);
+                    spot.side = match (row.turn, down > 0.) {
+                        (Turn::No, _) if across > 0. => Side::Right,
+                        (Turn::No, _) => Side::Left,
+                        (Turn::AtEnd, true) | (Turn::AtStart, false) => Side::Below,
+                        _ => Side::Above,
+                    };
+                }
+                // The name at a turn is below it.
+                from += block.height + if block.before > 0. { 2. * ROW } else { ROW };
+            }
         }
     }
 }
@@ -232,34 +645,116 @@ fn free_side(spots: &[Spot], index: usize, near: impl Iterator<Item = usize>) ->
     best.0
 }
 
-/// Moves branches apart that cover each other. The first one stays.
-fn separate(spots: &mut [Spot], members: &[usize]) {
+/// Moves branches apart that cover each other, and out of the way of `lines`.
+/// The first one stays.
+fn separate(spots: &mut [Spot], members: &[usize], lines: &[Rect]) {
+    let mut rects: Vec<_> = members.iter().map(|&index| spots[index].rect()).collect();
     for _ in 0..ROUNDS {
         let mut moved = false;
-        for (place, &a) in members.iter().enumerate() {
-            for &b in &members[place + 1..] {
-                let (one, two) = (spots[a].rect(), spots[b].rect());
+        for line in lines {
+            for rect in &mut rects[1..] {
+                if rect.overlaps(line) {
+                    moved = true;
+                    let by = match rect.top + rect.bottom < line.top + line.bottom {
+                        true => line.top - rect.bottom - 1.,
+                        false => line.bottom - rect.top + 1.,
+                    };
+                    rect.shift(0., by);
+                }
+            }
+        }
+        for a in 0..rects.len() {
+            for b in a + 1..rects.len() {
+                let (one, two) = (rects[a], rects[b]);
                 let across = one.right.min(two.right) - one.left.max(two.left) + GAP;
                 let down = one.bottom.min(two.bottom) - one.top.max(two.top) + GAP;
                 if across <= 0. || down <= 0. {
                     continue;
                 }
                 moved = true;
-                let share = if place == 0 { 0. } else { 0.5 };
+                let share = if a == 0 { 0. } else { 0.5 };
                 let sign = |a: f32, b: f32| if a <= b { 1. } else { -1. };
-                if across < down {
-                    let by = across * sign(one.left + one.right, two.left + two.right);
-                    spots[a].x -= by * share;
-                    spots[b].x += by * (1. - share);
+                let (x, y) = if across < down {
+                    let sign = sign(one.left + one.right, two.left + two.right);
+                    (across * sign, 0.)
                 } else {
-                    let by = down * sign(one.top + one.bottom, two.top + two.bottom);
-                    spots[a].y -= by * share;
-                    spots[b].y += by * (1. - share);
-                }
+                    (0., down * sign(one.top + one.bottom, two.top + two.bottom))
+                };
+                rects[a].shift(-x * share, -y * share);
+                rects[b].shift(x * (1. - share), y * (1. - share));
             }
         }
         if !moved {
-            return;
+            break;
+        }
+    }
+    for (&index, now) in members.iter().zip(&rects) {
+        let before = spots[index].rect();
+        spots[index].x += now.left - before.left;
+        spots[index].y += now.top - before.top;
+    }
+}
+
+/// Finds other places for branches whose name or line is in the way of another,
+/// if nothing builds on them. `members` can move, and `lines` stay free.
+fn clear_names(
+    spots: &mut [Spot],
+    members: &[usize],
+    all: &[usize],
+    family: &Family,
+    lines: &[Rect],
+) {
+    let ends = |spots: &[Spot], index: usize| {
+        let base = family.base[index]?;
+        let (from, to) = (&spots[base], &spots[index]);
+        Some(((from.x, from.y), (to.x, to.y)))
+    };
+    let is_clear = |spots: &[Spot], index: usize| {
+        let (name, own) = (spots[index].label(), ends(spots, index));
+        members
+            .iter()
+            .filter(|&&other| other != index)
+            .all(|&other| {
+                let line = ends(spots, other);
+                let through = line.is_some_and(|(from, to)| name.is_crossed(from, to));
+                let other = spots[other].label();
+                !through && !own.is_some_and(|(from, to)| other.is_crossed(from, to))
+            })
+    };
+    for &index in members {
+        let Some(base) = family.base[index] else {
+            continue;
+        };
+        if family.size[index] > 1 || is_clear(spots, index) {
+            continue;
+        }
+        let (before, middle) = (spots[index], spots[base]);
+        let sides = [Side::Right, Side::Left, Side::Below, Side::Above];
+        let turns = [0., 0.15, -0.15, 0.3, -0.3, 0.5, -0.5];
+        let places = (0..24).flat_map(|step| {
+            let far = 1. + step as f32 * 0.1;
+            turns.into_iter().flat_map(move |turn| {
+                let (sin, cos) = f32::sin_cos(turn);
+                sides.map(|side| (far * cos, far * sin, side))
+            })
+        });
+        let (across, down) = (before.x - middle.x, before.y - middle.y);
+        let mut fits = false;
+        for (cos, sin, side) in places {
+            spots[index].x = middle.x + across * cos - down * sin;
+            spots[index].y = middle.y + across * sin + down * cos;
+            spots[index].side = side;
+            let rect = spots[index].rect();
+            let mut others = all.iter().filter(|&&other| other != index);
+            fits = !others.any(|&other| rect.overlaps(&spots[other].rect()))
+                && !lines.iter().any(|line| rect.overlaps(line))
+                && is_clear(spots, index);
+            if fits {
+                break;
+            }
+        }
+        if !fits {
+            spots[index] = before;
         }
     }
 }
@@ -359,15 +854,77 @@ mod tests {
         let layout = Layout::new(&map, &labels, (1000., 600.));
         assert_eq!(layout, Layout::new(&map, &labels, (1000., 600.)));
         let rects: Vec<_> = layout.spots.iter().map(Spot::rect).collect();
-        let mut covered = 0;
-        for (index, a) in rects.iter().enumerate() {
+        for a in &rects {
             assert!(a.left >= -1. && a.right <= layout.width + 1.);
             assert!(a.top >= -1. && a.bottom <= layout.height + 1.);
-            for b in &rects[index + 1..] {
-                let apart = a.right <= b.left || b.right <= a.left;
-                covered += usize::from(!(apart || a.bottom <= b.top || b.bottom <= a.top));
+        }
+        assert_eq!(covered(&layout), 0);
+    }
+
+    fn covered(layout: &Layout) -> usize {
+        let rects: Vec<_> = layout.spots.iter().map(Spot::rect).collect();
+        let pairs = rects.iter().enumerate();
+        let covered = pairs.map(|(index, a)| {
+            let others = rects[index + 1..].iter();
+            others.filter(|b| a.overlaps(b)).count()
+        });
+        covered.sum()
+    }
+
+    #[test]
+    fn no_line_goes_through_a_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = Repository::discover(&sample(directory.path())).unwrap();
+        let start = Branches::read(&repository, 14, &Known::default(), &[]).unwrap();
+        // How many are in each stack, how many leave each from its middle, and
+        // how many are alone.
+        for (stacks, beside, alone) in [
+            (&[15][..], 0, 5),
+            (&[15], 3, 8),
+            (&[12, 6], 1, 10),
+            (&[8, 7, 6, 5, 4], 2, 6),
+            (&[3, 3, 2], 1, 6),
+        ] {
+            let mut map = start.clone();
+            let add = |map: &mut Branches, name: String, base: usize| {
+                let mut node = start.nodes[3].clone();
+                node.name = name;
+                node.base = Some(base);
+                map.nodes.push(node);
+                map.nodes.len() - 1
+            };
+            for (stack, &count) in stacks.iter().enumerate() {
+                let mut base = 0;
+                for index in 0..count {
+                    base = add(&mut map, format!("{stack}{index}-a-rather-long-name"), base);
+                    if index == count / 2 {
+                        for side in 0..beside {
+                            let side = add(&mut map, format!("{stack}-beside-{side}"), base);
+                            add(&mut map, format!("{stack}-more-{side}"), side);
+                        }
+                    }
+                }
+            }
+            for index in 0..alone {
+                add(&mut map, format!("fix/alone-{index}"), 0);
+            }
+            let labels = map.nodes.iter().map(|n| (n.name.clone(), "4 days".into()));
+            let labels: Vec<_> = labels.collect();
+            for room in [(1200., 800.), (1000., 590.)] {
+                let layout = Layout::new(&map, &labels, room);
+                let crossed = layout.crossed(&Family::new(&map));
+                assert_eq!(covered(&layout), 0, "{stacks:?}");
+                // So many stacks leave hardly any room between them.
+                let most = usize::from(stacks.len() > 4);
+                assert!(crossed.len() <= most, "{stacks:?} {crossed:?}");
+                if stacks.len() == 1 && beside == 0 {
+                    let size = (layout.width, layout.height);
+                    assert!(
+                        size.0 <= room.0 * 1.05 && size.1 <= room.1 * 1.05,
+                        "{size:?}"
+                    );
+                }
             }
         }
-        assert_eq!(covered, 0);
     }
 }
