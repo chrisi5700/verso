@@ -56,6 +56,41 @@ pub struct Model {
     pub price: Option<(f64, f64)>,
 }
 
+/// What a model answered, and what that cost in dollars.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answer<T> {
+    pub value: T,
+    pub cost: f64,
+}
+
+/// Something to write. The answer is JSON of the given form.
+#[derive(Clone, Debug)]
+pub struct Task {
+    /// What to do, which is the same every time.
+    pub instructions: String,
+    /// What to do it with.
+    pub text: String,
+    /// The form of the answer, as a JSON schema.
+    pub form: serde_json::Value,
+}
+
+/// Questions with the same answers to pick from.
+#[derive(Clone, Debug)]
+pub struct Questions {
+    /// What to know for all of them.
+    pub state: String,
+    pub questions: Vec<String>,
+    /// Each with a description.
+    pub options: Vec<(String, String)>,
+}
+
+/// The option that was picked, and how likely it is to be right.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick {
+    pub option: String,
+    pub likely: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum Error {
     #[error("The key is not accepted")]
