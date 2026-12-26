@@ -649,8 +649,19 @@ mod tests {
             settle(cx);
         };
 
+        // With work going on, enter only makes the branch.
+        let start = head(&first);
+        run(crate::Command::NewBranch, cx);
+        cx.simulate_input("other");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        settle(cx);
+        assert_eq!(head(&first), start);
+        assert_eq!(commit_of(&first, "other"), commit_of(&first, "HEAD"));
+
         // Edits come along to a branch made from what is checked out.
         run(crate::Command::NewBranch, cx);
+        map.update(cx, |map, cx| map.choose_go(true, cx));
         cx.simulate_input("feat/new");
         cx.simulate_keystrokes("enter");
         settle(cx);

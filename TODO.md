@@ -26,6 +26,8 @@ Everything below hangs off this, so it comes first.
 - [x] Take "Compare with" out of the toolbar.
 - [x] Horizontal scroll bar for long lines.
 - [x] Vertical scroll bars.
+- [ ] Until the agent has said what it offers, its model and permissions are
+      shown by their raw names, such as `claude-opus-5-6` and `auto`.
 
 ## 3. Settings (US15)
 

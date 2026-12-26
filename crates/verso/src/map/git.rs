@@ -23,8 +23,9 @@ type Outcome = Result<(String, Option<Undo>), String>;
 
 pub(super) struct NewBranch {
     name: Entity<InputState>,
-    /// Whether to check it out in the worktree of this window.
-    go: bool,
+    /// Whether to check it out in the worktree of this window, if the reader
+    /// has chosen.
+    go: Option<bool>,
     _events: Subscription,
 }
 
@@ -514,15 +515,33 @@ impl MapView {
         self.in_use(here).map_or(Ok(false), Err)
     }
 
+    /// What goes on in the worktree of this window, which checking out another
+    /// branch would affect.
+    fn busy_here(&self) -> Option<String> {
+        let trees = self.branches.iter().flat_map(|b| &b.trees);
+        let here = trees.into_iter().find(|tree| tree.path == self.here)?;
+        self.in_use(here)
+    }
+
+    /// Whether a new branch will be checked out here. By default it is only
+    /// where nothing goes on, as many press enter without looking.
+    fn goes(&self, new: &NewBranch) -> bool {
+        new.go.unwrap_or_else(|| self.busy_here().is_none())
+    }
+
+    pub(crate) fn choose_go(&mut self, go: bool, cx: &mut Context<Self>) {
+        if let Sheet::Branch(new) = &mut self.sheet {
+            new.go = Some(go);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn start_branch(&mut self, from: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.select(from, self.part, cx);
         let (name, events) = self.name_field("", Self::make_branch, window, cx);
-        let go = self
-            .node()
-            .is_some_and(|(_, node)| self.can_go(node).is_ok());
         self.sheet = Sheet::Branch(NewBranch {
             name,
-            go,
+            go: None,
             _events: events,
         });
     }
@@ -536,7 +555,7 @@ impl MapView {
             return;
         }
         let commit = node.tip.to_string();
-        let go = if new.go { self.can_go(node).ok() } else { None };
+        let go = self.goes(new).then(|| self.can_go(node).ok()).flatten();
         let (root, here) = (self.repository.root().to_owned(), self.here.clone());
         let trees = self.branches.iter().flat_map(|b| &b.trees);
         let tree = trees.into_iter().find(|tree| tree.path == here);
@@ -552,7 +571,7 @@ impl MapView {
                 verso_worktree::check_out(&here, &target)
                     .map_err(|why| format!("{name} was made but not checked out. {why}"))?;
             }
-            let undo = before.filter(|_| go == Some(false));
+            let undo = before.filter(|_| go.is_some());
             let undo = undo.map(|before| Undo::CheckOut(here, Target::Branch(before)));
             let text = match go {
                 Some(_) => format!("You are on {name} now."),
@@ -920,13 +939,10 @@ impl MapView {
     }
 
     pub(super) fn branch_sheet(&self, node: &Node, new: &NewBranch, cx: &mut Context<Self>) -> Div {
+        let goes = self.goes(new);
         let choice = |label: String, go: bool, cx: &mut Context<Self>| {
-            segment(label, new.go == go).on_click(cx.listener(move |this, _, _, cx| {
-                if let Sheet::Branch(new) = &mut this.sheet {
-                    new.go = go;
-                }
-                cx.notify();
-            }))
+            segment(label, goes == go)
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_go(go, cx)))
         };
         let can_go = self.can_go(node);
         let here = self.here.file_name().unwrap_or_default().to_string_lossy();
@@ -944,10 +960,19 @@ impl MapView {
             .map_or(0, |tree| tree.files.len());
         let note = match &can_go {
             Err(why) => format!("It cannot be checked out in {here}: {}.", lower(why)),
-            Ok(true) if new.go && files > 0 => {
-                format!("{} come along.", capital(&uncommitted(files)))
-            }
-            Ok(_) => String::new(),
+            Ok(_) if !goes => match self.busy_here() {
+                Some(why) => format!("{here} stays as it is: {}.", lower(&why)),
+                None => String::new(),
+            },
+            Ok(_) => match self.occupied.get(&self.here) {
+                Some(&"Agent working") => {
+                    "An agent is working here. What it commits from now on goes to the new branch."
+                        .to_owned()
+                }
+                Some(_) => "Unsaved edits come along.".to_owned(),
+                None if files > 0 => format!("{} come along.", capital(&uncommitted(files))),
+                None => String::new(),
+            },
         };
         let ready = !new.name.read(cx).value().trim().is_empty();
         div()
