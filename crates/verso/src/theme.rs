@@ -53,6 +53,7 @@ colors! {
     REMOVED "removed" 0xf5a777 0xb3541e,
     PARTIAL "partial" 0xe0b050 0x9a6b00,
     ACCENT "accent" 0x5b9bf0 0x2f6fd0,
+    AGENT "agent" 0xa78bfa 0x6d4fc9,
     BAR_ADDED "bar-added" 0x4fb39a 0x3aa588,
     BAR_REMOVED "bar-removed" 0xf08a4b 0xe07a35,
     KEYWORD "keyword" 0xc99be8 0x8a3fb5,

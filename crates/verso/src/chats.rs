@@ -18,9 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use verso_agent::{Chat, Conversation};
 
-pub(crate) const CLAUDE_ICON: &str = "icons/claude.svg";
+const AGENT_ICON: &str = "icons/sparkles.svg";
 const SIDE_ICON: &str = "icons/git-fork.svg";
-const CLAUDE_COLOUR: u32 = 0xd97757;
 
 pub(crate) struct Chats {
     /// Never empty.
@@ -457,11 +456,11 @@ impl VersoWindow {
             });
             let side = pane.talk.side.is_some();
             let icon = svg()
-                .path(if side { SIDE_ICON } else { CLAUDE_ICON })
+                .path(if side { SIDE_ICON } else { AGENT_ICON })
                 .flex_none()
                 .size(ui(14.))
                 .mr(ui(6.))
-                .text_color(gpui::rgb(CLAUDE_COLOUR));
+                .text_color(rgb(theme::AGENT));
             let can_close = self.chats.len() > 1 || !pane.talk.is_blank();
             let close = can_close.then(|| {
                 close_button("\u{d7}").on_click(cx.listener(

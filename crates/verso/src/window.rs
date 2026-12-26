@@ -941,7 +941,7 @@ impl VersoWindow {
                 segments()
                     .child(button("code", Command::LayoutCode, cx))
                     .child(button("columns-2", Command::LayoutBoth, cx))
-                    .child(button("claude", Command::LayoutAgent, cx)),
+                    .child(button("sparkles", Command::LayoutAgent, cx)),
             )
     }
 
