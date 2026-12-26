@@ -38,9 +38,11 @@ unicode-width.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
+oo7 = { version = "0.7", default-features = false, features = ["async-std", "native_crypto"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gpui_platform = { version = "0.3", features = ["font-kit"] }
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
 
 [dev-dependencies]
 gpui = { version = "0.3", features = ["test-support"] }

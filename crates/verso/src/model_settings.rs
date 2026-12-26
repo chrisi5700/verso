@@ -1,6 +1,7 @@
 //! The part of the settings page about models that are called over the network:
 //! the key, the models, and which projects' code they may see.
 
+use crate::keyring;
 use crate::settings::{self, SendCode};
 use crate::settings_page::{heading, setting};
 use crate::theme::{self, rgb, ui};
@@ -13,8 +14,6 @@ use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, Sel
 use toml_edit::{Array, Value};
 use verso_model::{Account, Error, Key, Model, OpenRouter, Work};
 
-/// The name of the key in the keyring of the system.
-const KEYRING: &str = "https://openrouter.ai/verso";
 /// Used while no key is saved, for systems without a keyring.
 const VARIABLE: &str = "OPENROUTER_API_KEY";
 const KEYS_PAGE: &str = "https://openrouter.ai/settings/keys";
@@ -233,7 +232,7 @@ impl ModelSettings {
     /// Finds the key and asks OpenRouter about it.
     fn look_up(&mut self, cx: &mut Context<Self>) {
         self.key = KeyState::Waiting;
-        let stored = cx.read_credentials(KEYRING);
+        let stored = cx.background_executor().spawn(keyring::read());
         self.working = cx.spawn(async move |this, cx| {
             let (stored, problem) = match stored.await {
                 Ok(stored) => (stored, None),
@@ -242,7 +241,7 @@ impl ModelSettings {
                     Some(format!("The keyring could not be read: {error}")),
                 ),
             };
-            let stored = stored.and_then(|(_, key)| Key::new(&String::from_utf8(key).ok()?));
+            let stored = stored.and_then(|key| Key::new(&key));
             let saved = stored.is_some();
             let state = match stored.or_else(key_from_environment) {
                 None => KeyState::Missing,
@@ -289,13 +288,8 @@ impl ModelSettings {
             let problem = match refused {
                 Some(refused) => Some(refused),
                 None => {
-                    let secret = key.reveal().as_bytes();
-                    let write = cx.update(|_, cx| cx.write_credentials(KEYRING, "key", secret));
-                    let Ok(write) = write else {
-                        // The window has closed.
-                        return;
-                    };
-                    let written = write.await;
+                    let write = async move { keyring::write(key.reveal()).await };
+                    let written = cx.background_executor().spawn(write).await;
                     written.err().map(|error| {
                         format!(
                             "The keyring of this system did not take the key: {error}. \
@@ -325,7 +319,7 @@ impl ModelSettings {
     }
 
     fn remove(&mut self, cx: &mut Context<Self>) {
-        let removed = cx.delete_credentials(KEYRING);
+        let removed = cx.background_executor().spawn(keyring::delete());
         self.working = cx.spawn(async move |this, cx| {
             let removed = removed.await;
             // Fails only if the page has closed.

@@ -9,6 +9,7 @@ mod document;
 mod edit;
 mod find;
 mod images;
+mod keyring;
 mod language;
 mod markdown;
 mod math;
