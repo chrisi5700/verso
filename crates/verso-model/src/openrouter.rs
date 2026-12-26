@@ -2,17 +2,22 @@
 
 use crate::{Account, Answer, Error, Key, Model, Pick, Questions, Task, Work};
 use serde_json::{Map, Value, json};
+use std::io::ErrorKind;
 use std::time::Duration;
+use ureq::config::IpFamily;
+use ureq::{Agent, Timeout};
 
 const ADDRESS: &str = "https://openrouter.ai/api/v1";
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// Models need longer.
 const PATIENCE: Duration = Duration::from_secs(90);
+const CONNECT: Duration = Duration::from_secs(5);
 
 /// Its functions wait for the network, so they belong on another thread.
 pub struct OpenRouter {
     address: String,
-    agent: ureq::Agent,
+    /// Tried in turn until one gets a connection.
+    agents: [Agent; 2],
 }
 
 impl Default for OpenRouter {
@@ -27,36 +32,53 @@ impl OpenRouter {
     pub const DECIDES: &str = "~typesafe/jev-latest";
 
     fn at(address: &str) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(TIMEOUT))
-            .http_status_as_error(false)
-            .build();
+        // Many networks offer IPv6 without it working, and then nothing is
+        // heard until the time is up.
+        let agents = [IpFamily::Ipv4Only, IpFamily::Any].map(|family| {
+            let config = Agent::config_builder()
+                .timeout_global(Some(TIMEOUT))
+                .timeout_connect(Some(CONNECT))
+                .ip_family(family)
+                .http_status_as_error(false);
+            config.build().into()
+        });
         Self {
             address: address.to_owned(),
-            agent: config.into(),
+            agents,
         }
+    }
+
+    /// Sends a request. It is sent again only if it cannot have arrived.
+    fn send<T>(&self, send: impl Fn(&Agent) -> Result<T, ureq::Error>) -> Result<T, Error> {
+        let [first, second] = &self.agents;
+        let sent = match send(first) {
+            Err(error) if is_unconnected(&error) => send(second),
+            sent => sent,
+        };
+        sent.map_err(|error| Error::Failed(error.to_string()))
     }
 
     fn get(&self, path: &str, key: Option<&Key>) -> Result<Value, Error> {
-        let failed = |error: ureq::Error| Error::Failed(error.to_string());
-        let mut request = self.agent.get(format!("{}{path}", self.address));
-        if let Some(key) = key {
-            request = request.header("Authorization", format!("Bearer {}", key.reveal()));
-        }
-        read(request.call().map_err(failed)?)
+        read(self.send(|agent| {
+            let mut request = agent.get(format!("{}{path}", self.address));
+            if let Some(key) = key {
+                request = request.header("Authorization", format!("Bearer {}", key.reveal()));
+            }
+            request.call()
+        })?)
     }
 
     fn post(&self, path: &str, key: &Key, body: &Value) -> Result<Value, Error> {
-        let request = self
-            .agent
-            .post(format!("{}{path}", self.address))
-            .header("Authorization", format!("Bearer {}", key.reveal()))
-            .header("Content-Type", "application/json")
-            .config()
-            .timeout_global(Some(PATIENCE))
-            .build();
-        let response = request.send(body.to_string());
-        read(response.map_err(|error| Error::Failed(error.to_string()))?)
+        read(self.send(|agent| {
+            let request = agent
+                .post(format!("{}{path}", self.address))
+                .header("Authorization", format!("Bearer {}", key.reveal()))
+                .header("Content-Type", "application/json")
+                .config()
+                .timeout_global(Some(PATIENCE))
+                .build();
+            request.send(body.to_string())
+        })?)
     }
 
     /// Has a model write something, and returns it as JSON.
@@ -196,6 +218,21 @@ fn model(data: &Value) -> Option<Model> {
     })
 }
 
+/// Whether an error means that there was no connection to send anything over.
+fn is_unconnected(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Timeout(timeout) => matches!(timeout, Timeout::Resolve | Timeout::Connect),
+        ureq::Error::Io(error) => matches!(
+            error.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+        ),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,7 +242,11 @@ mod tests {
 
     /// Answers one request, and returns what was asked.
     fn answer(status: &str, body: &str) -> (OpenRouter, JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        answer_at("127.0.0.1:0", status, body)
+    }
+
+    fn answer_at(address: &str, status: &str, body: &str) -> (OpenRouter, JoinHandle<String>) {
+        let listener = TcpListener::bind(address).unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let length = body.len();
         let reply = format!(
@@ -331,5 +372,16 @@ mod tests {
         let request = sent(request, "/decisions");
         assert_eq!(request["questions"]["q2"]["instructions"], "three");
         assert_eq!(request["questions"]["q0"]["criteria"]["A"], "about a");
+    }
+
+    #[test]
+    fn a_service_with_only_ipv6_is_reached_too() {
+        // Some computers have no IPv6 at all.
+        if TcpListener::bind("[::1]:0").is_err() {
+            return;
+        }
+        let (service, asked) = answer_at("[::1]:0", "200 OK", "{}");
+        assert_eq!(service.get("/key", None).unwrap(), json!({}));
+        asked.join().unwrap();
     }
 }
