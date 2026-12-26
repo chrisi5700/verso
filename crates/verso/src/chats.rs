@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use verso_agent::{Chat, Conversation};
 
-const AGENT_ICON: &str = "icons/sparkles.svg";
+/// The mark of the agent's maker. Every chat is with Claude for now.
+pub(crate) const CLAUDE_ICON: &str = "icons/claude.svg";
 const SIDE_ICON: &str = "icons/git-fork.svg";
 
 pub(crate) struct Chats {
@@ -489,7 +490,7 @@ impl VersoWindow {
             });
             let side = pane.talk.side.is_some();
             let icon = svg()
-                .path(if side { SIDE_ICON } else { AGENT_ICON })
+                .path(if side { SIDE_ICON } else { CLAUDE_ICON })
                 .flex_none()
                 .size(ui(14.))
                 .mr(ui(6.))

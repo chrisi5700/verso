@@ -41,7 +41,8 @@ pub use window::VersoWindow;
 pub use workspaces::Workspaces;
 
 use gpui::{
-    App, AppContext, AssetSource, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext, AssetSource, Bounds, SharedString, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
 };
 use gpui_kit_assets::AllAssets;
 use std::borrow::Cow;
@@ -80,7 +81,23 @@ pub fn run(repository: Repository) {
 
 /// The icons.
 pub fn assets() -> impl AssetSource {
-    AllAssets
+    Assets
+}
+
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == chats::CLAUDE_ICON {
+            let icon = include_bytes!("../assets/icons/claude.svg");
+            return Ok(Some(Cow::Borrowed(icon)));
+        }
+        AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        AllAssets.list(path)
+    }
 }
 
 /// Sets up fonts and reads the settings, or uses the default ones if there is
