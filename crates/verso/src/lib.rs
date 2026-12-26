@@ -1,6 +1,7 @@
 //! The Verso application window.
 
 mod agent;
+mod by_purpose;
 mod chats;
 mod choices;
 mod code;
@@ -16,6 +17,7 @@ mod math;
 mod model_settings;
 mod palette;
 mod project;
+mod purpose;
 mod rendered;
 mod reviewed;
 mod search;

@@ -120,6 +120,21 @@ fn key_from_environment() -> Option<Key> {
     Key::new(&key)
 }
 
+/// The key to use, from the keyring or the environment.
+pub(crate) async fn find_key() -> Result<Option<Key>, String> {
+    let stored = keyring::read().await;
+    let found = stored.as_ref().ok().cloned().flatten();
+    match found
+        .and_then(|key| Key::new(&key))
+        .or_else(key_from_environment)
+    {
+        Some(key) => Ok(Some(key)),
+        None => stored
+            .map(|_| None)
+            .map_err(|error| format!("The keyring could not be read: {error}")),
+    }
+}
+
 impl ModelSettings {
     pub fn new(root: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let field = cx.new(|cx| {
@@ -458,9 +473,9 @@ impl Render for ModelSettings {
                 .text_color(rgb(theme::REMOVED))
                 .child(text)
         };
-        let note = "Nothing uses these yet. Features to come, such as sorting changes by purpose, \
-                    will call models through OpenRouter. The agent has its own connection, which \
-                    nothing here affects.";
+        let note = "Used to sort changes by purpose, and only when you ask for it. That sends the \
+                    changes, and what was said in the open chats, to models through OpenRouter. \
+                    The agent has its own connection, which nothing here affects.";
         div()
             .child(heading("Models"))
             .child(
@@ -476,11 +491,11 @@ impl Render for ModelSettings {
             .child(setting("Send code to models", self.send_code_row(cx)))
             .child(setting(
                 "Model that writes",
-                select(&self.writes, "Answers and summaries"),
+                select(&self.writes, "Text, such as names for purposes"),
             ))
             .child(setting(
                 "Model that decides",
-                select(&self.decides, "Quick choices, such as what matters most"),
+                select(&self.decides, "Quick choices, such as what a change is for"),
             ))
             .children(self.no_models.clone().map(problem))
     }
@@ -555,7 +570,10 @@ mod tests {
         let lists = (vec![model("x/y", None)], vec![model("d/e", None)]);
         page.update_in(cx, |page, window, cx| page.offer(Ok(lists), window, cx));
         settle(cx);
-        let at = cx.debug_bounds("Answers and summaries").unwrap().center();
+        let at = cx
+            .debug_bounds("Text, such as names for purposes")
+            .unwrap()
+            .center();
         cx.simulate_click(at, gpui::Modifiers::default());
         settle(cx);
         cx.simulate_input("x/");

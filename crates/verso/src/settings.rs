@@ -112,7 +112,11 @@ pub const OLD_CODE: [(&str, Mode); 3] = [
     ("in-place", Mode::InPlace),
     ("unfolded", Mode::Unfolded),
 ];
-pub const CHANGES: [(&str, Files); 2] = [("list", Files::List), ("tree", Files::Tree)];
+pub const CHANGES: [(&str, Files); 3] = [
+    ("list", Files::List),
+    ("tree", Files::Tree),
+    ("purpose", Files::Purpose),
+];
 
 impl Settings {
     /// Reads the file, keeping what `last` says wherever it cannot be used.

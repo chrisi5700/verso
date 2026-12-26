@@ -97,9 +97,10 @@ OpenRouter. Everything must also work without a model.
 
 - [x] Settings: the key (kept in the system's keyring), one model that writes
       and one that decides, and which projects' code may be sent.
-- [ ] The calls themselves: write text, and decide between given answers.
-- [ ] Show what they cost.
-- [ ] Changes by purpose: one model proposes categories from the open chats,
+- [x] The calls themselves: write text, and decide between given answers.
+- [x] Show what sorting the changes cost.
+- [ ] Show what all calls cost together.
+- [x] Changes by purpose: one model proposes categories from the open chats,
       the other sorts the changes into them (US01).
 - [ ] Rank changes by relevance and role (US01).
 

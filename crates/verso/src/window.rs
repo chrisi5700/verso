@@ -1,6 +1,7 @@
 //! The window: its state, its frame and the panels around the code.
 
 use crate::agent::AgentPane;
+use crate::by_purpose::ByPurpose;
 use crate::chats::Chats;
 use crate::choices::Panel;
 use crate::code::{CodePane, Pane, check_mark};
@@ -63,10 +64,18 @@ pub enum Files {
     List,
     /// Changed files in their folders.
     Tree,
+    /// Changes in groups that serve the same purpose.
+    Purpose,
     /// Every file in the repository, in folders.
     All,
     /// Results of a search instead of files.
     Search,
+}
+
+impl Files {
+    fn shows_changes(self) -> bool {
+        matches!(self, Self::List | Self::Tree | Self::Purpose)
+    }
 }
 
 /// Which halves of the window are visible.
@@ -121,6 +130,7 @@ pub struct VersoWindow {
     /// What decides how much room the tabs have.
     pub(crate) room: Room,
     pub(crate) reviewed: Reviewed,
+    pub(crate) by_purpose: ByPurpose,
     reviews: Option<PathBuf>,
     /// How changes were last shown: as a list or a tree.
     changes_panel: Files,
@@ -154,7 +164,9 @@ impl VersoWindow {
         let servers = settings.servers.clone();
         // Tests keep neither settings nor marks.
         let reviews = settings::path(cx).and(dirs::data_local_dir());
-        let reviews = reviews.map(|directory| directory.join("verso").join("reviewed"));
+        let kept = reviews.map(|directory| directory.join("verso"));
+        let reviews = kept.as_ref().map(|directory| directory.join("reviewed"));
+        let purposes = kept.map(|directory| directory.join("purposes"));
         let chats = Chats::open(&root, window, cx);
         let mut this = Self {
             chats,
@@ -167,6 +179,7 @@ impl VersoWindow {
             places_behind: Vec::new(),
             places_ahead: Vec::new(),
             reviewed: Reviewed::open(reviews.as_deref(), &root),
+            by_purpose: ByPurpose::open(purposes.as_deref(), &root),
             reviews,
             servers,
             repository: Arc::new(repository),
@@ -220,10 +233,11 @@ impl VersoWindow {
         }
         if self.changes_panel != settings.changes {
             self.changes_panel = settings.changes;
-            if matches!(self.panel, Files::List | Files::Tree) {
+            if self.panel.shows_changes() {
                 self.panel = settings.changes;
             }
             self.arrange();
+            self.follow_changes(cx);
         }
         if self.servers != settings.servers {
             let root = self.repository.root().to_owned();
@@ -333,6 +347,7 @@ impl VersoWindow {
         let start = snapshot.files.first().filter(|_| first).cloned();
         self.snapshot = Some(snapshot);
         self.arrange();
+        self.follow_changes(cx);
         self.update_tabs(moved, cx);
         if let Some(file) = start {
             let layout = self.layout;
@@ -353,6 +368,7 @@ impl VersoWindow {
         self.panel = panel;
         self.sidebar = true;
         self.arrange();
+        self.follow_changes(cx);
         cx.notify();
     }
 
@@ -377,7 +393,7 @@ impl VersoWindow {
             (Some(snapshot), Files::All) => snapshot
                 .full_tree
                 .rows(&|folder| self.opened.contains(folder)),
-            (None, _) | (_, Files::List | Files::Search) => Vec::new(),
+            (None, _) | (_, Files::List | Files::Purpose | Files::Search) => Vec::new(),
         };
         self.tree = Rc::new(rows);
     }
@@ -477,6 +493,9 @@ impl VersoWindow {
                 Tab::Settings => true,
             },
             Command::OpenSettingsFile => settings::path(cx).is_some(),
+            Command::SortChanges | Command::ProposePurposes => {
+                self.snapshot.as_ref().is_some_and(|s| !s.files.is_empty())
+            }
             Command::OpenFolder
             | Command::OpenSettings
             | Command::Quit
@@ -486,6 +505,7 @@ impl VersoWindow {
             | Command::ToggleSidebar
             | Command::ChangesAsList
             | Command::ChangesAsTree
+            | Command::ChangesByPurpose
             | Command::ShowGitStatus
             | Command::WriteToAgent
             | Command::ChooseModel
@@ -507,6 +527,7 @@ impl VersoWindow {
             Command::LayoutAgent => self.layout == Layout::Agent,
             Command::ChangesAsList => self.changes_panel == Files::List,
             Command::ChangesAsTree => self.changes_panel == Files::Tree,
+            Command::ChangesByPurpose => self.changes_panel == Files::Purpose,
             Command::OldCodeBelow => self.code().mode() == Mode::Below,
             Command::OldCodeInPlace => self.code().mode() == Mode::InPlace,
             Command::OldCodeUnfolded => self.code().mode() == Mode::Unfolded,
@@ -613,6 +634,12 @@ impl VersoWindow {
                 settings::set(None, "changes", Some("tree".into()), cx);
                 self.show_files(Files::Tree, cx);
             }
+            Command::ChangesByPurpose => {
+                settings::set(None, "changes", Some("purpose".into()), cx);
+                self.show_files(Files::Purpose, cx);
+            }
+            Command::SortChanges => self.sort_changes(false, cx),
+            Command::ProposePurposes => self.sort_changes(true, cx),
             Command::ShowGitStatus => self.set_tab(Tab::Status, cx),
             Command::LayoutCode => self.set_layout(Layout::Code, cx),
             Command::LayoutBoth => self.set_layout(Layout::Both, cx),
@@ -947,7 +974,7 @@ impl VersoWindow {
 
     /// The strip of icons that chooses what the panel beside it shows.
     fn icon_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let changes = matches!(self.panel, Files::List | Files::Tree);
+        let changes = self.panel.shows_changes();
         let icon = |path: &'static str, command: Command, on: bool, cx: &mut Context<Self>| {
             let on = on && self.sidebar;
             let colour = if on { theme::TEXT } else { theme::LINE_NUMBER };
@@ -1110,15 +1137,16 @@ impl VersoWindow {
         let title = match self.panel {
             Files::All => "Files",
             Files::Search => "Search",
-            Files::List | Files::Tree => "Changes",
+            Files::List | Files::Tree | Files::Purpose => "Changes",
         };
         let button = |icon, command, cx: &mut Context<Self>| {
             command_icon(icon, command, self.is_on(command), cx)
         };
-        let views = matches!(self.panel, Files::List | Files::Tree).then(|| {
+        let views = self.panel.shows_changes().then(|| {
             segments()
                 .child(button("list", Command::ChangesAsList, cx))
                 .child(button("list-tree", Command::ChangesAsTree, cx))
+                .child(button("shapes", Command::ChangesByPurpose, cx))
         });
         div()
             .h(ui(34.))
@@ -1140,8 +1168,10 @@ impl VersoWindow {
 
     fn changes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let list = self.panel == Files::List;
-        let files = self.panel != Files::Search;
-        let results = (!files).then(|| self.search_results(cx)).flatten();
+        let purposes = (self.panel == Files::Purpose).then(|| self.purpose_panel(cx));
+        let files = !matches!(self.panel, Files::Search | Files::Purpose);
+        let search = self.panel == Files::Search;
+        let results = search.then(|| self.search_results(cx)).flatten();
         let rows = if list {
             self.files().len()
         } else {
@@ -1162,6 +1192,7 @@ impl VersoWindow {
             .border_color(rgb(theme::BORDER))
             .child(self.panel_header(cx))
             .children(results)
+            .children(purposes)
             .children(files.then(|| {
                 uniform_list(
                     // Each view keeps its own place.
@@ -1181,7 +1212,7 @@ impl VersoWindow {
                 .py_1()
             }))
             .children(
-                files
+                (!search)
                     .then(|| self.code().change_list(&self.reviewed, cx))
                     .flatten(),
             )
