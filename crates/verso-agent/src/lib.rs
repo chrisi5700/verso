@@ -9,13 +9,17 @@ mod claude;
 mod claude_chats;
 mod conversation;
 mod image;
+mod queue;
 mod read_only;
 mod session;
+mod workload;
 
 pub use claude_chats::{Chat, chats, open_chat};
 pub use conversation::{Conversation, Item, Queued, Side, Tool, ToolState, Turn};
 pub use image::{Image, image_names};
+pub use queue::{Entry, Judge, Queue, Step};
 pub use session::{Launch, Session};
+pub use workload::{Load, Workload, workload};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -171,6 +175,8 @@ pub struct Ask {
     /// A way to not be asked again in this session, and what it is called.
     pub always: Option<(String, Value)>,
     input: Value,
+    /// Which step it is about.
+    step: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

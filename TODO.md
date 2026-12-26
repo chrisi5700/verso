@@ -105,6 +105,16 @@ OpenRouter. Everything must also work without a model.
       the other sorts the changes into them (US01).
 - [ ] Rank changes by relevance and role (US01).
 
+## Queue for heavy commands (US12)
+
+- [x] Builds and tests of all agents run one after the other, also across
+      several windows of Verso.
+- [x] Find builds anywhere in a script, and ask the deciding model about what
+      the rules do not know.
+- [x] Say what an agent waits for, and let it run at once.
+- [ ] Release the turn of a server that runs in the background once it is built.
+- [ ] Builds started from a terminal do not take part.
+
 ## 8. Branches, worktrees and pull requests (US16)
 
 - [x] A map of the branches, with the worktrees as tiles below it.

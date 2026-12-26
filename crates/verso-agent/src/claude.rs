@@ -6,7 +6,8 @@
 use crate::image_names;
 use crate::read_only;
 use crate::{
-    Ask, Event, Image, Mode, Model, Notice, Offer, Pick, Picks, Question, Reply, Skill, Tool,
+    Ask, Event, Image, Load, Mode, Model, Notice, Offer, Pick, Picks, Question, Reply, Skill, Tool,
+    workload,
 };
 use base64::prelude::{BASE64_STANDARD, Engine};
 use serde_json::{Value, json};
@@ -15,6 +16,8 @@ use std::path::Path;
 
 /// Longer output is of no use in a conversation.
 const MAX_OUTPUT: usize = 20_000;
+/// How much of its first line is shown if something else matters more.
+const MAX_START: usize = 60;
 const MAX_SUMMARY: usize = 200;
 
 /// Requests that set something have an identifier starting with this.
@@ -74,6 +77,11 @@ const MODES: [Mode; 6] = [
     },
 ];
 
+/// Names the question whether a command may run now.
+const QUEUE: &str = "queue";
+/// In seconds. A command is refused when this is over.
+const LONGEST_WAIT: u32 = 7 * 24 * 60 * 60;
+
 pub fn arguments(resume: Option<&str>, copy: bool) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "--print",
@@ -115,13 +123,102 @@ fn request(id: &str, request: Value) -> Value {
 /// permissions are. Taking tools away instead would change the beginning of
 /// every request, so that nothing of the conversation is found in the cache.
 pub fn hello(guarded: bool) -> Value {
-    let mut hello = json!({ "subtype": "initialize" });
+    let mut hooks = vec![json!({
+        "matcher": "Bash|PowerShell", "hookCallbackIds": [QUEUE], "timeout": LONGEST_WAIT,
+    })];
     if guarded {
-        hello["hooks"] = json!({
-            "PreToolUse": [{ "matcher": null, "hookCallbackIds": ["read-only"] }],
-        });
+        hooks.push(json!({ "matcher": null, "hookCallbackIds": ["read-only"] }));
     }
+    let hello = json!({ "subtype": "initialize", "hooks": { "PreToolUse": hooks } });
     request("hello", hello)
+}
+
+/// The command that is held until it is answered, if this asks about one.
+pub fn command(message: &Value) -> Option<Command> {
+    let request = &message["request"];
+    if message["type"] != "control_request" || request["callback_id"] != QUEUE {
+        return None;
+    }
+    let (step, input) = (&request["input"], &request["input"]["tool_input"]);
+    Some(Command {
+        id: text(&step["tool_use_id"]),
+        command: text(&input["command"]),
+        about: text(&input["description"]),
+        go: json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success", "request_id": message["request_id"], "response": {},
+            },
+        }),
+    })
+}
+
+/// A command the agent wants to run.
+pub struct Command {
+    pub id: String,
+    pub command: String,
+    pub about: String,
+    /// Lets it run once this is sent.
+    pub go: Value,
+}
+
+impl Command {
+    /// The one that a question is about, if the reply allows it.
+    pub fn allowed(ask: &Ask, reply: &Reply) -> Option<Self> {
+        let runs = ["Bash", "PowerShell"].contains(&ask.tool.as_str());
+        let allows = matches!(reply, Reply::Allow | Reply::AllowAlways);
+        (runs && allows && !ask.step.is_empty()).then(|| Self {
+            id: ask.step.clone(),
+            command: text(&ask.input["command"]),
+            about: text(&ask.input["description"]),
+            go: self::reply(ask, reply),
+        })
+    }
+}
+
+/// What became of a command.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// It goes on in the background.
+    GoesOn(String),
+    /// The agent goes on. In the background it may still run.
+    Returned(String),
+    /// Nothing of it runs any more.
+    Ended(String),
+    /// It waits for the reader and does not run yet.
+    Asks(String),
+    /// The agent has nothing in the foreground.
+    Idle,
+}
+
+/// Also tells about the commands of helper agents.
+pub fn progress(message: &Value) -> Vec<Progress> {
+    let step = || text(&message["tool_use_id"]);
+    match message["type"].as_str().unwrap_or_default() {
+        "system" => match message["subtype"].as_str().unwrap_or_default() {
+            "task_started" if message["is_backgrounded"] == true => vec![Progress::GoesOn(step())],
+            "task_notification" => vec![Progress::Ended(step())],
+            _ => Vec::new(),
+        },
+        "user" => {
+            let goes_on = message["tool_use_result"]["backgroundTaskId"].is_string();
+            let results = blocks(message)
+                .iter()
+                .filter(|block| block["type"] == "tool_result");
+            let results = results.map(|block| text(&block["tool_use_id"]));
+            results
+                .map(|id| match goes_on {
+                    true => Progress::GoesOn(id),
+                    false => Progress::Returned(id),
+                })
+                .collect()
+        }
+        "control_request" if message["request"]["subtype"] == "can_use_tool" => {
+            vec![Progress::Asks(text(&message["request"]["tool_use_id"]))]
+        }
+        "result" => vec![Progress::Idle],
+        _ => Vec::new(),
+    }
 }
 
 /// How the notice about another branch begins, up to its name.
@@ -557,7 +654,18 @@ fn summary(input: &Value, root: &Path) -> String {
     ];
     let known = keys.iter().find_map(|key| input[key].as_str());
     let line = known.and_then(|text| text.trim().lines().next());
-    line.unwrap_or_default().chars().take(MAX_SUMMARY).collect()
+    let line = line.unwrap_or_default();
+    // What a long command is about often comes after an edit.
+    let heavy = input["command"].as_str().map(workload);
+    let heavy = heavy.filter(|found| found.load == Load::Heavy && !line.contains(&found.part));
+    let line = match heavy {
+        Some(found) => {
+            let start: String = line.chars().take(MAX_START).collect();
+            format!("{start} \u{2026} {}", found.part)
+        }
+        None => line.to_owned(),
+    };
+    line.chars().take(MAX_SUMMARY).collect()
 }
 
 fn detail(input: &Value) -> String {
@@ -610,6 +718,7 @@ fn ask(message: &Value, root: &Path) -> Option<Ask> {
         always: always(request),
         tool,
         input,
+        step: text(&request["tool_use_id"]),
     })
 }
 
@@ -752,7 +861,9 @@ mod tests {
         assert_eq!(step("Edit", json!({})), (true, false));
         assert_eq!(step("Bash", json!({ "command": "rm a" })), (true, false));
         assert_eq!(step("Bash", json!({ "command": "ls" })), (false, false));
-        assert_eq!(hello(false)["request"]["hooks"], Value::Null);
+        let hooks = |guarded| hello(guarded)["request"]["hooks"]["PreToolUse"].clone();
+        assert_eq!(hooks(false).as_array().unwrap().len(), 1);
+        assert_eq!(hooks(true).as_array().unwrap().len(), 2);
     }
 
     #[test]

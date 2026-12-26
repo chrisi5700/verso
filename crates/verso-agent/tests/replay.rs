@@ -16,7 +16,9 @@ fn start(command: &str) -> (Session, Receiver<Event>) {
         picks: Default::default(),
     };
     // Fails once the test has seen enough.
-    let session = Session::start(launch, move |event| drop(sender.send(event)));
+    let session = Session::start(launch, verso_agent::Queue::default(), move |event| {
+        drop(sender.send(event))
+    });
     (session, events)
 }
 

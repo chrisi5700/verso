@@ -80,6 +80,8 @@ pub struct Settings {
     pub write_model: String,
     pub decide_model: String,
     pub send_code: SendCode,
+    /// Whether heavy commands of agents wait for each other.
+    pub queue: bool,
 }
 
 impl Default for Settings {
@@ -101,6 +103,7 @@ impl Default for Settings {
             write_model: OpenRouter::WRITES.into(),
             decide_model: OpenRouter::DECIDES.into(),
             send_code: SendCode::From(Vec::new()),
+            queue: true,
         }
     }
 }
@@ -120,6 +123,7 @@ pub const CHANGES: [(&str, Files); 3] = [
     ("tree", Files::Tree),
     ("purpose", Files::Purpose),
 ];
+pub const QUEUE: [(&str, bool); 2] = [("on", true), ("off", false)];
 pub const NOTIFY: [(&str, bool); 2] = [("on", true), ("off", false)];
 
 impl Settings {
@@ -226,6 +230,9 @@ impl Settings {
                             }
                             "decide" => {
                                 settings.decide_model = reader.text(&name, item, last.decide_model);
+                            }
+                            "queue" => {
+                                settings.queue = reader.choice(&name, item, &QUEUE, last.queue);
                             }
                             "send-code" => {
                                 // Anything unclear must not send more than before.

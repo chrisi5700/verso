@@ -1,5 +1,6 @@
 //! The conversation with the agent, beside the code.
 
+use crate::builds;
 use crate::choices::Choices;
 use crate::command::Command;
 use crate::images::{self, mark_names};
@@ -22,7 +23,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use verso_agent::{
-    Ask, Conversation, Event, Item, Launch, Question, Queued, Reply, Session, Tool, ToolState, Turn,
+    Ask, Conversation, Entry, Event, Item, Launch, Question, Queued, Reply, Session, Tool,
+    ToolState, Turn,
 };
 
 /// Reports that arrive together are shown together.
@@ -56,6 +58,8 @@ pub(crate) struct AgentPane {
     news: Option<News>,
     /// Whether a notification was shown for them.
     told: bool,
+    /// Whether a command of its agent waits in the queue.
+    waits: bool,
     since: Instant,
     clock: Task<()>,
     saving: Task<()>,
@@ -152,6 +156,7 @@ impl AgentPane {
             chosen: Vec::new(),
             news: None,
             told: false,
+            waits: false,
             since: Instant::now(),
             clock: Task::ready(()),
             saving: Task::ready(()),
@@ -212,8 +217,50 @@ impl AgentPane {
             Turn::Idle if self.talk.is_paused() => Some("Queued messages are waiting"),
             Turn::Idle => None,
             Turn::Stopping => Some("The agent is stopping"),
+            _ if self.waits => Some("The agent waits for its turn"),
             _ => Some("The agent is working"),
         }
+    }
+
+    /// The number that the queue knows its agent by.
+    pub(crate) fn session(&self) -> Option<u64> {
+        self.session.as_ref().map(Session::id)
+    }
+
+    /// Notes whether commands of its agent wait in the queue.
+    pub(crate) fn note_queue(&mut self, entries: &[Entry], cx: &mut Context<Self>) {
+        let session = self.session();
+        let mut own = entries.iter().filter(|e| Some(e.step.session) == session);
+        let waits = own.any(|entry| !entry.runs);
+        if self.waits != waits {
+            self.waits = waits;
+            cx.notify();
+        }
+    }
+
+    /// What its commands wait for, and a way not to.
+    fn turn_in_queue(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let session = self.session()?;
+        let entries = builds::queue(cx).entries();
+        let own = entries
+            .iter()
+            .find(|e| e.step.session == session && !e.runs)?;
+        let before = match entries.first().filter(|entry| entry.runs) {
+            Some(first) => builds::named(first),
+            None => "another Verso".into(),
+        };
+        let text = format!("Waiting {} for {before}", duration(own.since));
+        let now = framed(segment("Run now", false)).on_click(cx.listener(move |_, _, _, cx| {
+            builds::queue(cx).clone().run_now(session);
+        }));
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(ellipsis(text))
+                .child(now),
+        )
     }
 
     pub(crate) fn news(&self) -> Option<News> {
@@ -338,7 +385,7 @@ impl AgentPane {
         let (sender, reports) = mpsc::unbounded();
         // Fails once nobody listens any more.
         let report = move |event| drop(sender.unbounded_send(event));
-        self.session = Some(Session::start(launch, report));
+        self.session = Some(Session::start(launch, builds::queue(cx).clone(), report));
         let mut reports = reports.ready_chunks(MAX_BATCH);
         self.reports = cx.spawn(async move |this, cx| {
             while let Some(events) = reports.next().await {
@@ -637,7 +684,13 @@ impl AgentPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.unfolded.contains(&index);
+        let waits = |entry: &Entry| {
+            let step = &entry.step;
+            !entry.runs && Some(step.session) == self.session() && step.id == tool.id
+        };
+        let waits = self.waits && builds::queue(cx).entries().iter().any(waits);
         let state = match tool.state {
+            ToolState::Running if waits => Some(("waiting", theme::MUTED)),
             ToolState::Running => Some(("running", theme::MUTED)),
             ToolState::Done => None,
             ToolState::Failed => Some(("failed", theme::REMOVED)),
@@ -888,11 +941,7 @@ impl AgentPane {
             Turn::Thinking => "Thinking",
             Turn::Stopping => "Stopping",
         };
-        let seconds = self.since.elapsed().as_secs();
-        Some(match seconds {
-            0..60 => format!("{doing}, {seconds} s"),
-            _ => format!("{doing}, {} min {} s", seconds / 60, seconds % 60),
-        })
+        Some(format!("{doing}, {}", duration(self.since)))
     }
 
     /// What it has used, as far as that is known.
@@ -908,6 +957,14 @@ impl AgentPane {
             _ => format!("about ${cost:.2} at API prices"),
         });
         context.into_iter().chain(cost).collect()
+    }
+}
+
+fn duration(since: Instant) -> String {
+    let seconds = since.elapsed().as_secs();
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        _ => format!("{} min {} s", seconds / 60, seconds % 60),
     }
 }
 
@@ -1001,6 +1058,7 @@ impl Render for AgentPane {
             .border_t_1()
             .border_color(rgb(theme::BORDER))
             .children(self.side(cx))
+            .children(self.turn_in_queue(cx))
             .children(state)
             .children(self.draft_images(cx))
             .child(Textarea::new(&self.message))
@@ -1126,6 +1184,38 @@ mod tests {
             document.after.buffer.text().to_string()
         });
         assert_eq!(document, "a\nb\n");
+    }
+
+    #[gpui::test]
+    fn a_waiting_agent_says_so(cx: &mut TestAppContext) {
+        use verso_agent::Step;
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "a\nb\n"], cx);
+        let agent = view.read_with(cx, |view, _| view.agent().clone());
+        let entry = |session, runs| Entry {
+            step: Step {
+                session,
+                id: "a".into(),
+                command: "cargo test".into(),
+                about: String::new(),
+                root: "/code/other".into(),
+            },
+            part: "A=1 cargo test".into(),
+            runs,
+            since: Instant::now(),
+        };
+        assert_eq!(builds::named(&entry(1, true)), "cargo test in other");
+        agent.update(cx, |agent, cx| {
+            agent.waits = true;
+            // It has no agent that could wait.
+            agent.note_queue(&[entry(1, false)], cx);
+            assert!(!agent.waits);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(builds::status(cx), None);
+            settings::set(Some("models"), "queue", Some("off".into()), cx);
+            assert!(!settings::get(cx).queue);
+        });
     }
 
     #[gpui::test]

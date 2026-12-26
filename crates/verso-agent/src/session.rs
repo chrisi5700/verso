@@ -1,10 +1,11 @@
-use crate::{Ask, Event, Image, Notice, Pick, Picks, Reply, claude, claude_chats};
+use crate::claude::{Command, Progress};
+use crate::{Ask, Event, Image, Notice, Pick, Picks, Queue, Reply, Step, claude, claude_chats};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +43,43 @@ pub struct Session {
     outgoing: Option<mpsc::Sender<Outgoing>>,
     child: Arc<Mutex<Option<Child>>>,
     read_only: Arc<AtomicBool>,
+    gate: Gate,
+}
+
+/// Where the commands of one agent wait for their turn.
+#[derive(Clone)]
+struct Gate {
+    queue: Queue,
+    session: u64,
+    root: PathBuf,
+    outgoing: mpsc::Sender<Outgoing>,
+}
+
+impl Gate {
+    fn enter(&self, command: Command, first: bool) {
+        let step = Step {
+            session: self.session,
+            id: command.id,
+            command: command.command,
+            about: command.about,
+            root: self.root.clone(),
+        };
+        let (outgoing, go) = (self.outgoing.clone(), command.go);
+        // Fails if the program has ended.
+        let go = move || drop(outgoing.send(Outgoing::Other(go)));
+        self.queue.enter(step, first, go);
+    }
+
+    fn note(&self, progress: Progress) {
+        match progress {
+            Progress::GoesOn(id) => self.queue.goes_on(self.session, &id),
+            Progress::Returned(id) | Progress::Asks(id) => {
+                self.queue.leave(self.session, &id, false);
+            }
+            Progress::Ended(id) => self.queue.leave(self.session, &id, true),
+            Progress::Idle => self.queue.leave_all(self.session, false),
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -53,7 +91,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Session {
     /// Returns at once. Failing to start is reported as [`Event::Exited`],
     /// which is always the last event.
-    pub fn start(launch: Launch, mut report: impl FnMut(Event) + Send + 'static) -> Self {
+    ///
+    /// Its heavy commands wait for their turn in the queue.
+    pub fn start(
+        launch: Launch,
+        queue: Queue,
+        mut report: impl FnMut(Event) + Send + 'static,
+    ) -> Self {
+        static LAST: AtomicU64 = AtomicU64::new(0);
         let (outgoing, messages) = mpsc::channel::<Outgoing>();
         let child = Arc::new(Mutex::new(None));
         let shared = child.clone();
@@ -63,15 +108,29 @@ impl Session {
         let answers = outgoing.clone();
         // Cannot fail, as the other end is still here.
         let _ = outgoing.send(Outgoing::Other(claude::hello(launch.read_only)));
+        let gate = Gate {
+            queue,
+            session: LAST.fetch_add(1, Ordering::Relaxed) + 1,
+            root: launch.root.clone(),
+            outgoing: answers,
+        };
+        let own = gate.clone();
         thread::spawn(move || {
-            let ended = run(launch, messages, answers, &shared, &guard, &mut report);
+            let ended = run(launch, messages, &own, &shared, &guard, &mut report);
+            own.queue.leave_all(own.session, true);
             report(Event::Exited(ended.err()));
         });
         Self {
             outgoing: Some(outgoing),
             child,
             read_only,
+            gate,
         }
+    }
+
+    /// What the queue calls it.
+    pub fn id(&self) -> u64 {
+        self.gate.session
     }
 
     fn write(&self, message: Outgoing) {
@@ -91,7 +150,11 @@ impl Session {
     }
 
     pub fn reply(&self, ask: &Ask, reply: &Reply) {
-        self.write(Outgoing::Other(claude::reply(ask, reply)));
+        match Command::allowed(ask, reply) {
+            // It gave up its turn to ask.
+            Some(command) => self.gate.enter(command, true),
+            None => self.write(Outgoing::Other(claude::reply(ask, reply))),
+        }
     }
 
     /// Changes what it uses from now on, which it reports.
@@ -139,7 +202,7 @@ impl Drop for Session {
 fn run(
     launch: Launch,
     messages: mpsc::Receiver<Outgoing>,
-    answers: mpsc::Sender<Outgoing>,
+    gate: &Gate,
     shared: &Mutex<Option<Child>>,
     read_only: &AtomicBool,
     report: &mut impl FnMut(Event),
@@ -189,9 +252,22 @@ fn run(
         let Ok(message) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        if let Some(answer) = claude::answer(&message, read_only.load(Ordering::Relaxed)) {
+        for progress in claude::progress(&message) {
+            gate.note(progress);
+        }
+        let read_only = read_only.load(Ordering::Relaxed);
+        let answer = match claude::command(&message) {
+            // Heavy ones are refused anyway.
+            Some(command) if read_only => Some(command.go),
+            Some(command) => {
+                gate.enter(command, false);
+                None
+            }
+            None => claude::answer(&message, read_only),
+        };
+        if let Some(answer) = answer {
             // Fails if the program has ended.
-            let _ = answers.send(Outgoing::Other(answer));
+            let _ = gate.outgoing.send(Outgoing::Other(answer));
         }
         for event in claude::events(&message, &launch.root) {
             let started = matches!(event, Event::Started { .. });

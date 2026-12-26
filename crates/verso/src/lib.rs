@@ -2,6 +2,7 @@
 
 mod agent;
 mod branches;
+mod builds;
 mod by_purpose;
 mod chats;
 mod choices;
@@ -97,6 +98,7 @@ pub fn init(settings: Option<PathBuf>, cx: &mut App) {
         .expect("the bundled fonts are valid");
     gpui_component::init(cx);
     settings::init(settings, cx);
+    builds::init(cx);
     palette::bind_keys(cx);
     choices::bind_keys(cx);
     edit::bind_keys(cx);

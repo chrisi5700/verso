@@ -2,6 +2,7 @@
 //! and goes on working while another one is shown.
 
 use crate::agent::News;
+use crate::builds;
 use crate::map::{MapEvent, MapView};
 use crate::project::Base;
 use crate::settings;
@@ -29,6 +30,8 @@ pub struct Workspaces {
     map: Entity<MapView>,
     _map_events: Subscription,
     _activation: Subscription,
+    /// Follows the queue of heavy commands.
+    _queue: Task<()>,
     going: Task<()>,
 }
 
@@ -125,6 +128,7 @@ impl Workspaces {
             map,
             _map_events: events,
             _activation: activation,
+            _queue: builds::follow(window, cx, Self::note_queue),
             going: Task::ready(()),
         }
     }
@@ -175,6 +179,7 @@ impl Workspaces {
                 this.compare(window, cx)
             }),
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+                WindowEvent::GoToAgent(session) => this.go_to_agent(*session, window, cx),
                 WindowEvent::Go(path, chat) => this.go(path, What::Chat(*chat), window, cx),
                 WindowEvent::Open(repository) => this.open_folder(repository, window, cx),
                 WindowEvent::Quit => {
@@ -188,6 +193,31 @@ impl Workspaces {
             view,
             resting: Task::ready(()),
             _events: events,
+        }
+    }
+
+    /// Tells the chats whether their agents wait.
+    fn note_queue(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let entries = builds::queue(cx).entries();
+        for open in &self.open {
+            let chats = &open.view.read(cx).chats;
+            let panes = (0..chats.len()).map(|index| chats.pane(index).clone());
+            for pane in panes.collect::<Vec<_>>() {
+                pane.update(cx, |pane, cx| pane.note_queue(&entries, cx));
+            }
+        }
+        // The status bar shows what runs.
+        self.current().update(cx, |_, cx| cx.notify());
+    }
+
+    fn go_to_agent(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.open.iter().find_map(|open| {
+            let chats = &open.view.read(cx).chats;
+            let index = chats.panes(cx).position(|p| p.session() == Some(session))?;
+            Some((open.root.clone(), chats.pane(index).entity_id()))
+        });
+        if let Some((root, chat)) = found {
+            self.go(&root, What::Chat(chat), window, cx);
         }
     }
 

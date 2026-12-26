@@ -105,6 +105,8 @@ pub(crate) enum WindowEvent {
     Open(Repository),
     /// Show a chat in another worktree that is open already.
     Go(PathBuf, EntityId),
+    /// Show the chat of a running agent, by its number.
+    GoToAgent(u64),
     Quit,
 }
 
@@ -308,6 +310,7 @@ impl VersoWindow {
     }
 
     fn use_settings(&mut self, cx: &mut Context<Self>) {
+        crate::builds::use_settings(cx);
         let settings = settings::get(cx).clone();
         let panes = self.tabs.iter_mut().map(|tab| &mut tab.code);
         for pane in panes.chain([&mut self.no_code]) {
@@ -1508,6 +1511,15 @@ impl VersoWindow {
                 format!("{branch}, compared with {base}")
             }))
             .child(div().flex_1())
+            .children(crate::builds::status(cx).map(|(session, what)| {
+                div()
+                    .id("queue")
+                    .cursor_pointer()
+                    .child(what)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(WindowEvent::GoToAgent(session));
+                    }))
+            }))
             .children(self.elsewhere.clone().map(|(path, chat, what)| {
                 div()
                     .id("elsewhere")
