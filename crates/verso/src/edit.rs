@@ -882,7 +882,6 @@ mod tests {
 
     #[gpui::test]
     fn text_is_selected_with_the_mouse_in_either_version(cx: &mut TestAppContext) {
-        let _alone = theme::for_one_test();
         let directory = tempfile::tempdir().unwrap();
         let (view, cx) = open(
             directory.path(),

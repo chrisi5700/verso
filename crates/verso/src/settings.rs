@@ -706,7 +706,6 @@ mod tests {
 
     #[gpui::test]
     fn changes_are_saved_beside_what_the_user_wrote(cx: &mut TestAppContext) {
-        let _alone = theme::for_one_test();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("new").join("settings.toml");
         cx.update(|cx| {
@@ -740,15 +739,12 @@ mod tests {
             set(None, "theme", Some("dark".into()), cx);
             assert_eq!(get(cx).theme, ThemeChoice::Light);
             assert_eq!(problems(cx).len(), 1);
-            // Other tests share the colours and fonts.
-            init(None, cx);
         });
         assert_eq!(read(), "theme = ");
     }
 
     #[gpui::test]
     fn themes_are_found_beside_the_settings(cx: &mut TestAppContext) {
-        let _alone = theme::for_one_test();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
         let folder = directory.path().join("themes");

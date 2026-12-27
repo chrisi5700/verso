@@ -7,8 +7,8 @@ pub mod file;
 use file::Palette;
 use gpui::{App, Hsla, Pixels, Rgba, SharedString, Window, px};
 use std::path::PathBuf;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{LazyLock, RwLock};
 use verso_review::BlockKind;
 use verso_syntax::Token;
 
@@ -73,16 +73,6 @@ colors! {
     FUNCTION "function" 0x86b4f2 0x2a5db0,
 }
 
-static CURRENT: [AtomicU32; COLORS.len()] = {
-    let mut colors = [const { AtomicU32::new(0) }; COLORS.len()];
-    let mut index = 0;
-    while index < COLORS.len() {
-        colors[index] = AtomicU32::new(COLORS[index].1);
-        index += 1;
-    }
-    colors
-};
-
 struct Fonts {
     ui: SharedString,
     code: SharedString,
@@ -90,28 +80,55 @@ struct Fonts {
     code_size: f32,
 }
 
-static FONTS: LazyLock<RwLock<Fonts>> = LazyLock::new(|| {
-    RwLock::new(Fonts {
-        ui: DEFAULT_UI_FONT.into(),
-        code: DEFAULT_CODE_FONT.into(),
-        ui_size: DEFAULT_UI_SIZE,
-        code_size: DEFAULT_CODE_SIZE,
-    })
-});
+/// What is in force.
+struct Current {
+    colors: [AtomicU32; COLORS.len()],
+    fonts: RwLock<Fonts>,
+}
+
+impl Current {
+    fn new() -> Self {
+        Self {
+            colors: std::array::from_fn(|index| AtomicU32::new(COLORS[index].1)),
+            fonts: RwLock::new(Fonts {
+                ui: DEFAULT_UI_FONT.into(),
+                code: DEFAULT_CODE_FONT.into(),
+                ui_size: DEFAULT_UI_SIZE,
+                code_size: DEFAULT_CODE_SIZE,
+            }),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn in_force() -> &'static Current {
+    static CURRENT: std::sync::LazyLock<Current> = std::sync::LazyLock::new(Current::new);
+    &CURRENT
+}
+
+/// Tests run at the same time, each on a thread of its own.
+#[cfg(test)]
+fn in_force() -> &'static Current {
+    thread_local! {
+        static CURRENT: &'static Current = Box::leak(Box::new(Current::new()));
+    }
+    CURRENT.with(|current| *current)
+}
 
 fn fonts() -> std::sync::RwLockReadGuard<'static, Fonts> {
-    FONTS
+    in_force()
+        .fonts
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn rgb(color: Color) -> Rgba {
-    gpui::rgb(CURRENT[color.0].load(Ordering::Relaxed))
+    gpui::rgb(in_force().colors[color.0].load(Ordering::Relaxed))
 }
 
 /// The colours in force.
 pub fn current() -> Palette {
-    std::array::from_fn(|index| CURRENT[index].load(Ordering::Relaxed))
+    std::array::from_fn(|index| in_force().colors[index].load(Ordering::Relaxed))
 }
 
 /// A length on something that can be zoomed. It is not rounded, so that things
@@ -181,13 +198,14 @@ pub struct Look {
 
 pub fn apply(look: &Look, cx: &mut App) {
     let own = COLORS.map(|(_, dark, light)| if look.dark { dark } else { light });
-    for (current, color) in CURRENT.iter().zip(look.theme.unwrap_or(own)) {
+    for (current, color) in in_force().colors.iter().zip(look.theme.unwrap_or(own)) {
         current.store(color, Ordering::Relaxed);
     }
     for &(index, color) in &look.colors {
-        CURRENT[index].store(color, Ordering::Relaxed);
+        in_force().colors[index].store(color, Ordering::Relaxed);
     }
-    *FONTS
+    *in_force()
+        .fonts
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Fonts {
         ui: look.ui_font.clone().into(),
@@ -238,7 +256,7 @@ pub fn apply(look: &Look, cx: &mut App) {
         theme.table_head_foreground = color(TEXT);
         // Code in answers looks like code in files.
         let style = |color: Color| {
-            let value = CURRENT[color.0].load(Ordering::Relaxed);
+            let value = in_force().colors[color.0].load(Ordering::Relaxed);
             serde_json::json!({ "color": format!("#{value:06x}") })
         };
         let syntax = serde_json::json!({
@@ -264,11 +282,4 @@ pub fn apply(look: &Look, cx: &mut App) {
 /// Ready-made components measure in multiples of this.
 pub fn set_component_scale(window: &mut Window) {
     window.set_rem_size(ui(15.));
-}
-
-/// All tests share the fonts, so those that change or measure them take turns.
-#[cfg(test)]
-pub(crate) fn for_one_test() -> std::sync::MutexGuard<'static, ()> {
-    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
