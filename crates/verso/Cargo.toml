@@ -35,6 +35,7 @@ verso-html.workspace = true
 verso-lang.workspace = true
 verso-model.workspace = true
 verso-review.workspace = true
+verso-run.workspace = true
 verso-syntax.workspace = true
 verso-worktree.workspace = true
 unicode-width.workspace = true

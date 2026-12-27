@@ -12,8 +12,8 @@ use futures::channel::oneshot::Canceled;
 use futures::future::Either;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, KeyBinding, ScrollStrategy, SharedString,
-    Stateful, Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*,
-    uniform_list,
+    Stateful, Subscription, Task as Job, UniformListScrollHandle, Window, actions, div, prelude::*,
+    svg, uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -23,10 +23,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use verso_agent::Chat;
+use verso_agent::{Chat, Load, workload};
 use verso_core::RepoPath;
 use verso_git::{Commit, Repository};
 use verso_lang::{Cancel, Symbol, SymbolKind};
+use verso_run::{Kind as TaskKind, Task};
 
 /// Text starting with this searches commands instead of files.
 const COMMAND_PREFIX: char = '>';
@@ -36,6 +37,8 @@ const SYMBOL_PREFIX: char = '@';
 const CHAT_PREFIX: char = '#';
 /// Text starting with this searches commits.
 const COMMIT_PREFIX: char = '!';
+/// Text starting with this searches what can be run, or is run itself.
+const TASK_PREFIX: char = '$';
 /// Nobody reads further than this; typing more is quicker.
 const MAX_RESULTS: usize = 200;
 const ROW_HEIGHT: f32 = 26.;
@@ -66,6 +69,8 @@ pub struct Sources {
     pub languages: Arc<Languages>,
     pub root: PathBuf,
     pub repository: Arc<Repository>,
+    /// What was run last.
+    pub last_task: Option<Task>,
     /// The chat that is shown already.
     pub chat: Option<String>,
     /// The chats that have a tab.
@@ -78,25 +83,27 @@ pub struct Palette {
     /// Read when they are first searched.
     chats: Option<Arc<Vec<Chat>>>,
     commits: Option<Arc<Vec<Commit>>>,
+    tasks: Option<Arc<(Vec<Task>, Vec<String>)>>,
     /// Why there are no results.
     note: SharedString,
     cancel: Cancel,
     results: Vec<Found>,
     selected: usize,
     scroll: UniformListScrollHandle,
-    searching: Option<Task<()>>,
+    searching: Option<Job<()>>,
     /// Enter was pressed before the results for the text were in.
     confirmed: bool,
     _changes: Subscription,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Found {
     Command(Command),
     File { path: RepoPath, changed: bool },
     Symbol { name: SharedString, hit: Hit },
     Chat(Chat),
     Commit(Commit),
+    Task(Task),
 }
 
 /// What the popup searches when it opens.
@@ -107,6 +114,7 @@ pub enum Kind {
     Symbols,
     Chats,
     Commits,
+    Tasks,
 }
 
 pub enum PaletteEvent {
@@ -115,6 +123,7 @@ pub enum PaletteEvent {
     Go(Hit),
     Chat(Chat),
     Commit(Commit),
+    Task(Task),
     Close,
 }
 
@@ -124,7 +133,7 @@ impl Palette {
     pub fn new(kind: Kind, sources: Sources, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
-                "Go to file, or type > for commands, @ for symbols, # for chats and ! for commits",
+                "Go to file, or > for commands, @ symbols, # chats, ! commits and $ to run something",
             )
         });
         let changes = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
@@ -137,6 +146,7 @@ impl Palette {
             sources,
             chats: None,
             commits: None,
+            tasks: None,
             note: "".into(),
             cancel: Cancel::new(),
             results: Vec::new(),
@@ -158,6 +168,7 @@ impl Palette {
                 Kind::Symbols => SYMBOL_PREFIX.to_string(),
                 Kind::Chats => CHAT_PREFIX.to_string(),
                 Kind::Commits => COMMIT_PREFIX.to_string(),
+                Kind::Tasks => TASK_PREFIX.to_string(),
                 Kind::Files => String::new(),
             };
             input.set_value(text, window, cx);
@@ -180,6 +191,10 @@ impl Palette {
         }
         if let Some(query) = text.strip_prefix(COMMIT_PREFIX) {
             self.search_commits(query.trim().to_owned(), cx);
+            return;
+        }
+        if let Some(query) = text.strip_prefix(TASK_PREFIX) {
+            self.search_tasks(query.trim().to_owned(), cx);
             return;
         }
         let commands = self.sources.commands.clone();
@@ -337,6 +352,42 @@ impl Palette {
         }));
     }
 
+    fn search_tasks(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.tasks.is_none() {
+            self.results.clear();
+            self.note = "Looking for what can be run".into();
+            cx.notify();
+        }
+        let (root, last) = (self.sources.root.clone(), self.sources.last_task.clone());
+        let tasks = self.tasks.clone();
+        let search = cx.background_executor().spawn(async move {
+            let tasks = tasks.unwrap_or_else(|| Arc::new(verso_run::tasks(&root)));
+            let mut found = find_tasks(&tasks.0, last.as_ref(), &query);
+            if !query.is_empty() {
+                let heavy = workload(&query).load == Load::Heavy;
+                found.push(Task::custom(&query, &root, heavy));
+            }
+            (found, tasks)
+        });
+        self.searching = Some(cx.spawn(async move |this, cx| {
+            let (found, tasks) = search.await;
+            // Fails only if the popup has closed.
+            let _ = this.update(cx, |this, cx| {
+                this.note = match &tasks.1[..] {
+                    [] => "Nothing was found. Type a command to run it.".into(),
+                    problems => problems.join("\n").into(),
+                };
+                this.tasks = Some(tasks);
+                this.results = found.into_iter().map(Found::Task).collect();
+                this.searching = None;
+                this.select(0, cx);
+                if std::mem::take(&mut this.confirmed) {
+                    this.confirm(cx);
+                }
+            });
+        }));
+    }
+
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index;
         self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
@@ -361,6 +412,7 @@ impl Palette {
             Some(Found::File { path, .. }) => cx.emit(PaletteEvent::Open(path.clone())),
             Some(Found::Chat(chat)) => cx.emit(PaletteEvent::Chat(chat.clone())),
             Some(Found::Commit(commit)) => cx.emit(PaletteEvent::Commit(commit.clone())),
+            Some(Found::Task(task)) => cx.emit(PaletteEvent::Task(task.clone())),
             Some(Found::Symbol { hit, .. }) => cx.emit(PaletteEvent::Go(hit.clone())),
             None => {}
         }
@@ -406,6 +458,27 @@ impl Palette {
                 .child(ellipsis(commit.title.clone()))
                 .child(muted(commit.author.clone()))
                 .child(muted(ago(commit.time)).w(ui(96.)).text_right()),
+            Found::Task(task) => {
+                let icon = match task.kind {
+                    TaskKind::Program => "play",
+                    TaskKind::Tests => "flask-conical",
+                    TaskKind::Build => "hammer",
+                    TaskKind::Custom => "square-terminal",
+                };
+                let detail = match task.kind {
+                    TaskKind::Custom => "run this command",
+                    _ => &task.detail,
+                };
+                row.child(
+                    svg()
+                        .path(format!("icons/{icon}.svg"))
+                        .flex_none()
+                        .size(ui(14.))
+                        .text_color(rgb(theme::LINE_NUMBER)),
+                )
+                .child(ellipsis(task.name.clone()))
+                .child(muted(detail.to_owned()))
+            }
             Found::Symbol { name, hit } => row
                 .child(div().flex_none().child(name.clone()))
                 .child(ellipsis(hit.path.to_string()).text_color(rgb(theme::MUTED))),
@@ -425,8 +498,9 @@ impl Render for Palette {
         // As high as the rows are drawn, which on a scaled display differs.
         let height = window.pixel_snap(ui(ROW_HEIGHT));
         let rows = self.results.len().min(VISIBLE_ROWS);
-        let symbols = self.input.read(cx).value().starts_with(SYMBOL_PREFIX);
-        let nothing = self.results.is_empty() && (symbols || self.searching.is_none());
+        let slow = [SYMBOL_PREFIX, TASK_PREFIX];
+        let slow = self.input.read(cx).value().starts_with(slow);
+        let nothing = self.results.is_empty() && (slow || self.searching.is_none());
         div()
             .key_context("Palette")
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(true, cx)))
@@ -488,6 +562,26 @@ fn time_since(then: SystemTime, now: SystemTime) -> String {
         60..1440 => format!("{} ago", count(minutes as usize / 60, "hour")),
         _ => format!("{} ago", count(minutes as usize / 1440, "day")),
     }
+}
+
+/// Finds what to run. The last one comes first, to be run again.
+fn find_tasks(tasks: &[Task], last: Option<&Task>, query: &str) -> Vec<Task> {
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = pattern(query);
+    let others = tasks
+        .iter()
+        .filter(|task| !last.is_some_and(|last| last.is(task)));
+    let mut found: Vec<_> = last
+        .into_iter()
+        .chain(others)
+        .filter_map(|task| {
+            let text = format!("{} {}", task.name, task.detail);
+            Some((Reverse(score(&pattern, &text, &mut matcher)?), task))
+        })
+        .collect();
+    found.sort_by_key(|(score, _)| *score);
+    let found = found.into_iter().take(MAX_RESULTS);
+    found.map(|(_, task)| task.clone()).collect()
 }
 
 fn find_commands(commands: &[Command], query: &str) -> Vec<Found> {
@@ -626,8 +720,14 @@ mod tests {
     #[test]
     fn commands_match_by_name_and_menu() {
         let found = |query| find_commands(Command::ALL, query);
-        assert_eq!(found("next ch")[0], Found::Command(Command::NextChange));
-        assert_eq!(found("go file")[0], Found::Command(Command::GoToFile));
+        assert!(matches!(
+            found("next ch")[0],
+            Found::Command(Command::NextChange)
+        ));
+        assert!(matches!(
+            found("go file")[0],
+            Found::Command(Command::GoToFile)
+        ));
         assert_eq!(found("").len(), Command::ALL.len());
         assert!(found("zzz").is_empty());
     }

@@ -72,12 +72,15 @@ enum What {
     /// All changes since the branch left another one.
     Changes(Base),
     Chat(EntityId),
+    /// What the reader runs there.
+    Output,
 }
 
 impl What {
     fn show(self, view: &Entity<VersoWindow>, window: &mut Window, cx: &mut Context<Workspaces>) {
         view.clone().update(cx, |view, cx| match self {
             Self::Nothing => {}
+            Self::Output => view.show_output(true, cx),
             Self::File(file) => view.open_soon(file, cx),
             Self::Changes(base) => view.review(base, cx),
             Self::Chat(chat) => {
@@ -191,6 +194,7 @@ impl Workspaces {
             }),
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
                 WindowEvent::GoToAgent(session) => this.go_to_agent(*session, window, cx),
+                WindowEvent::GoToOutput(root) => this.go(root, What::Output, window, cx),
                 WindowEvent::Go(path, chat) => this.go(path, What::Chat(*chat), window, cx),
                 WindowEvent::Open(repository) => this.open_folder(repository, window, cx),
                 WindowEvent::Quit => {

@@ -540,7 +540,7 @@ impl VersoWindow {
         Some((file.path.clone(), file.outside, head))
     }
 
-    fn remember_place(&mut self) {
+    pub(crate) fn remember_place(&mut self) {
         self.places_ahead.clear();
         self.places_behind.extend(self.place());
     }

@@ -17,7 +17,7 @@ mod workload;
 pub use claude_chats::{Chat, chats, open_chat};
 pub use conversation::{Conversation, Item, Queued, Side, Tool, ToolState, Turn};
 pub use image::{Image, image_names};
-pub use queue::{Entry, Judge, Queue, Step};
+pub use queue::{Entry, Judge, Queue, READER, Step};
 pub use session::{Launch, Session};
 pub use workload::{Load, Workload, workload};
 

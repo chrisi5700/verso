@@ -123,7 +123,18 @@ OpenRouter. Everything must also work without a model.
       the rules do not know.
 - [x] Say what an agent waits for, and let it run at once.
 - [ ] Release the turn of a server that runs in the background once it is built.
+- [x] What the reader runs goes before everything that agents wait for.
 - [ ] Builds started from a terminal do not take part.
+
+## Running programs and tests
+
+- [x] One interface for build systems (`crates/verso-run`), with Cargo and CMake.
+- [x] Run programs, tests and builds from a list, or any command.
+- [x] Run a test, a module of tests or a program from its line.
+- [x] Output with links to the code, and sending it to the agent.
+- [ ] Python, and others as they are needed.
+- [ ] Arguments and environment variables for programs.
+- [ ] Input for programs, and a real terminal.
 
 ## 8. Branches, worktrees and pull requests (US16)
 

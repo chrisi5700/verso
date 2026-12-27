@@ -12,10 +12,13 @@ use std::time::{Duration, Instant};
 /// How often to look whether another Verso is done.
 const LOOK: Duration = Duration::from_millis(300);
 
+/// Stands for the reader instead of an agent, whose numbers start at one.
+pub const READER: u64 = 0;
+
 /// A command an agent wants to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
-    /// Which of the running agents wants it.
+    /// Which of the running agents wants it, or [`READER`].
     pub session: u64,
     pub id: String,
     pub command: String,
@@ -154,9 +157,40 @@ impl Queue {
             background: false,
             go: Some(Box::new(go)),
         };
+        self.insert(job, first);
+    }
+
+    /// Calls `go` when something heavy that the reader started may run. It goes
+    /// before everything that agents wait for, who only notice that their own
+    /// command takes longer. What runs already is not disturbed.
+    pub fn enter_first(&self, step: Step, go: impl FnOnce() + Send + 'static) {
+        if self.state().off {
+            go();
+            return;
+        }
+        let job = Job {
+            entry: Entry {
+                part: step.command.clone(),
+                step,
+                runs: false,
+                since: Instant::now(),
+            },
+            unsure: false,
+            asked: false,
+            background: false,
+            go: Some(Box::new(go)),
+        };
+        self.insert(job, true);
+    }
+
+    fn insert(&self, job: Job, first: bool) {
         self.change(|state| {
-            let running = state.jobs.iter().filter(|job| job.entry.runs).count();
-            let place = if first { running } else { state.jobs.len() };
+            // The reader's own stay in order.
+            let ahead = |job: &&Job| job.entry.runs || job.entry.step.session == READER;
+            let place = match first {
+                true => state.jobs.iter().take_while(ahead).count(),
+                false => state.jobs.len(),
+            };
             state.jobs.insert(place, job);
             Vec::new()
         });
@@ -174,7 +208,7 @@ impl Queue {
 
     /// Takes out a command that ended or will not run. One in the background
     /// has only ended if that was `reported`.
-    pub(crate) fn leave(&self, session: u64, id: &str, reported: bool) {
+    pub fn leave(&self, session: u64, id: &str, reported: bool) {
         self.remove(|job| job.is(session, id) && (reported || !job.background));
     }
 
@@ -194,8 +228,17 @@ impl Queue {
 
     /// Lets everything of an agent run that waits, beside what runs already.
     pub fn run_now(&self, session: u64) {
+        self.let_go(|step| step.session == session);
+    }
+
+    /// Lets one command run beside what runs already.
+    pub fn run_one_now(&self, session: u64, id: &str) {
+        self.let_go(|step| step.session == session && step.id == id);
+    }
+
+    fn let_go(&self, chosen: impl Fn(&Step) -> bool) {
         self.change(|state| {
-            let waits = |job: &Job| job.entry.step.session == session && !job.entry.runs;
+            let waits = |job: &Job| chosen(&job.entry.step) && !job.entry.runs;
             let (now, later) = std::mem::take(&mut state.jobs).into_iter().partition(waits);
             state.jobs = later;
             let now: VecDeque<Job> = now;
@@ -363,6 +406,32 @@ mod tests {
         assert_eq!(ran(&started), ["e", "f"]);
         add(2, "g", "make");
         assert_eq!(ran(&started), ["g"]);
+    }
+
+    #[test]
+    fn the_reader_goes_first() {
+        let queue = Queue::default();
+        let (sender, started) = channel();
+        enter(&queue, step(1, "a", "make"), false, &sender);
+        enter(&queue, step(2, "b", "make"), false, &sender);
+        // Allowed just now, so it went before the others.
+        enter(&queue, step(3, "c", "make"), true, &sender);
+        for id in ["mine", "mine too", "third"] {
+            let ran = sender.clone();
+            queue.enter_first(step(READER, id, "./x"), move || drop(ran.send(id.into())));
+        }
+        assert_eq!(ran(&started), ["a"]);
+        queue.run_one_now(READER, "third");
+        assert_eq!(ran(&started), ["third"]);
+        for (session, id, next) in [
+            (1, "a", "mine"),
+            (READER, "mine", "mine too"),
+            (READER, "mine too", "c"),
+            (3, "c", "b"),
+        ] {
+            queue.leave(session, id, false);
+            assert_eq!(ran(&started), [next]);
+        }
     }
 
     #[test]

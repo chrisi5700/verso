@@ -33,6 +33,24 @@ pub struct Definition {
     pub owner: Option<String>,
 }
 
+/// Something in a file that can be run by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Runnable {
+    /// The line with its name, starting at zero.
+    pub line: usize,
+    pub what: Runs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Runs {
+    /// The start of a program.
+    Main,
+    /// A test, by its path within the file.
+    Test(String),
+    /// Every test below this path within the file.
+    Tests(String),
+}
+
 /// The result of parsing one version of a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Syntax {
@@ -40,6 +58,8 @@ pub struct Syntax {
     pub tokens: Vec<(Range<usize>, Token)>,
     /// In source order. A nested function follows the one containing it.
     pub functions: Vec<Function>,
+    /// In source order.
+    pub runnables: Vec<Runnable>,
 }
 
 impl Syntax {
@@ -176,6 +196,7 @@ impl Language {
                     bytes: node.byte_range(),
                 });
             }
+            syntax.runnables.extend(self.runnable(node, text));
             let token = token(node);
             if let Some(token) = token {
                 syntax.tokens.push((node.byte_range(), token));
@@ -186,10 +207,55 @@ impl Language {
             }
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
+                    if self == Self::Cpp {
+                        syntax.runnables.extend(cpp_tests(text));
+                        syntax.runnables.sort_by_key(|runnable| runnable.line);
+                    }
+                    let runnables = std::mem::take(&mut syntax.runnables);
+                    syntax.runnables = without_empty(runnables);
                     return syntax;
                 }
             }
         }
+    }
+
+    /// What a node defines that can be run. That includes modules, which may
+    /// turn out to have no tests.
+    fn runnable(self, node: Node<'_>, text: &str) -> Option<Runnable> {
+        let name = match (self, node.kind()) {
+            (Self::Rust, "function_item") => node.child_by_field_name("name")?,
+            (Self::Rust, "mod_item") => {
+                node.child_by_field_name("body")?;
+                node.child_by_field_name("name")?
+            }
+            (Self::Cpp, "function_definition") => cpp_name(node)?,
+            _ => return None,
+        };
+        let line = name.start_position().row;
+        let name = &text[name.byte_range()];
+        if self == Self::Cpp {
+            let what = Runs::Main;
+            return (name == "main").then_some(Runnable { line, what });
+        }
+        let around = std::iter::successors(node.parent(), Node::parent);
+        let around = around.filter(|parent| parent.kind() == "mod_item");
+        let mut path: Vec<_> = around
+            .filter_map(|module| Some(&text[module.child_by_field_name("name")?.byte_range()]))
+            .collect();
+        path.reverse();
+        let top = path.is_empty();
+        path.push(name);
+        let path = path.join("::");
+        let what = if node.kind() == "mod_item" {
+            Runs::Tests(path)
+        } else if is_rust_test(node, text) {
+            Runs::Test(path)
+        } else if name == "main" && top && owner(node).is_none() {
+            Runs::Main
+        } else {
+            return None;
+        };
+        Some(Runnable { line, what })
     }
 
     fn function_name(self, node: Node<'_>, text: &str) -> Option<String> {
@@ -207,6 +273,64 @@ impl Language {
             None => name.to_owned(),
         })
     }
+}
+
+/// Whether a function has an attribute such as `#[test]` or `#[gpui::test]`.
+fn is_rust_test(function: Node<'_>, text: &str) -> bool {
+    let above = std::iter::successors(function.prev_sibling(), Node::prev_sibling);
+    let mut above = above.take_while(|node| {
+        matches!(
+            node.kind(),
+            "attribute_item" | "line_comment" | "block_comment"
+        )
+    });
+    above.any(|node| {
+        let attribute = text[node.byte_range()].trim_start_matches(['#', '[', ' ']);
+        let path = attribute.split(['(', ']', ' ']).next().unwrap_or_default();
+        let name = path.rsplit("::").next().unwrap_or_default();
+        matches!(name, "test" | "rstest" | "test_case")
+    })
+}
+
+/// Tests of GoogleTest, Catch2 and doctest, which are macros. They are named as
+/// their frameworks tell CTest.
+fn cpp_tests(text: &str) -> impl Iterator<Item = Runnable> {
+    text.lines().enumerate().filter_map(|(line, text)| {
+        let (macro_name, rest) = text.trim_start().split_once('(')?;
+        let name = match macro_name.trim_end() {
+            "TEST" | "TEST_F" | "TEST_P" => {
+                let (suite, name) = rest.split_once(')')?.0.split_once(',')?;
+                format!("{}.{}", suite.trim(), name.trim())
+            }
+            "TEST_CASE" | "SCENARIO" => {
+                let name = rest.trim_start().strip_prefix('"')?.split_once('"')?.0;
+                match macro_name.starts_with("SCENARIO") {
+                    true => format!("Scenario: {name}"),
+                    false => name.to_owned(),
+                }
+            }
+            _ => return None,
+        };
+        let what = Runs::Test(name);
+        Some(Runnable { line, what })
+    })
+}
+
+/// Takes out modules without tests.
+fn without_empty(all: Vec<Runnable>) -> Vec<Runnable> {
+    let has_test = |module: &str| {
+        all.iter().any(|other| match &other.what {
+            Runs::Test(name) => name
+                .strip_prefix(module)
+                .is_some_and(|rest| rest.starts_with("::")),
+            _ => false,
+        })
+    };
+    let keeps = |runnable: &&Runnable| match &runnable.what {
+        Runs::Tests(module) => has_test(module),
+        _ => true,
+    };
+    all.iter().filter(keeps).cloned().collect()
 }
 
 /// The type that a definition is inside of.
@@ -288,6 +412,39 @@ mod tests {
         let syntax = language.parse(text);
         let tokens = syntax.tokens.into_iter();
         tokens.map(|(range, token)| (&text[range], token)).collect()
+    }
+
+    #[test]
+    fn what_can_be_run_is_found() {
+        let shown = |language: Language, text: &str| -> Vec<String> {
+            let found = language.parse(text).runnables.into_iter();
+            found
+                .map(|r| match r.what {
+                    Runs::Main => format!("{} main", r.line),
+                    Runs::Test(name) => format!("{} {name}", r.line),
+                    Runs::Tests(name) => format!("{} all of {name}", r.line),
+                })
+                .collect()
+        };
+        let rust = "fn main() {}\nmod empty { fn main() {} }\nmod tests {\n\
+                    #[test]\n// Why.\n#[ignore]\nfn one() {}\nfn no() {}\n\
+                    mod inner {\n#[tokio::test(flavor = \"x\")]\nasync fn two() {}\n} }";
+        assert_eq!(
+            shown(Language::Rust, rust),
+            [
+                "0 main",
+                "2 all of tests",
+                "6 tests::one",
+                "8 all of tests::inner",
+                "10 tests::inner::two",
+            ]
+        );
+        let cpp = "TEST(Shape, Area) {\n}\n  TEST_CASE(\"adds up\", \"[a]\") {}\n\
+                   int main() { TEST(x); }\n";
+        assert_eq!(
+            shown(Language::Cpp, cpp),
+            ["0 Shape.Area", "2 adds up", "3 main"]
+        );
     }
 
     #[test]

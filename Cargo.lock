@@ -8278,6 +8278,7 @@ dependencies = [
  "verso-lang",
  "verso-model",
  "verso-review",
+ "verso-run",
  "verso-syntax",
  "verso-worktree",
 ]
@@ -8367,6 +8368,17 @@ dependencies = [
  "similar 3.3.0",
  "verso-core",
  "verso-git",
+]
+
+[[package]]
+name = "verso-run"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "verso-core",
 ]
 
 [[package]]

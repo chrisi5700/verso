@@ -160,6 +160,7 @@ pub(crate) fn code_menu(
                 Command::FindReferences,
                 Command::FindCallers,
             ],
+            &[Command::RunHere],
             &[
                 Command::CommentOnCode,
                 Command::AddToMessage,
