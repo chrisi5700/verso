@@ -173,7 +173,7 @@ As a developer, I want to open and read any file, whether or not it changed, so 
 
 - Show the whole repository as a file tree beside the views of the change set. Include tracked and untracked files and leave out ignored ones. Merge chains of folders that contain only another folder. Mark changed files and show how many changes a collapsed folder contains.
 - Open an unchanged file in the same viewer as a changed one, with the same highlighting, navigation and font size. Keep it open when the repository refreshes or its last change is committed.
-- Open any file by typing part of its name or path. Go to a definition, its references or its callers from any file, and return to the previous location. These use the search in US05 and work without a change set.
+- Open any file by typing part of its name or path. Go to a definition, its references or its callers from any file, and return to the previous location. These use the search in US05 and work without a change set. They answer at once by name while a language server is still loading, say so, and show its exact answer when it arrives.
 - Open a repository with no changes on the file tree, not on an empty change list.
 - Keep long lines and generated files responsive. Opening a file must not block the window, and a file that takes noticeable time says so. Files that cannot be shown state the reason.
 

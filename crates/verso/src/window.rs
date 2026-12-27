@@ -279,6 +279,9 @@ impl VersoWindow {
             self.menu_state.clear();
             self.map_open = false;
             self.focus_code();
+            if let Some(file) = self.file().cloned() {
+                self.prepare_language(&file);
+            }
             cx.notify();
         }
     }

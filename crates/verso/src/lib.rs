@@ -3,6 +3,7 @@
 mod agent;
 mod branches;
 mod builds;
+mod by_name;
 mod by_purpose;
 mod chats;
 mod choices;

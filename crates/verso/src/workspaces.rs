@@ -20,7 +20,7 @@ use verso_git::Repository;
 
 /// Language servers take a lot of memory, so those of a worktree that has been
 /// out of view for this long are ended.
-const REST: Duration = Duration::from_secs(10 * 60);
+const REST: Duration = Duration::from_secs(3 * 60);
 
 pub struct Workspaces {
     /// Never empty.

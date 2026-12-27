@@ -55,6 +55,9 @@ Everything below hangs off this, so it comes first.
 ## 5. Reading and review
 
 - [x] Go to definition, references and callers, and back (US05, US13).
+- [x] Definitions and references by name while a language server loads, then its
+      exact answer. Servers start when a file is opened.
+- [ ] Callers by name while a language server loads.
 - [x] Search symbols and text (US05).
 - [x] Mark reviewed, with marks that survive line shifts (section 4).
 - [x] Watch for file changes instead of asking Git every two seconds.
