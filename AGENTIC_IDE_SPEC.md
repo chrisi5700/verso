@@ -291,7 +291,7 @@ Any debugger
 
 - Verso speaks the debug adapter protocol. No code refers to a debugger or language by name.
 - Verso ships definitions of debuggers, never the debuggers. It looks for them on this computer, offers those that are installed and says what is missing for the others. Definitions in the settings file add to these or replace them, so each system can use different tools. If several fit, the reader chooses one for the project.
-- A definition holds the command or the port to connect to, the languages, and what to send for launching and attaching, with places to fill in. The names below are a proposal:
+- A definition holds the command or the port to connect to, the languages, and what to send for launching and attaching, with places to fill in. `debuggers.toml` lists those places. For example:
 
 ```toml
 [[debugger]]

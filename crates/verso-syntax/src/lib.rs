@@ -2,9 +2,11 @@
 //!
 //! This layer works on old revisions, malformed code and files no language
 //! server has indexed. Rust and C++ are read by hand here, which also finds their
-//! functions. The others are only coloured: supporting another one means adding
+//! functions. Those of Python are found by its indentation. The others are only
+//! coloured: supporting another one means adding
 //! its grammar in `queries`.
 
+mod python;
 mod queries;
 
 pub use queries::Grammar;
@@ -223,7 +225,13 @@ impl Language {
     /// Parses `text`. Errors in the source leave gaps rather than failing.
     pub fn parse(self, text: &str) -> Syntax {
         if let Self::Other(grammar) = self {
-            return grammar.parse(text);
+            let mut syntax = grammar.parse(text);
+            if grammar == Grammar::Python {
+                let (functions, runnables) = python::outline(text);
+                syntax.functions = functions;
+                syntax.runnables = without_empty(runnables);
+            }
+            return syntax;
         }
         let Some(tree) = self.tree(text) else {
             return Syntax::default();

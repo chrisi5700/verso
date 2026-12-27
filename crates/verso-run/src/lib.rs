@@ -1,7 +1,7 @@
 //! What a project can build, run and test. Each build system is described by
 //! one [`System`]; the rest of Verso only knows [`Task`]s.
 //!
-//! A new one, such as for Python, implements that trait and joins
+//! A new one, such as for Go, implements that trait and joins
 //! [`SYSTEMS`].
 
 mod cargo;
@@ -10,6 +10,7 @@ mod debug;
 mod output;
 mod presets;
 mod process;
+mod python;
 mod visual_studio;
 
 pub use debug::Program;
@@ -22,15 +23,23 @@ use std::path::{Path, PathBuf};
 use verso_core::background_command;
 
 /// Every build system that is known.
-const SYSTEMS: &[&dyn System] = &[&cargo::Cargo, &cmake::CMake];
+const SYSTEMS: &[&dyn System] = &[&cargo::Cargo, &cmake::CMake, &python::Python];
 
 /// Folders that hold what was made or fetched instead of projects.
 const SKIPPED: &[&str] = &["target", "build", "out", "node_modules", "vendor"];
 
 /// One build system. Its functions may start programs and take seconds.
 pub trait System: Sync {
-    /// The file that marks the folder of a project.
-    fn marker(&self) -> &'static str;
+    /// The files that mark the folder of a project. One of them is enough.
+    fn markers(&self) -> &'static [&'static str];
+
+    /// Whether it builds or runs files with this extension.
+    fn reads(&self, extension: &str) -> bool;
+
+    /// Whether a file can only be run inside a project.
+    fn needs_project(&self) -> bool {
+        true
+    }
 
     fn name(&self) -> &'static str;
 
@@ -271,7 +280,8 @@ fn projects(root: &Path) -> Vec<(&'static dyn System, PathBuf)> {
         let folder = folder.to_owned();
         let used = SYSTEMS.iter().filter(move |system| {
             // A file, and not a folder with this name.
-            folder.join(system.marker()).is_file()
+            let mut markers = system.markers().iter();
+            markers.any(|marker| folder.join(marker).is_file())
         });
         used.copied()
     };
@@ -391,13 +401,18 @@ pub fn tasks(root: &Path, chosen: &Chosen) -> (Vec<Task>, Vec<String>) {
 
 /// Finds out how to run a place in the code.
 pub fn task_at(root: &Path, spot: &Spot, chosen: &Chosen) -> Result<Task, String> {
-    let rust = spot.path.extension().is_some_and(|e| e == "rs");
-    let marker = if rust { "Cargo.toml" } else { "CMakeLists.txt" };
+    let extension = spot.path.extension().unwrap_or_default();
+    let extension = extension.to_string_lossy();
+    let reads = |system: &&dyn System| system.reads(&extension);
     let mut projects = projects(root).into_iter();
-    let project = projects
-        .find(|(system, folder)| system.marker() == marker && spot.path.starts_with(folder));
-    let (system, folder) =
-        project.ok_or_else(|| format!("There is no {marker} at the top of this project."))?;
+    let project = projects.find(|(system, folder)| reads(system) && spot.path.starts_with(folder));
+    let system = SYSTEMS.iter().copied().find(reads);
+    let system = system.ok_or("Verso does not know how to run this file.")?;
+    let alone = || (!system.needs_project()).then(|| (system, root.to_owned()));
+    let (system, folder) = project.or_else(alone).ok_or_else(|| {
+        let marker = system.markers().first().unwrap_or(&"");
+        format!("There is no {marker} at the top of this project.")
+    })?;
     let mut task = system.task_at(&folder, spot, mode(root, system, &folder, chosen))?;
     task.spot = Some(spot.clone());
     Ok(task)

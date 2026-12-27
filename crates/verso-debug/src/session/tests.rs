@@ -163,8 +163,10 @@ fn debug(name: &str) {
         assert!(state.frames.len() >= 2 && state.threads.iter().any(|t| t.stopped));
     }
     let frame = session.state().current_frame().unwrap().id;
-    let mut wanted = Wanted::default();
-    wanted.watches = vec!["a".into(), "missing".into()];
+    let mut wanted = Wanted {
+        watches: vec!["a".into(), "missing".into()],
+        ..Wanted::default()
+    };
     let first = rows(&session, frame, &wanted, &HashMap::new());
     assert_eq!(first[0].kind, RowKind::Watch(0));
     assert_eq!(row(&first, "b").variable.value, "1");
@@ -358,4 +360,70 @@ fn memory_is_decoded() {
     assert_eq!(decode("aGVsbG8="), b"hello");
     assert_eq!(decode("/+8A"), [0xff, 0xef, 0]);
     assert_eq!(decode(""), b"");
+}
+
+/// The program allows any debugger, as systems often allow only the parent.
+#[cfg(target_os = "linux")]
+fn attach(name: &str) {
+    let all = Debuggers::builtin();
+    let debugger = all.named(name).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    if let Err(problem) = debugger.installed(&folder) {
+        eprintln!("skipped: {problem}");
+        return;
+    }
+    let text = "#include <sys/prctl.h>\n#include <unistd.h>\nint count = 0;\n\
+                int main() {\n    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY);\n    \
+                for (;;) {\n        usleep(1000);\n        count++; // here\n    }\n}\n";
+    let (source, program) = (folder.join("main.c"), folder.join("program"));
+    std::fs::write(&source, text).unwrap();
+    let mut compile = Command::new("cc");
+    compile.arg("-g").arg("-o").arg(&program).arg(&source);
+    if !compile.status().is_ok_and(|status| status.success()) {
+        eprintln!("skipped: there is no C compiler");
+        return;
+    }
+    let mut running = Command::new(&program).spawn().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let mut marks = Marks::default();
+    marks.add(At::Line {
+        path: source,
+        line: at(text, "// here"),
+    });
+    let (session, ran) = start(debugger, Target::Attach(running.id()), &folder, marks);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let here = |state: &State| {
+        state
+            .current_frame()
+            .is_some_and(|f| f.name.contains("main"))
+    };
+    while !here(&session.state()) {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}\n{}",
+            session.state(),
+            session.log()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(session.is_attached());
+    session.stop(false);
+    ran.join().unwrap().unwrap();
+    // It goes on without the debugger.
+    assert_eq!(running.try_wait().unwrap(), None);
+    running.kill().unwrap();
+    running.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lldb_attaches_and_leaves() {
+    attach("LLDB");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gdb_attaches_and_leaves() {
+    attach("GDB");
 }

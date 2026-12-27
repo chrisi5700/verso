@@ -205,8 +205,12 @@ fn module(start: &Path, path: &Path) -> Option<Vec<String>> {
 }
 
 impl System for Cargo {
-    fn marker(&self) -> &'static str {
-        "Cargo.toml"
+    fn markers(&self) -> &'static [&'static str] {
+        &["Cargo.toml"]
+    }
+
+    fn reads(&self, extension: &str) -> bool {
+        extension == "rs"
     }
 
     fn name(&self) -> &'static str {

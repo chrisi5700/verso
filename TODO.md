@@ -162,11 +162,19 @@ OpenRouter. Everything must also work without a model.
 - [ ] Try the terminal on a real Windows: input, output, closing tabs, and
       whether an idle shell can be told from a busy one. For now closing always
       asks there.
-- [ ] A debugger through the debug adapter protocol (US19): breakpoints,
-      stepping, variables and the call stack, with its state in the gutter.
-      - [ ] The file that Cargo and CMake built for a program or test, as
+- [x] A debugger through the debug adapter protocol (US19), in
+      `crates/verso-debug` and `debug.rs`: breakpoints, stepping, variables and
+      the call stack, with its state in the gutter.
+      - [x] The file that Cargo and CMake built for a program or test, as
             `cargo run`, `cargo test` and `ctest` hide it.
-      - [ ] Definitions of debuggers, and which of them are installed.
+      - [x] Definitions of debuggers in `debuggers.toml`, or as `[[debugger]]`
+            in the settings file, and which of them are installed.
+- [x] Python: run and debug files, and tests with pytest or unittest.
+- [ ] Try debugpy, CodeLLDB and Delve. Only LLDB and GDB were installed when
+      their definitions were written.
+- [ ] Try the debugger on a real Windows and macOS.
+- [ ] Debuggers that start sessions of their own for child processes, such as
+      the one for JavaScript.
 
 ## 8. Branches, worktrees and pull requests (US16)
 

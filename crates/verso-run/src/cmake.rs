@@ -519,8 +519,25 @@ const NOT_CONFIGURED: &str =
     "This is not configured yet. Choose \"Configure\" in the list of what to run.";
 
 impl System for CMake {
-    fn marker(&self) -> &'static str {
-        "CMakeLists.txt"
+    fn markers(&self) -> &'static [&'static str] {
+        &["CMakeLists.txt"]
+    }
+
+    fn reads(&self, extension: &str) -> bool {
+        matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "c" | "cc"
+                | "cpp"
+                | "cppm"
+                | "cxx"
+                | "h"
+                | "hh"
+                | "hpp"
+                | "hxx"
+                | "inl"
+                | "ipp"
+                | "ixx"
+        )
     }
 
     fn name(&self) -> &'static str {
