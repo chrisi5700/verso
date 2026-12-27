@@ -4,9 +4,11 @@
 
 use crate::presets::{self, Presets};
 use crate::{
-    Kind, Mode, Modes, Outcome, Spot, Step, System, Task, What, ask_step, read_json, visual_studio,
+    Kind, Mode, Modes, Outcome, Program, Spot, Step, System, Task, What, ask_step, read_json,
+    visual_studio,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -630,6 +632,62 @@ impl System for CMake {
         })
     }
 
+    fn language(&self) -> &'static str {
+        "cpp"
+    }
+
+    fn build_only(&self, task: &Task) -> Vec<Step> {
+        // The last one runs what the others built.
+        let count = task.steps.len().saturating_sub(1);
+        task.steps[..count].to_vec()
+    }
+
+    fn programs(&self, task: &Task) -> Result<Vec<Program>, String> {
+        let step = task.steps.last().ok_or("There is nothing to run.")?;
+        if task.kind == Kind::Program {
+            let path = PathBuf::from(&step.program);
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            return Ok(vec![Program {
+                name: name.into_owned(),
+                path,
+                arguments: step.arguments.clone(),
+                folder: step.folder.clone(),
+                environment: BTreeMap::new(),
+            }]);
+        }
+        let mut step = step.clone();
+        step.arguments.push("--show-only=json-v1".into());
+        let tests = read_json(&ask_step(&step)?, "what CTest says")?;
+        let tests = tests["tests"].as_array().into_iter().flatten();
+        let programs = tests.filter_map(|test| {
+            let property = |name: &str| {
+                let all = test["properties"].as_array()?;
+                let property = all.iter().find(|property| property["name"] == name)?;
+                Some(&property["value"])
+            };
+            if property("DISABLED").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            // It has none if it was not built.
+            let mut command = test["command"].as_array()?.iter().filter_map(Value::as_str);
+            let path = PathBuf::from(command.next()?);
+            let folder = property("WORKING_DIRECTORY").and_then(Value::as_str);
+            let set = property("ENVIRONMENT").and_then(Value::as_array);
+            let set = set.into_iter().flatten().filter_map(Value::as_str);
+            let set = set.filter_map(|set| set.split_once('='));
+            Some(Program {
+                name: test["name"].as_str()?.to_owned(),
+                path,
+                arguments: command.map(str::to_owned).collect(),
+                folder: folder.map_or(step.folder.clone(), PathBuf::from),
+                environment: set
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect(),
+            })
+        });
+        Ok(programs.collect())
+    }
+
     fn outcome(&self, line: &str) -> Option<Outcome> {
         // Such as " 1/12 Test  #3: name .......   Passed    0.01 sec".
         let (before, rest) = line.split_once(" Test ")?;
@@ -710,6 +768,17 @@ mod tests {
         assert!(run(&at("checks.cpp", What::Test("Good.One".into()))));
         assert!(!run(&at("checks.cpp", What::Test("Bad.One".into()))));
         assert!(!run(&at("checks.cpp", What::Test("Missing".into()))));
+        let bad = at("checks.cpp", What::Test("Bad.One".into()));
+        let programs = bad.programs().unwrap();
+        assert_eq!((programs.len(), bad.steps_before_debugging().len()), (1, 1));
+        assert!(programs[0].path.is_file() && programs[0].folder.is_dir());
+        assert_eq!(programs[0].arguments, ["bad"]);
+        assert_eq!(at("app.cpp", What::Main).programs().unwrap()[0].name, "app");
+        assert!(
+            at("checks.cpp", What::Test("Missing".into()))
+                .programs()
+                .is_err()
+        );
         let read = output.iter().filter_map(|line| CMake.outcome(line));
         let read: Vec<_> = read.map(|outcome| (outcome.name, outcome.passed)).collect();
         assert_eq!(read, [("Good.One".into(), true), ("Bad.One".into(), false)]);

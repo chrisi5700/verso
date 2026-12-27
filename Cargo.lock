@@ -8843,6 +8843,7 @@ dependencies = [
 name = "verso-run"
 version = "0.1.0"
 dependencies = [
+ "object",
  "regex",
  "serde_json",
  "tempfile",

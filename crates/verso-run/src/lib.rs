@@ -6,11 +6,13 @@
 
 mod cargo;
 mod cmake;
+mod debug;
 mod output;
 mod presets;
 mod process;
 mod visual_studio;
 
+pub use debug::Program;
 pub use output::{Place, place};
 pub use process::run;
 
@@ -46,6 +48,15 @@ pub trait System: Sync {
     fn prepare(&self, _folder: &Path, _mode: &str) -> Option<Task> {
         None
     }
+
+    /// The language of the programs, as debuggers call it.
+    fn language(&self) -> &'static str;
+
+    /// The steps of a task that only build what it runs.
+    fn build_only(&self, task: &Task) -> Vec<Step>;
+
+    /// What a task runs once that is built.
+    fn programs(&self, task: &Task) -> Result<Vec<Program>, String>;
 
     /// Reads the result of one test from a line of output.
     fn outcome(&self, line: &str) -> Option<Outcome>;
@@ -281,6 +292,17 @@ fn projects(root: &Path) -> Vec<(&'static dyn System, PathBuf)> {
         }
     }
     found
+}
+
+/// The languages of the projects, as debuggers call them.
+pub fn languages(root: &Path) -> Vec<&'static str> {
+    let mut languages = Vec::new();
+    for (system, _) in projects(root) {
+        if !languages.contains(&system.language()) {
+            languages.push(system.language());
+        }
+    }
+    languages
 }
 
 /// The name under which the mode of a project is kept.

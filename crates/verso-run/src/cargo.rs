@@ -1,7 +1,11 @@
 //! Rust projects.
 
-use crate::{Kind, Mode, Modes, Outcome, Spot, Step, System, Task, What, ask, read_json};
+use crate::debug::library_paths;
+use crate::{
+    Kind, Mode, Modes, Outcome, Program, Spot, Step, System, Task, What, ask, ask_step, read_json,
+};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub struct Cargo;
@@ -166,6 +170,23 @@ fn program(folder: &Path, package: &Package, target: &Target, profile: &Profile)
     }
 }
 
+/// What Cargo is told to do.
+fn action(step: &Step) -> &str {
+    step.arguments.first().map_or("", |action| action)
+}
+
+/// The same with another action and one option more.
+fn with_option(step: &Step, action: &str, option: &str) -> Step {
+    let mut step = step.clone();
+    if let Some(first) = step.arguments.first_mut() {
+        *first = action.to_owned();
+    }
+    let own = step.arguments.iter().position(|word| word == "--");
+    let end = own.unwrap_or(step.arguments.len());
+    step.arguments.insert(end, option.to_owned());
+    step
+}
+
 /// The path of the module in a file, seen from the file its target starts
 /// with.
 fn module(start: &Path, path: &Path) -> Option<Vec<String>> {
@@ -286,6 +307,69 @@ impl System for Cargo {
             spot: None,
             system: Some(&Cargo),
         })
+    }
+
+    fn language(&self) -> &'static str {
+        "rust"
+    }
+
+    fn build_only(&self, task: &Task) -> Vec<Step> {
+        let steps = task.steps.iter().filter_map(|step| match action(step) {
+            "test" => Some(with_option(step, "test", "--no-run")),
+            "build" => Some(step.clone()),
+            _ => None,
+        });
+        steps.collect()
+    }
+
+    fn programs(&self, task: &Task) -> Result<Vec<Program>, String> {
+        const REPORT: &str = "--message-format=json";
+        let step = task.steps.last().ok_or("There is nothing to run.")?;
+        let tests = action(step) == "test";
+        let own = step.arguments.iter().skip_while(|word| *word != "--");
+        let mut arguments: Vec<_> = own.skip(1).cloned().collect();
+        // Everything is built, so this only says where it is.
+        let asked = match tests {
+            true => with_option(step, "test", "--no-run"),
+            false => step.clone(),
+        };
+        let asked = with_option(&asked, if tests { "test" } else { "build" }, REPORT);
+        let said = ask_step(&asked)?;
+        if tests && arguments.iter().any(|word| word == "--exact") {
+            // What a single test prints is worth seeing before it ends.
+            arguments.push("--nocapture".into());
+        }
+        let libraries = ask("rustc", &["--print", "target-libdir"], &step.folder);
+        let libraries = String::from_utf8(libraries.unwrap_or_default()).unwrap_or_default();
+        let messages = said.split(|byte| *byte == b'\n');
+        let messages = messages.filter_map(|line| serde_json::from_slice::<Value>(line).ok());
+        let programs = messages.filter_map(|message| {
+            // Programs that tests start are built too.
+            if tests && message["profile"]["test"].as_bool() != Some(true) {
+                return None;
+            }
+            let path = PathBuf::from(message["executable"].as_str()?);
+            let package = Path::new(message["manifest_path"].as_str()?).parent()?;
+            let near = path.parent()?;
+            let folders = [near, &near.join("deps"), Path::new(libraries.trim())];
+            let mut environment = BTreeMap::from([(
+                "CARGO_MANIFEST_DIR".to_owned(),
+                package.display().to_string(),
+            )]);
+            environment.extend(library_paths(&folders));
+            Some(Program {
+                name: message["target"]["name"].as_str()?.to_owned(),
+                arguments: arguments.clone(),
+                // As Cargo does it itself.
+                folder: match tests {
+                    true => package.to_owned(),
+                    false => step.folder.clone(),
+                },
+                environment,
+                path,
+            })
+        });
+        Ok(programs.collect())
     }
 
     fn outcome(&self, line: &str) -> Option<Outcome> {
@@ -425,6 +509,65 @@ mod tests {
         arguments.extend(options);
         crate::ask_step(&cargo(&root, true, arguments)).unwrap();
         assert!(root.join("target").join(WITH_DEBUG).is_dir());
+    }
+
+    #[test]
+    fn what_a_debugger_starts_is_found() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let manifest = "[workspace]\n[package]\nname = \"one\"\nedition = \"2024\"\n\
+                        [profile.bare]\ninherits = \"dev\"\ndebug = false\nstrip = true\n";
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        for folder in ["src", "tests"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("tests/all.rs"), "#[test]\nfn works() {}\n").unwrap();
+        let run = |step: &Step| {
+            let terminal = verso_terminal::Terminal::new(Default::default());
+            assert_eq!(crate::run(step, &terminal, &mut |_| {}), Ok(true));
+        };
+        let programs = |task: &Task| {
+            assert_eq!(task.language(), Some("rust"));
+            task.steps_before_debugging().iter().for_each(&run);
+            task.programs().unwrap()
+        };
+        let main = |mode: &str| {
+            let chosen = Chosen::from([("Cargo".to_owned(), mode.to_owned())]);
+            let spot = Spot {
+                path: root.join("src/main.rs"),
+                what: What::Main,
+            };
+            programs(&crate::task_at(&root, &spot, &chosen).unwrap()).remove(0)
+        };
+        let program = main("dev");
+        assert!(program.path.is_file() && program.arguments.is_empty());
+        assert_eq!((&program.name[..], &program.folder), ("one", &root));
+        assert_eq!(program.has_symbols(), Some(true));
+        if cfg!(target_os = "linux") {
+            assert_eq!(main("bare").has_symbols(), Some(false));
+        }
+
+        let spot = Spot {
+            path: root.join("tests/all.rs"),
+            what: What::Test("works".into()),
+        };
+        let test = crate::task_at(&root, &spot, &Chosen::new()).unwrap();
+        assert_eq!(
+            test.steps_before_debugging()[0].to_string(),
+            "cargo test -p one --test all --no-run -- works --exact"
+        );
+        let found = programs(&test);
+        // Not the program, which is built along.
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "all");
+        assert_eq!(found[0].arguments, ["works", "--exact", "--nocapture"]);
+
+        let tasks = crate::tasks(&root, &Chosen::new()).0;
+        let of = |kind| tasks.iter().find(|task| task.kind == kind).unwrap();
+        assert_eq!(programs(of(Kind::Tests)).len(), 2);
+        assert_eq!(of(Kind::Build).language(), None);
+        assert_eq!(Task::custom("ls", &root, false).language(), None);
     }
 
     #[test]
