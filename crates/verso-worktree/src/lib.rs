@@ -6,6 +6,7 @@
 //! where the branch was, so that it can be put back.
 
 mod branch;
+mod check;
 mod commit;
 mod remote;
 
@@ -13,6 +14,7 @@ pub use branch::{Join, create, delete, go_back, join, rename, start};
 pub use commit::{Files, commit, uncommit};
 pub use remote::{Push, fetch, fetch_request, pull, push};
 
+use check::{Change, check_branch, check_clean, check_idle, check_others, check_tip};
 use std::ffi::OsStr;
 use std::path::Path;
 use verso_core::git_command;
@@ -62,23 +64,20 @@ fn finish(output: std::io::Result<std::process::Output>) -> Done {
     })
 }
 
-fn check_clean(tree: &Path) -> Done {
-    let status = Repository::discover(tree).and_then(|tree| tree.status());
-    let status = status.map_err(|error| error.to_string())?;
-    let files = status.tracked.len() + status.untracked.len() + status.conflicted.len();
-    match files {
-        0 => Ok(()),
-        1 => Err("It has an uncommitted file.".into()),
-        _ => Err(format!("It has {files} uncommitted files.")),
-    }
-}
-
 /// Shows something else in a worktree without uncommitted files.
 pub fn check_out(tree: &Path, target: &Target) -> Done {
     check_clean(tree)?;
-    match target {
+    let commit = match target {
         // Git has no way to say that no more options follow.
-        Target::Branch(name) if name.starts_with('-') => Err(format!("{name} is not a branch.")),
+        Target::Branch(name) if name.starts_with('-') => {
+            return Err(format!("{name} is not a branch."));
+        }
+        Target::Branch(name) => tip(tree, &format!("refs/heads/{name}"))?,
+        Target::Remote { remote, name } => tip(tree, &format!("refs/remotes/{remote}/{name}"))?,
+        Target::Commit(commit) => tip(tree, commit)?,
+    };
+    check_others(tree, &Change::Show(&commit))?;
+    match target {
         Target::Branch(name) => run(tree, ["switch", "--quiet", "--no-guess", name]),
         Target::Remote { remote, name } => {
             let from = format!("{remote}/{name}");
@@ -151,13 +150,5 @@ fn tip(directory: &Path, name: &str) -> Result<String, String> {
     match output.status.success() {
         true => Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned()),
         false => Err(format!("{name} has no commit.")),
-    }
-}
-
-/// Fails if something has moved since the user looked.
-fn check_tip(directory: &Path, name: &str, expected: &str) -> Done {
-    match tip(directory, name)? == expected {
-        true => Ok(()),
-        false => Err(format!("{name} has changed in the meantime.")),
     }
 }

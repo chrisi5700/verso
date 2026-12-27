@@ -1,4 +1,5 @@
-use crate::{Done, check_clean, check_tip, run, tip};
+use crate::{Change, Done, check_branch, check_clean, check_idle, check_others, check_tip};
+use crate::{run, tip};
 use std::path::Path;
 
 fn full(branch: &str) -> String {
@@ -42,14 +43,29 @@ pub enum Join {
     RebaseWithout(String),
 }
 
-/// Brings the commits of `other` into the branch a worktree has. If that needs a
-/// decision about a conflict, everything stays as it was.
+/// Brings the commits of `other` into `branch`, which a worktree has. If that
+/// needs a decision about a conflict, everything stays as it was.
 ///
 /// Returns where the branch was and where it is now.
-pub fn join(tree: &Path, other: &str, how: &Join) -> Result<(String, String), String> {
+pub fn join(
+    tree: &Path,
+    branch: &str,
+    other: &str,
+    how: &Join,
+) -> Result<(String, String), String> {
+    // What waits there would be given up if this fails.
+    check_idle(tree)?;
+    check_branch(tree, branch)?;
     check_clean(tree)?;
     let before = tip(tree, "HEAD")?;
     let other = tip(tree, other)?;
+    check_others(
+        tree,
+        &match how {
+            Join::Merge => Change::Merge(&other),
+            Join::Rebase | Join::RebaseWithout(_) => Change::Rebase(&other),
+        },
+    )?;
     let rebase = ["rebase", "--quiet", "--no-autostash"];
     let (work, abort) = match how {
         Join::Merge => (vec!["merge", "--quiet", "--no-edit", &other], "merge"),
@@ -60,7 +76,7 @@ pub fn join(tree: &Path, other: &str, how: &Join) -> Result<(String, String), St
         }
     };
     if let Err(why) = run(tree, work) {
-        // Fails if it had not begun, and then there is nothing to go back from.
+        // Fails if it had not begun. Nothing else was under way.
         let _ = run(tree, [abort, "--abort"]);
         check_tip(tree, "HEAD", &before)?;
         return Err(format!("Nothing was changed. {why}"));
@@ -72,5 +88,6 @@ pub fn join(tree: &Path, other: &str, how: &Join) -> Result<(String, String), St
 pub fn go_back(tree: &Path, now: &str, before: &str) -> Done {
     check_clean(tree)?;
     check_tip(tree, "HEAD", now)?;
+    check_others(tree, &Change::Show(before))?;
     run(tree, ["reset", "--quiet", "--keep", before])
 }

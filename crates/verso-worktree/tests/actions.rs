@@ -74,35 +74,35 @@ fn joining_leaves_no_trace_when_there_is_a_conflict() {
     git(&root, &["switch", "-q", "main"]);
     step(&root, "c.txt", "c\n");
     git(&root, &["switch", "-q", "feat"]);
-    let (was, now) = join(&root, "main", &Join::Merge).unwrap();
+    let (was, now) = join(&root, "feat", "main", &Join::Merge).unwrap();
     assert_eq!(was, before);
     assert_eq!(git(&root, &["rev-parse", "HEAD^1"]), before);
     // Merging again changes nothing.
-    let again = join(&root, "main", &Join::Merge).unwrap();
+    let again = join(&root, "feat", "main", &Join::Merge).unwrap();
     assert_eq!(again, (now.clone(), now.clone()));
     go_back(&root, &now, &before).unwrap();
     assert!(!root.join("c.txt").exists() && root.join("b.txt").exists());
     assert!(go_back(&root, &now, &before).is_err());
-    join(&root, "main", &Join::Merge).unwrap();
+    join(&root, "feat", "main", &Join::Merge).unwrap();
 
     git(&root, &["switch", "-q", "main"]);
     let main = step(&root, "b.txt", "other\n");
     git(&root, &["switch", "-q", "feat"]);
     let before = git(&root, &["rev-parse", "HEAD"]);
     for how in [Join::Merge, Join::Rebase] {
-        let why = join(&root, "main", &how).unwrap_err();
+        let why = join(&root, "feat", "main", &how).unwrap_err();
         assert!(why.starts_with("Nothing was changed"), "{why}");
         assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
         assert_eq!(git(&root, &["branch", "--show-current"]), "feat");
         assert_eq!(git(&root, &["status", "--short"]), "");
     }
     save(&root, "a.txt", "edited\n");
-    assert!(join(&root, "main", &Join::Rebase).is_err());
+    assert!(join(&root, "feat", "main", &Join::Rebase).is_err());
     git(&root, &["checkout", "-q", "a.txt"]);
 
     git(&root, &["switch", "-qc", "clean", "main~1"]);
     step(&root, "d.txt", "d\n");
-    join(&root, "main", &Join::Rebase).unwrap();
+    join(&root, "clean", "main", &Join::Rebase).unwrap();
     assert_eq!(git(&root, &["rev-parse", "HEAD~1"]), main);
 }
 
@@ -132,17 +132,17 @@ fn a_commit_has_only_what_was_chosen() {
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::write(&hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(commit(&root, "Two", &files).unwrap_err(), "no");
+        assert_eq!(commit(&root, "main", "Two", &files).unwrap_err(), "no");
         assert_eq!(git(&root, &["status", "--short"]), status);
         std::fs::remove_file(&hook).unwrap();
     }
-    let made = commit(&root, "# Two\n\nText\n", &files).unwrap();
+    let made = commit(&root, "main", "# Two\n\nText\n", &files).unwrap();
     assert_eq!(git(&root, &["rev-parse", "HEAD"]), made);
     assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "# Two");
     assert_eq!(in_last(&root), "gone.txt\nnew [1].txt");
 
     // What is staged is still exactly that.
-    commit(&root, "Staged", &Files::Staged).unwrap();
+    commit(&root, "main", "Staged", &Files::Staged).unwrap();
     assert_eq!(git(&root, &["show", "HEAD:a.txt"]), "staged");
     let made = git(&root, &["rev-parse", "HEAD"]);
     uncommit(&root, &made).unwrap();
@@ -150,8 +150,8 @@ fn a_commit_has_only_what_was_chosen() {
     assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "a.txt");
     let text = std::fs::read_to_string(root.join("a.txt")).unwrap();
     assert_eq!(text, "staged\nnot staged\n");
-    assert!(commit(&root, "", &Files::Staged).is_err());
-    assert!(commit(&root, "None", &Files::Listed(Vec::new())).is_err());
+    assert!(commit(&root, "main", "", &Files::Staged).is_err());
+    assert!(commit(&root, "main", "None", &Files::Listed(Vec::new())).is_err());
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn commits_that_were_squashed_are_left_behind() {
     git(&root, &["commit", "-qm", "Below (#1)"]);
     git(&root, &["update-ref", "refs/pull/2/head", "above"]);
     git(&root, &["switch", "-q", "above"]);
-    join(&root, "main", &Join::RebaseWithout(old)).unwrap();
+    join(&root, "above", "main", &Join::RebaseWithout(old)).unwrap();
     let titles = git(&root, &["log", "--format=%s"]);
     assert_eq!(titles, "above.txt\nBelow (#1)\na.txt");
 
@@ -240,4 +240,116 @@ fn commits_that_were_squashed_are_left_behind() {
         git(&root, &["log", "-1", "--format=%s", "pr/2"]),
         "above.txt"
     );
+}
+
+/// `main` ignores a file that `feat` has, and there is one.
+fn with_ignored(directory: &Path, name: &str) -> PathBuf {
+    let root = sample(directory, name);
+    step(&root, ".gitignore", ".env\nkeys\n");
+    git(&root, &["switch", "-qc", "feat"]);
+    std::fs::create_dir(root.join("keys")).unwrap();
+    save(&root, ".env", "theirs\n");
+    save(&root, "keys/a", "theirs\n");
+    git(&root, &["add", "-f", ".env", "keys/a"]);
+    git(&root, &["commit", "-qm", "Settings"]);
+    git(&root, &["switch", "-q", "main"]);
+    save(&root, ".env", "mine\n");
+    root
+}
+
+#[test]
+fn files_that_git_ignores_are_not_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = with_ignored(directory.path(), "one");
+    let kept = |root: &Path| {
+        assert_eq!(git(root, &["status", "--short"]), "");
+        std::fs::read_to_string(root.join(".env")).unwrap() == "mine\n"
+    };
+    let feat = Target::Branch("feat".into());
+    let refused = |done: Result<(), String>| {
+        let why = done.unwrap_err();
+        assert!(why.contains(".env, which is not in Git"), "{why}");
+    };
+    refused(check_out(&root, &feat));
+    let joined = |how: &Join| join(&root, "main", "feat", how).map(|_| ());
+    refused(joined(&Join::Merge));
+    refused(joined(&Join::Rebase));
+    // Also if both have something new.
+    let before = step(&root, "b.txt", "b\n");
+    refused(joined(&Join::Merge));
+    refused(joined(&Join::Rebase));
+    assert!(kept(&root));
+    // A file in the place of a folder.
+    std::fs::remove_file(root.join(".env")).unwrap();
+    save(&root, "keys", "mine\n");
+    let why = check_out(&root, &feat).unwrap_err();
+    assert!(why.contains("keys, which"), "{why}");
+    std::fs::remove_file(root.join("keys")).unwrap();
+
+    // Others are not in the way.
+    let (_, now) = join(&root, "main", "feat", &Join::Merge).unwrap();
+    go_back(&root, &now, &before).unwrap();
+    assert!(!root.join(".env").exists());
+
+    // Going back would bring back a file that is ignored since.
+    git(&root, &["switch", "-q", "feat"]);
+    let with = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["rm", "-q", ".env"]);
+    git(&root, &["commit", "-qm", "Without"]);
+    let without = git(&root, &["rev-parse", "HEAD"]);
+    save(&root, ".env", "mine\n");
+    refused(go_back(&root, &without, &with));
+    assert!(kept(&root));
+}
+
+#[test]
+fn pulling_spares_ignored_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = with_ignored(directory.path(), "one");
+    let origin = directory.path().join("origin.git");
+    let path = origin.to_str().unwrap();
+    git(&root, &["init", "-q", "--bare", "-b", "main", path]);
+    git(&root, &["remote", "add", "origin", path]);
+    git(&root, &["push", "-q", "origin", "feat:main"]);
+    let why = pull(&root, Some(&root), "origin", "main").unwrap_err();
+    assert!(why.contains("not in Git"), "{why}");
+    let text = std::fs::read_to_string(root.join(".env")).unwrap();
+    assert_eq!(text, "mine\n");
+}
+
+#[test]
+fn nothing_happens_to_another_branch_or_an_unfinished_merge() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = sample(directory.path(), "project");
+    git(&root, &["switch", "-qc", "feat"]);
+    step(&root, "b.txt", "b\n");
+    git(&root, &["switch", "-qc", "third", "main"]);
+    let third = step(&root, "c.txt", "c\n");
+
+    // An agent has switched while the user was asked.
+    let why = join(&root, "main", "feat", &Join::Merge).unwrap_err();
+    assert!(why.contains("main is not checked out"), "{why}");
+    save(&root, "c.txt", "edited\n");
+    let files = Files::Listed(vec![RepoPath::from("c.txt")]);
+    assert!(commit(&root, "main", "No", &files).is_err());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), third);
+    git(&root, &["checkout", "-q", "c.txt"]);
+
+    // A merge whose result is the same as before has a clean status.
+    let ours = [
+        "merge",
+        "-q",
+        "--no-commit",
+        "--no-ff",
+        "-s",
+        "ours",
+        "feat",
+    ];
+    git(&root, &ours);
+    assert_eq!(git(&root, &["status", "--short"]), "");
+    for how in [Join::Merge, Join::Rebase] {
+        let why = join(&root, "third", "main", &how).unwrap_err();
+        assert!(why.contains("merge is not finished"), "{why}");
+    }
+    git(&root, &["rev-parse", "MERGE_HEAD"]);
 }

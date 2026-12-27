@@ -1,4 +1,4 @@
-use crate::{Done, finish, git_command, tip};
+use crate::{Change, Done, check_branch, check_others, finish, git_command, tip};
 use std::path::Path;
 
 /// How a branch goes to a remote.
@@ -44,6 +44,8 @@ pub fn pull(repository: &Path, tree: Option<&Path>, remote: &str, branch: &str) 
             run(repository, &["fetch", "--quiet", remote, &from])?;
             // The same commit under its own name, for a clear message.
             let new = tip(repository, &there)?;
+            check_branch(tree, branch)?;
+            check_others(tree, &Change::Merge(&new))?;
             run(tree, &["merge", "--quiet", "--ff-only", &new]).map_err(explain)
         }
         None => {

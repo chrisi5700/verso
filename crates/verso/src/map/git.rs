@@ -36,6 +36,8 @@ pub(super) struct Rename {
 
 pub(super) struct NewCommit {
     pub tree: PathBuf,
+    /// What was checked out there when the reader began.
+    branch: String,
     message: Entity<TextareaState>,
     /// Whether to take what is staged instead of whole files.
     staged: bool,
@@ -790,7 +792,7 @@ impl MapView {
         let join = move |this: &mut Self, cx: &mut Context<Self>| {
             let at = tree.clone();
             let work = move || {
-                let (before, now) = verso_worktree::join(&at, &other, &how)?;
+                let (before, now) = verso_worktree::join(&at, &name, &other, &how)?;
                 let text = match rebase {
                     true => format!("{name} is on top of {what} now."),
                     false => format!("{name} has everything from {what}."),
@@ -834,7 +836,7 @@ impl MapView {
         self.ask(question, window, cx, move |this, cx| {
             let at = tree.clone();
             let work = move || {
-                let (before, now) = verso_worktree::join(&at, &tip, &Join::Merge)?;
+                let (before, now) = verso_worktree::join(&at, &base.name, &tip, &Join::Merge)?;
                 let text = format!("{name} is merged into {}.", base.name);
                 Ok((text, Some(Undo::Join(at, now, before))))
             };
@@ -873,6 +875,7 @@ impl MapView {
         message.update(cx, |message, cx| message.focus(window, cx));
         self.sheet = Sheet::Commit(NewCommit {
             tree: path,
+            branch: branch.to_owned(),
             message,
             staged,
             without: HashSet::new(),
@@ -897,10 +900,10 @@ impl MapView {
                 Files::Listed(files.filter(|path| !new.without.contains(path)).collect())
             }
         };
-        let path = tree.path.clone();
+        let (path, branch) = (tree.path.clone(), new.branch.clone());
         let at = path.clone();
         let work = move || {
-            let commit = verso_worktree::commit(&at, &message, &files)?;
+            let commit = verso_worktree::commit(&at, &branch, &message, &files)?;
             let text = format!("Committed as {}.", brief(&commit));
             Ok((text, Some(Undo::Commit(at, commit))))
         };

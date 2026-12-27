@@ -1,4 +1,4 @@
-use crate::{Done, check_tip, finish, git_command, run, tip};
+use crate::{Done, check_branch, check_tip, finish, git_command, run, tip};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,8 +22,9 @@ fn on_disk(paths: &[RepoPath]) -> Result<Vec<PathBuf>, String> {
     paths.collect()
 }
 
-/// Commits, and returns the new commit.
-pub fn commit(tree: &Path, message: &str, files: &Files) -> Result<String, String> {
+/// Commits to the branch a worktree has, and returns the new commit.
+pub fn commit(tree: &Path, branch: &str, message: &str, files: &Files) -> Result<String, String> {
+    check_branch(tree, branch)?;
     let status = Repository::discover(tree).and_then(|tree| tree.status());
     let status = status.map_err(|error| error.to_string())?;
     if !status.conflicted.is_empty() {
