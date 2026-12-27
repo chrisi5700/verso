@@ -430,8 +430,8 @@ impl VersoWindow {
 
     /// Starts the language server for a file the reader looks at.
     pub(crate) fn prepare_language(&self, file: &ChangedFile) {
-        // Tests must not start one.
-        if cfg!(test) || file.outside || file.commit.is_some() {
+        // Tests must not start one, and out of view none is needed.
+        if cfg!(test) || !self.is_active() || file.outside || file.commit.is_some() {
             return;
         }
         let languages = self.languages.clone();

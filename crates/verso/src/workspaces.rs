@@ -1,6 +1,10 @@
 //! The worktrees open in one window. Each has its own files, edits and chats,
 //! and goes on working while another one is shown.
 
+mod calls;
+
+pub(crate) use calls::agent_called;
+
 use crate::agent::News;
 use crate::builds;
 use crate::map::{MapEvent, MapView};
@@ -194,6 +198,9 @@ impl Workspaces {
             }),
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
                 WindowEvent::GoToAgent(session) => this.go_to_agent(*session, window, cx),
+                WindowEvent::GoToAddress(address) => this.go_to_address(address, window, cx),
+                WindowEvent::Call(chat, call) => this.call(*chat, call.clone(), window, cx),
+                WindowEvent::Report(chat, to, text) => this.report(*chat, to, text, cx),
                 WindowEvent::GoToOutput(root) => this.go(root, What::Output, window, cx),
                 WindowEvent::Go(path, chat) => this.go(path, What::Chat(*chat), window, cx),
                 WindowEvent::Open(repository) => this.open_folder(repository, window, cx),
@@ -240,6 +247,7 @@ impl Workspaces {
     /// agents in the others want.
     fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tell_news(window, cx);
+        self.note_agents(cx);
         let occupied = self.open.iter().filter_map(|open| {
             let why = open.view.read(cx).is_occupied(cx)?;
             Some((open.root.clone(), why))

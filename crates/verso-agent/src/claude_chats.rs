@@ -6,7 +6,8 @@
 //! whatever looks unfamiliar is passed over.
 
 use crate::conversation::on_branch;
-use crate::{Conversation, Event, Notice, Side, claude, image_names};
+use crate::letters::Letter;
+use crate::{Conversation, Event, Item, Notice, Side, claude, image_names};
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -145,7 +146,8 @@ fn chat(file: PathBuf, open: &HashSet<String>) -> Option<Chat> {
         .chain(end.split(|b| *b == b'\n'));
     for record in lines.filter_map(|line| serde_json::from_slice::<Value>(line).ok()) {
         if first.is_none() && record["isSidechain"] != true {
-            first = said(&record);
+            let text = said(&record);
+            first = text.map(|text| Letter::open(&text).map_or(text, |letter| letter.text));
         }
         if let Some(name) = record["gitBranch"].as_str() {
             name.clone_into(&mut branch);
@@ -294,7 +296,10 @@ pub fn open_chat(chat: &Chat, root: &Path) -> io::Result<Conversation> {
         if let Some(text) = said(record) {
             match text.starts_with("[Request interrupted by user") {
                 true => drop(talk.apply(Event::Note("Stopped".into()))),
-                false => talk.recall(text),
+                false => match Letter::open(&text) {
+                    Some(letter) => talk.recall(Item::From(letter)),
+                    None => talk.recall(Item::User(text)),
+                },
             }
         }
         for event in claude::events(record, root) {

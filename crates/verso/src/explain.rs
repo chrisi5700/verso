@@ -359,6 +359,7 @@ mod tests {
             name: name.into(),
             summary: String::new(),
             path: None,
+            sends: None,
             detail: detail.into(),
             output: output.into(),
             state: ToolState::Done,

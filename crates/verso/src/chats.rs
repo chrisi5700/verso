@@ -7,7 +7,9 @@ use crate::reviewed::Fingerprint;
 use crate::search::repo_path;
 use crate::settings;
 use crate::theme::{self, rgb, ui};
-use crate::window::{Layout, TabStrip, VersoWindow, close_button, command_icon, tab, warn};
+use crate::window::{
+    Layout, TabStrip, VersoWindow, WindowEvent, close_button, command_icon, tab, warn,
+};
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, EntityId, FocusHandle, MouseButton,
     PromptLevel, Subscription, Task, Window, div, prelude::*, svg,
@@ -16,16 +18,19 @@ use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use verso_agent::{Chat, Conversation};
+use verso_agent::{Chat, Conversation, Letter};
 
 /// The mark of the agent's maker. Every chat is with Claude for now.
 pub(crate) const CLAUDE_ICON: &str = "icons/claude.svg";
 const SIDE_ICON: &str = "icons/git-fork.svg";
+const HELPER_ICON: &str = "icons/bot.svg";
 
 pub(crate) struct Chats {
     /// Never empty.
     tabs: Vec<ChatTab>,
     current: usize,
+    /// The one that commands are about. It differs while a subagent is shown.
+    main: usize,
     folder: Option<Folder>,
     /// Around everything that belongs to the chats.
     pub focus: FocusHandle,
@@ -42,6 +47,21 @@ pub(crate) struct Chats {
 struct ChatTab {
     pane: Entity<AgentPane>,
     _events: [Subscription; 2],
+}
+
+impl ChatTab {
+    fn new(pane: Entity<AgentPane>, window: &mut Window, cx: &mut Context<VersoWindow>) -> Self {
+        let events = [
+            cx.observe(&pane, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&pane, window, |this, pane, event, window, cx| {
+                this.follow_agent(pane, event, window, cx);
+            }),
+        ];
+        Self {
+            pane,
+            _events: events,
+        }
+    }
 }
 
 /// Where the chats of one repository are kept, each in a file of its own.
@@ -135,6 +155,7 @@ impl Chats {
         let mut chats = Self {
             tabs: Vec::new(),
             current,
+            main: current,
             folder,
             focus: cx.focus_handle(),
             focused: false,
@@ -147,7 +168,7 @@ impl Chats {
         }
         if chats.tabs.is_empty() {
             chats.add(root, Conversation::default(), window, cx);
-            chats.current = 0;
+            (chats.current, chats.main) = (0, 0);
         }
         chats
     }
@@ -203,19 +224,7 @@ impl Chats {
         cx: &mut Context<VersoWindow>,
     ) {
         let pane = cx.new(|cx| AgentPane::new(root.to_owned(), file, talk, window, cx));
-        let events = [
-            cx.observe(&pane, |_, _, cx| cx.notify()),
-            cx.subscribe(&pane, |this, _, event, cx| {
-                let AgentEvent::Open(path) = event;
-                let (path, outside) = repo_path(this.repository.root(), path);
-                this.go_to_file(path, outside, cx);
-            }),
-        ];
-        let tab = ChatTab {
-            pane,
-            _events: events,
-        };
-        self.tabs.insert(index, tab);
+        self.tabs.insert(index, ChatTab::new(pane, window, cx));
     }
 
     /// The chat that is shown.
@@ -252,6 +261,15 @@ impl Chats {
         self.panes(cx).any(AgentPane::is_working)
     }
 
+    /// The chat that commands are about: the one shown, or the one whose
+    /// subagent is shown.
+    fn main_index(&self, cx: &App) -> usize {
+        let shown = self.current().read(cx);
+        let parent = shown.helper_of().map(|(parent, _)| parent.entity_id());
+        let parent = parent.and_then(|parent| self.index_of(parent));
+        parent.unwrap_or(self.current)
+    }
+
     /// Whether closing the current one would change anything.
     pub fn can_close(&self, cx: &App) -> bool {
         self.tabs.len() > 1 || !self.current().read(cx).talk.is_blank()
@@ -285,8 +303,89 @@ impl Chats {
 }
 
 impl VersoWindow {
+    /// The chat that commands are about.
     pub(crate) fn agent(&self) -> &Entity<AgentPane> {
-        self.chats.current()
+        &self.chats.tabs[self.chats.main].pane
+    }
+
+    /// Shows the chat again whose subagent is shown.
+    pub(crate) fn leave_helper(&mut self) {
+        self.chats.current = self.chats.main;
+    }
+
+    fn follow_agent(
+        &mut self,
+        pane: &Entity<AgentPane>,
+        event: &AgentEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chat = pane.entity_id();
+        match event {
+            AgentEvent::Open(path) => {
+                let (path, outside) = repo_path(self.repository.root(), path);
+                self.go_to_file(path, outside, cx);
+            }
+            AgentEvent::GoTo(address) => cx.emit(WindowEvent::GoToAddress(address.clone())),
+            AgentEvent::Helper(step) => self.open_helper(pane, step, window, cx),
+            AgentEvent::Call(call) => cx.emit(WindowEvent::Call(chat, call.clone())),
+            AgentEvent::Report(to, text) => {
+                cx.emit(WindowEvent::Report(chat, to.clone(), text.clone()));
+            }
+        }
+    }
+
+    /// Shows what a subagent does, in a tab beside its chat.
+    fn open_helper(
+        &mut self,
+        pane: &Entity<AgentPane>,
+        step: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = pane.read(cx).helper_of().map(|(parent, _)| parent.clone());
+        let parent = parent.unwrap_or_else(|| pane.clone());
+        let same = |tab: &ChatTab| {
+            let of = tab.pane.read(cx).helper_of();
+            of.is_some_and(|(of, known)| *of == parent && known == step)
+        };
+        let index = self.chats.tabs.iter().position(same).or_else(|| {
+            let mut index = self.chats.index_of(parent.entity_id())? + 1;
+            let mut after = self.chats.tabs[index..].iter();
+            index += after
+                .position(|tab| tab.pane.read(cx).helper_of().is_none())
+                .unwrap_or(self.chats.len() - index);
+            let root = self.repository.root().to_owned();
+            let pane = cx.new(|cx| AgentPane::beside(root, &parent, step, window, cx));
+            let tab = ChatTab::new(pane, window, cx);
+            self.chats.tabs.insert(index, tab);
+            Some(index)
+        });
+        if let Some(index) = index {
+            self.show_chat(index, window, cx);
+        }
+    }
+
+    /// Adds a chat that begins with a message from another agent, and leaves
+    /// on screen what is there.
+    pub(crate) fn start_chat(
+        &mut self,
+        talk: Conversation,
+        letter: Letter,
+        alone: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentPane> {
+        self.chats.add(self.repository.root(), talk, window, cx);
+        let index = self.chats.len() - 1;
+        let pane = self.chats.pane(index).clone();
+        pane.update(cx, |pane, cx| pane.receive(letter, alone, cx));
+        if !self.is_active() && self.agent().read(cx).talk.is_blank() {
+            // Whoever comes here wants to see this and not an empty chat.
+            (self.chats.current, self.chats.main) = (index, index);
+        }
+        cx.notify();
+        pane
     }
 
     /// Whether commands for tabs are about the chats.
@@ -304,14 +403,15 @@ impl VersoWindow {
     }
 
     pub(crate) fn show_chat(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.chats.current = index;
         self.show_agent(cx);
-        self.agent().clone().update(cx, |pane, cx| {
+        self.chats.current = index;
+        self.chats.main = self.chats.main_index(cx);
+        self.chats.current().clone().update(cx, |pane, cx| {
             pane.focus(window, cx);
             pane.save_soon(cx);
         });
         if let Some(folder) = self.chats.folder.clone()
-            && let Some(file) = self.agent().read(cx).file()
+            && let Some(file) = self.chats.current().read(cx).file()
         {
             let name = file.file_name().unwrap_or_default().to_owned();
             // Without it, the newest chat is shown after a restart.
@@ -386,10 +486,11 @@ impl VersoWindow {
                             let blank = Conversation::default();
                             this.chats.add(this.repository.root(), blank, window, cx);
                             this.chats.current = this.chats.len() - 1;
+                            this.chats.main = this.chats.current;
                         }
                         let pane = this.agent().clone();
                         pane.update(cx, |pane, cx| pane.show(talk, window, cx));
-                        this.chats.current
+                        this.chats.main
                     }
                     (None, Err(error)) => {
                         warn("The chat could not be read", &error.to_string(), window, cx);
@@ -435,8 +536,14 @@ impl VersoWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = self.chats.tabs.iter().position(|tab| tab.pane == *pane);
-        let Some(index) = index else {
+        let shown = self.chats.current().clone();
+        // What it started goes with it.
+        self.chats.tabs.retain(|tab| {
+            let of = tab.pane.read(cx).helper_of();
+            of.is_none_or(|(of, _)| of != pane)
+        });
+        let helper_of = pane.read(cx).helper_of().map(|(of, _)| of.clone());
+        let Some(index) = self.chats.index_of(pane.entity_id()) else {
             return;
         };
         if self.chats.len() == 1 {
@@ -450,16 +557,22 @@ impl VersoWindow {
         let origin = before
             .rposition(|tab| tab.pane.read(cx).talk.side.is_none())
             .filter(|_| side);
+        let origin = match helper_of {
+            Some(of) => self.chats.index_of(of.entity_id()),
+            None => origin,
+        };
         pane.update(cx, |pane, cx| pane.discard(cx));
-        let shown = self.chats.current;
-        if index < shown || shown == self.chats.len() {
-            self.chats.current = shown.saturating_sub(1);
-        }
-        if let (true, Some(origin)) = (index == shown, origin) {
-            self.chats.current = origin;
-        }
-        if index == shown {
-            self.show_chat(self.chats.current, window, cx);
+        match self.chats.index_of(shown.entity_id()) {
+            Some(shown) => {
+                self.chats.current = shown;
+                self.chats.main = self.chats.main_index(cx);
+            }
+            None => {
+                let next = origin.unwrap_or(index.min(self.chats.len() - 1));
+                self.chats.current = next;
+                self.chats.main = next;
+                self.show_chat(next, window, cx);
+            }
         }
         cx.notify();
     }
@@ -470,12 +583,15 @@ impl VersoWindow {
         for (index, chat) in self.chats.tabs.iter().enumerate() {
             let pane = chat.pane.read(cx);
             let title = pane.talk.title().unwrap_or("New chat").to_owned();
-            let state = pane.state();
+            let state = match pane.is_helping(cx) {
+                true => Some("The subagent is working"),
+                false => pane.state(),
+            };
             let hint = match state {
                 Some(state) => format!("{title}\n{state}"),
                 None => title.clone(),
             };
-            let colour = match pane.is_working() {
+            let colour = match pane.is_working() || pane.is_helping(cx) {
                 _ if pane.talk.ask().is_some() => theme::PARTIAL,
                 true => theme::ACCENT,
                 false => theme::LINE_NUMBER,
@@ -490,7 +606,11 @@ impl VersoWindow {
             });
             let side = pane.talk.side.is_some();
             let icon = svg()
-                .path(if side { SIDE_ICON } else { CLAUDE_ICON })
+                .path(match pane.helper_of() {
+                    Some(_) => HELPER_ICON,
+                    None if side => SIDE_ICON,
+                    None => CLAUDE_ICON,
+                })
                 .flex_none()
                 .size(ui(14.))
                 .mr(ui(6.))

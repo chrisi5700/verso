@@ -71,6 +71,8 @@ pub struct Settings {
     pub changes: Files,
     /// Whether the system says when an agent stops out of view.
     pub notify: bool,
+    /// How many turns in a row agents may cause without the reader.
+    pub agent_turns: u32,
     /// Shortcuts that differ from the default. An empty one means none.
     pub shortcuts: BTreeMap<&'static str, String>,
     /// Language servers added by the user, in the form of `servers.toml`.
@@ -98,6 +100,7 @@ impl Default for Settings {
             old_code: Mode::Below,
             changes: Files::List,
             notify: true,
+            agent_turns: 20,
             shortcuts: BTreeMap::new(),
             servers: String::new(),
             agent_command: "claude".into(),
@@ -126,6 +129,7 @@ pub const CHANGES: [(&str, Files); 3] = [
     ("purpose", Files::Purpose),
 ];
 pub const QUEUE: [(&str, bool); 2] = [("on", true), ("off", false)];
+pub const AGENT_TURNS: [(&str, u32); 4] = [("5", 5), ("10", 10), ("20", 20), ("50", 50)];
 pub const NOTIFY: [(&str, bool); 2] = [("on", true), ("off", false)];
 
 impl Settings {
@@ -147,6 +151,9 @@ impl Settings {
                 }
                 "notifications" => {
                     settings.notify = reader.choice(key, item, &NOTIFY, last.notify);
+                }
+                "agent-turns" => {
+                    settings.agent_turns = reader.choice(key, item, &AGENT_TURNS, last.agent_turns);
                 }
                 "font" => {
                     for (key, item) in reader.table(key, item) {

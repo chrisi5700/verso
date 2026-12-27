@@ -19,6 +19,7 @@ mod html_view;
 mod images;
 mod keyring;
 mod language;
+mod letters;
 mod map;
 mod map_layout;
 mod markdown;

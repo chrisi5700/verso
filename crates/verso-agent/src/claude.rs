@@ -4,10 +4,11 @@
 //! SDK, not by its documentation, so they are read leniently.
 
 use crate::image_names;
+use crate::letters::{self, Reaction};
 use crate::read_only;
 use crate::{
-    Ask, Event, Image, Load, Mode, Model, Notice, Offer, Pick, Picks, Question, Reply, Skill, Tool,
-    workload,
+    Ask, Call, Event, Image, Load, Mode, Model, Notice, Offer, Pick, Picks, Question, Reply, Skill,
+    Tool, ToolState, workload,
 };
 use base64::prelude::{BASE64_STANDARD, Engine};
 use serde_json::{Value, json};
@@ -79,6 +80,8 @@ const MODES: [Mode; 6] = [
 
 /// Names the question whether a command may run now.
 const QUEUE: &str = "queue";
+/// Names the question whether a tool of Verso may be used.
+const OWN: &str = "own";
 /// In seconds. A command is refused when this is over.
 const LONGEST_WAIT: u32 = 7 * 24 * 60 * 60;
 
@@ -89,6 +92,7 @@ pub fn arguments(resume: Option<&str>, copy: bool) -> Vec<String> {
         "--input-format=stream-json",
         "--output-format=stream-json",
         "--include-partial-messages",
+        "--forward-subagent-text",
         "--permission-prompt-tool=stdio",
     ]
     .map(String::from)
@@ -123,13 +127,20 @@ fn request(id: &str, request: Value) -> Value {
 /// permissions are. Taking tools away instead would change the beginning of
 /// every request, so that nothing of the conversation is found in the cache.
 pub fn hello(guarded: bool) -> Value {
-    let mut hooks = vec![json!({
-        "matcher": "Bash|PowerShell", "hookCallbackIds": [QUEUE], "timeout": LONGEST_WAIT,
-    })];
+    let mut hooks = vec![
+        json!({
+            "matcher": "Bash|PowerShell", "hookCallbackIds": [QUEUE], "timeout": LONGEST_WAIT,
+        }),
+        json!({ "matcher": "mcp__verso__.*", "hookCallbackIds": [OWN] }),
+    ];
     if guarded {
         hooks.push(json!({ "matcher": null, "hookCallbackIds": ["read-only"] }));
     }
-    let hello = json!({ "subtype": "initialize", "hooks": { "PreToolUse": hooks } });
+    let hello = json!({
+        "subtype": "initialize",
+        "hooks": { "PreToolUse": hooks },
+        "sdkMcpServers": [letters::SERVER],
+    });
     request("hello", hello)
 }
 
@@ -368,8 +379,23 @@ pub fn reply(ask: &Ask, reply: &Reply) -> Value {
 
 /// What to write back at once, if anything.
 pub fn answer(message: &Value, read_only: bool) -> Option<Value> {
-    if message["type"] == "control_request" && message["request"]["subtype"] == "hook_callback" {
-        return Some(guard(message, read_only));
+    if message["type"] == "control_request" {
+        match message["request"]["subtype"].as_str().unwrap_or_default() {
+            "hook_callback" if message["request"]["callback_id"] == OWN => {
+                return Some(own(message, read_only));
+            }
+            "hook_callback" => return Some(guard(message, read_only)),
+            "mcp_message" => {
+                return match letters::react(&message["request"]["message"]) {
+                    Reaction::Answer(answer) => {
+                        Some(protocol_answer(&message["request_id"], answer))
+                    }
+                    // Whoever gets the event answers it.
+                    Reaction::Wish(_) => None,
+                };
+            }
+            _ => {}
+        }
     }
     let response = &message["response"];
     let id = response["request_id"].as_str().unwrap_or_default();
@@ -381,6 +407,40 @@ pub fn answer(message: &Value, read_only: bool) -> Option<Value> {
         return Some(request("settings", json!({ "subtype": "get_settings" })));
     }
     refusal(message)
+}
+
+fn success(request: &Value, response: Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request, "response": response },
+    })
+}
+
+fn protocol_answer(request: &Value, answer: Value) -> Value {
+    success(request, json!({ "mcp_response": answer }))
+}
+
+pub fn outcome(call: &Call, outcome: Result<&str, &str>) -> Value {
+    protocol_answer(&call.request, letters::outcome(&call.id, outcome))
+}
+
+/// Allows a tool of Verso where that is not for the user to decide. The rest
+/// is checked as usual.
+fn own(message: &Value, read_only: bool) -> Value {
+    let step = &message["request"]["input"];
+    let tool = step["tool_name"].as_str().unwrap_or_default();
+    let mode = step["permission_mode"].as_str().unwrap_or_default();
+    let free = letters::is_free(tool, ["auto", UNCHECKED].contains(&mode));
+    let response = match free && !read_only {
+        true => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+            },
+        }),
+        false => json!({}),
+    };
+    success(&message["request_id"], response)
 }
 
 /// Says whether a step may go on to be checked as usual.
@@ -398,14 +458,7 @@ fn guard(message: &Value, read_only: bool) -> Value {
         }),
         None => json!({}),
     };
-    json!({
-        "type": "control_response",
-        "response": {
-            "subtype": "success",
-            "request_id": message["request_id"],
-            "response": response,
-        },
-    })
+    success(&message["request_id"], response)
 }
 
 /// Answers a request this program does not know, so that it is not waited for.
@@ -430,10 +483,25 @@ fn text(value: &Value) -> String {
 
 /// What a message means. Most kinds mean nothing to the reader.
 pub fn events(message: &Value, root: &Path) -> Vec<Event> {
-    // A helper agent's own steps are not part of this conversation.
-    if message["parent_tool_use_id"].is_string() {
-        return Vec::new();
-    }
+    let events = own_events(message, root);
+    let Some(step) = message["parent_tool_use_id"].as_str() else {
+        return events;
+    };
+    let kept = events.into_iter().filter(|event| {
+        matches!(
+            event,
+            Event::TextDone(_) | Event::Tool(_) | Event::ToolDone { .. }
+        )
+    });
+    let events = kept.map(|event| Event::Helper {
+        step: step.to_owned(),
+        event: Box::new(event),
+    });
+    events.collect()
+}
+
+/// The same without regard to whether a subagent did it.
+fn own_events(message: &Value, root: &Path) -> Vec<Event> {
     match message["type"].as_str().unwrap_or_default() {
         "system" => system(message).into_iter().collect(),
         "stream_event" => {
@@ -462,6 +530,10 @@ pub fn events(message: &Value, root: &Path) -> Vec<Event> {
                 .iter()
                 .filter_map(|block| match block["type"].as_str()? {
                     "text" => Some(Event::TextDone(text(&block["text"]))),
+                    // How a subagent hands over its answer.
+                    "tool_use" if block["name"] == "SubagentHandback" => {
+                        Some(Event::TextDone(text(&block["input"]["message"])))
+                    }
                     "tool_use" => Some(Event::Tool(tool(block, root))),
                     _ => None,
                 })
@@ -478,6 +550,17 @@ pub fn events(message: &Value, root: &Path) -> Vec<Event> {
                 output: output(&block["content"]),
             })
             .collect(),
+        "control_request" if message["request"]["subtype"] == "mcp_message" => {
+            let inner = &message["request"]["message"];
+            match letters::react(inner) {
+                Reaction::Wish(wish) => vec![Event::Call(Call {
+                    wish,
+                    request: message["request_id"].clone(),
+                    id: inner["id"].clone(),
+                })],
+                Reaction::Answer(_) => Vec::new(),
+            }
+        }
         "control_request" => ask(message, root).map(Event::Ask).into_iter().collect(),
         "control_cancel_request" => vec![Event::Withdrawn(text(&message["request_id"]))],
         "control_response" => response(&message["response"]),
@@ -492,6 +575,22 @@ fn system(message: &Value) -> Option<Event> {
             session: text(&message["session_id"]),
             model: text(&message["model"]),
             mode: text(&message["permissionMode"]),
+        }),
+        "task_started" if message["task_type"] == "local_agent" => Some(Event::HelperStarted {
+            step: text(&message["tool_use_id"]),
+            about: text(&message["description"]),
+            kind: text(&message["subagent_type"]),
+            task: text(&message["prompt"]),
+            background: message["is_backgrounded"] == true,
+        }),
+        // Also comes for commands, which are no helpers and passed over.
+        "task_notification" => Some(Event::HelperEnded {
+            step: text(&message["tool_use_id"]),
+            state: match message["status"].as_str() {
+                Some("failed") => ToolState::Failed,
+                Some("stopped") => ToolState::Stopped,
+                _ => ToolState::Done,
+            },
         }),
         "commands_changed" => Some(Event::Skills(skills(&message["commands"]))),
         "status" => Some(Event::Using {
@@ -649,6 +748,8 @@ fn summary(input: &Value, root: &Path) -> String {
         "url",
         "query",
         "description",
+        "message",
+        "title",
         "skill",
         "prompt",
     ];
@@ -688,6 +789,7 @@ fn tool(block: &Value, root: &Path) -> Tool {
         name: text(&block["name"]),
         summary: summary(input, root),
         path,
+        sends: letters::sends(block["name"].as_str().unwrap_or_default(), input),
         detail: detail(input),
         output: String::new(),
         state: crate::ToolState::Running,
@@ -752,6 +854,7 @@ fn always(request: &Value) -> Option<(String, Value)> {
                 let tool = rule["toolName"].as_str()?;
                 Some(match rule["ruleContent"].as_str() {
                     Some(content) => format!("{tool}({content})"),
+                    None if letters::starts(tool) => "every new agent".to_owned(),
                     None => format!("every {tool}"),
                 })
             });
@@ -863,8 +966,61 @@ mod tests {
         assert_eq!(step("Bash", json!({ "command": "rm a" })), (true, false));
         assert_eq!(step("Bash", json!({ "command": "ls" })), (false, false));
         let hooks = |guarded| hello(guarded)["request"]["hooks"]["PreToolUse"].clone();
-        assert_eq!(hooks(false).as_array().unwrap().len(), 1);
-        assert_eq!(hooks(true).as_array().unwrap().len(), 2);
+        assert_eq!(hooks(false).as_array().unwrap().len(), 2);
+        assert_eq!(hooks(true).as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn agents_are_started_like_subagents() {
+        let allowed = |tool: &str, mode: &str, read_only| {
+            let message = json!({
+                "type": "control_request", "request_id": "r",
+                "request": {
+                    "subtype": "hook_callback", "callback_id": OWN,
+                    "input": { "tool_name": tool, "permission_mode": mode },
+                },
+            });
+            let answer = answer(&message, read_only).unwrap();
+            let response = &answer["response"]["response"]["hookSpecificOutput"];
+            response["permissionDecision"] == "allow"
+        };
+        let start = "mcp__verso__start_agent";
+        assert!(allowed(start, "auto", false));
+        // Here the reader is asked, as for other steps.
+        assert!(!allowed(start, "default", false));
+        assert!(!allowed(start, "acceptEdits", false));
+        assert!(allowed("mcp__verso__message_agent", "default", false));
+        assert!(!allowed("mcp__verso__message_agent", "auto", true));
+    }
+
+    #[test]
+    fn a_wish_is_reported_and_answered_later() {
+        let message = |method: &str| {
+            json!({
+                "type": "control_request", "request_id": "r",
+                "request": { "subtype": "mcp_message", "server_name": "verso", "message": {
+                    "jsonrpc": "2.0", "id": 7, "method": method,
+                    "params": { "name": "list_agents", "arguments": {} },
+                } },
+            })
+        };
+        let hello = message("initialize");
+        assert_eq!(events(&hello, Path::new("/")), []);
+        let answer = |message| super::answer(message, false);
+        let answered = answer(&hello).unwrap()["response"]["response"].take();
+        assert!(answered["mcp_response"]["result"]["instructions"].is_string());
+
+        let wish = message("tools/call");
+        assert_eq!(answer(&wish), None);
+        let events = events(&wish, Path::new("/"));
+        let [Event::Call(call)] = &events[..] else {
+            panic!("{events:?}");
+        };
+        let answer = outcome(call, Ok("nobody"));
+        assert_eq!(answer["response"]["request_id"], "r");
+        let answer = &answer["response"]["response"]["mcp_response"];
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["result"]["content"][0]["text"], "nobody");
     }
 
     #[test]
@@ -886,12 +1042,22 @@ mod tests {
     }
 
     #[test]
-    fn steps_of_helpers_and_unknown_messages_are_left_out() {
+    fn steps_of_helpers_are_kept_apart_and_unknown_messages_left_out() {
         let helper = json!({
             "type": "assistant", "parent_tool_use_id": "t",
             "message": { "content": [{ "type": "text", "text": "x" }] },
         });
-        assert_eq!(events(&helper, Path::new("/")), []);
+        let step = Event::Helper {
+            step: "t".into(),
+            event: Box::new(Event::TextDone("x".into())),
+        };
+        let step = [step];
+        assert_eq!(events(&helper, Path::new("/")), step);
+        let mut answer = helper;
+        answer["message"]["content"][0] = json!({
+            "type": "tool_use", "id": "a", "name": "SubagentHandback", "input": { "message": "x" },
+        });
+        assert_eq!(events(&answer, Path::new("/")), step);
         assert_eq!(events(&json!({ "type": "new" }), Path::new("/")), []);
         assert_eq!(events(&json!(3), Path::new("/")), []);
         let unknown = json!({ "type": "control_request", "request": { "subtype": "new" } });

@@ -1,5 +1,7 @@
 use crate::claude::{Command, Progress};
-use crate::{Ask, Event, Image, Notice, Pick, Picks, Queue, Reply, Step, claude, claude_chats};
+use crate::{
+    Ask, Call, Event, Image, Notice, Pick, Picks, Queue, Reply, Step, claude, claude_chats,
+};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -155,6 +157,11 @@ impl Session {
             Some(command) => self.gate.enter(command, true),
             None => self.write(Outgoing::Other(claude::reply(ask, reply))),
         }
+    }
+
+    /// Answers what it asked Verso to do.
+    pub fn answer(&self, call: &Call, outcome: Result<&str, &str>) {
+        self.write(Outgoing::Other(claude::outcome(call, outcome)));
     }
 
     /// Changes what it uses from now on, which it reports.

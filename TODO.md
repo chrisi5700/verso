@@ -103,8 +103,12 @@ Everything below hangs off this, so it comes first.
       the comparison (US04). For now only the place is mentioned, and the agent
       reads the file as it is then.
 - [ ] Send an answer from a side chat to its original.
-- [ ] What helper agents are doing (US08). Their steps are left out for now.
-- [ ] A second agent, such as Codex.
+- [x] What subagents are doing, each in its own tab (US08).
+- [ ] Show the subagents of chats from a terminal. Their steps are left out.
+- [x] Agents start each other, also in other worktrees, and send each other
+      messages (US17).
+- [ ] Let an agent make a new worktree for the one it starts.
+- [ ] A second agent, such as Codex, with its own colour for its messages.
 
 ## 7. Models over the network
 

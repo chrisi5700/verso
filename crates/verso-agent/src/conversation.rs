@@ -1,10 +1,13 @@
-use crate::{Ask, Event, Image, Notice, Picks, image_names};
+use crate::letters::{self, Letter, Sender, Sends};
+use crate::{Ask, Event, Helper, Image, Notice, Picks, image_names};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Item {
     User(String),
+    /// A message from another agent.
+    From(Letter),
     /// Markdown.
     Agent(String),
     Tool(Tool),
@@ -19,6 +22,9 @@ pub struct Tool {
     pub summary: String,
     /// The file it is about.
     pub path: Option<PathBuf>,
+    /// The message to another agent that it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends: Option<Sends>,
     pub detail: String,
     pub output: String,
     pub state: ToolState,
@@ -41,6 +47,26 @@ pub enum ToolState {
 pub struct Queued {
     pub id: u64,
     pub text: String,
+    /// The agent that wrote it, if it was not the reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Sender>,
+    /// How many turns in a row agents have caused with it.
+    #[serde(default)]
+    pub alone: u32,
+    /// Whether the reader has to let it through.
+    #[serde(default)]
+    pub held: bool,
+}
+
+/// What becomes of a message from another agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Received {
+    /// It is to be sent now.
+    Now(String),
+    /// It waits until the current turn is over.
+    Later,
+    /// It waits for the reader.
+    Held,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,6 +100,16 @@ pub struct Conversation {
     /// Text that has not been sent.
     pub draft: String,
     images: Vec<Image>,
+    /// How other agents reach it. Set once it can be reached.
+    pub address: String,
+    /// The agent that started it and wants to know how it ended.
+    pub reports_to: Option<String>,
+    /// How many turns in a row other agents have caused.
+    alone: u32,
+    helpers: Vec<Helper>,
+    /// What to tell the agent that started it.
+    #[serde(skip)]
+    report: Option<String>,
     pub session: Option<String>,
     /// The session to begin with a copy of. It has none of its own until the
     /// first message.
@@ -106,6 +142,8 @@ pub struct Conversation {
     turn_start: usize,
 }
 
+const STOPPED: &str = "Stopped";
+
 /// What the reader sees where the agent is told about another branch.
 pub(crate) fn on_branch(name: &str) -> String {
     format!("{name} is checked out here now. The agent was told.")
@@ -127,12 +165,46 @@ impl Conversation {
         }
     }
 
+    /// The subagent that a step has started.
+    pub fn helper(&self, step: &str) -> Option<&Helper> {
+        self.helpers.iter().find(|helper| helper.step == step)
+    }
+
+    /// Shows what a subagent did instead of an own conversation. Returns the
+    /// first item that changed.
+    pub fn follow(&mut self, helper: &Helper) -> usize {
+        let old = std::mem::replace(&mut self.items, helper.items.clone());
+        self.title = Some(helper.about.clone());
+        for (new, old) in self.items.iter_mut().zip(&old) {
+            if let (Item::Tool(new), Item::Tool(old)) = (new, old)
+                && new.id == old.id
+            {
+                new.explanation.clone_from(&old.explanation);
+            }
+        }
+        let same = self.items.iter().zip(&old).take_while(|(a, b)| a == b);
+        same.count()
+    }
+
+    /// How many turns in a row other agents have caused.
+    pub fn alone(&self) -> u32 {
+        self.alone
+    }
+
+    /// The end of the task that another agent gave. It is returned once.
+    pub fn take_report(&mut self) -> Option<(String, String)> {
+        let report = self.report.take()?;
+        Some((self.reports_to.take()?, report))
+    }
+
     pub fn queue(&self) -> &[Queued] {
         &self.queue
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused && !self.queue.is_empty()
+        self.queue
+            .first()
+            .is_some_and(|first| self.paused || first.held)
     }
 
     pub fn turn(&self) -> Turn {
@@ -151,24 +223,52 @@ impl Conversation {
     /// Takes a message from the reader, and returns it if it can be sent now.
     pub fn submit(&mut self, text: String) -> Option<String> {
         if self.is_working() {
-            self.last_id += 1;
-            let id = self.last_id;
-            self.queue.push(Queued { id, text });
+            self.enqueue(text, None, 0, false);
             return None;
         }
         self.paused = false;
-        Some(self.begin(text))
+        Some(self.begin(text, None, 0))
+    }
+
+    fn enqueue(&mut self, text: String, from: Option<Sender>, alone: u32, held: bool) {
+        self.last_id += 1;
+        self.queue.push(Queued {
+            id: self.last_id,
+            text,
+            from,
+            alone,
+            held,
+        });
+    }
+
+    /// Takes a message from another agent. It is held back if the reader
+    /// stopped this one, or if agents have caused more than `most` turns in a
+    /// row.
+    pub fn receive(&mut self, letter: Letter, alone: u32, most: u32) -> Received {
+        let stopped = matches!(self.items.last(), Some(Item::Note(note)) if note == STOPPED);
+        let held = alone > most || stopped || self.turn == Turn::Stopping;
+        let Letter { from, text } = letter;
+        if held || self.is_working() || !self.queue.is_empty() {
+            self.enqueue(text, Some(from), alone, held);
+            return if held {
+                Received::Held
+            } else {
+                Received::Later
+            };
+        }
+        self.paused = false;
+        Received::Now(self.begin(text, Some(from), alone))
     }
 
     /// Takes the next queued message, if it is time to send it. A message
     /// being edited holds the queue.
     pub fn next(&mut self, edited: Option<u64>) -> Option<String> {
         let first = self.queue.first()?;
-        if self.is_working() || self.paused || edited == Some(first.id) {
+        if self.is_working() || self.paused || first.held || edited == Some(first.id) {
             return None;
         }
-        let text = self.queue.remove(0).text;
-        Some(self.begin(text))
+        let first = self.queue.remove(0);
+        Some(self.begin(first.text, first.from, first.alone))
     }
 
     /// Notes what is checked out in the folder now. The agent sees it while it
@@ -186,7 +286,9 @@ impl Conversation {
         }
     }
 
-    fn begin(&mut self, text: String) -> String {
+    /// Begins a turn, and returns what the agent gets to read.
+    fn begin(&mut self, text: String, from: Option<Sender>, alone: u32) -> String {
+        self.alone = alone;
         self.turn_start = self.items.len();
         if let Some(Notice::Branch(name)) = &self.notice {
             self.items.push(Item::Note(on_branch(name)));
@@ -196,9 +298,15 @@ impl Conversation {
             // How the other conversation began says nothing about this one.
             self.title = text.trim().lines().next().map(String::from);
         }
-        self.items.push(Item::User(text.clone()));
         self.turn = Turn::Sent;
-        text
+        let Some(from) = from else {
+            self.items.push(Item::User(text.clone()));
+            return text;
+        };
+        let letter = Letter { from, text };
+        let sealed = letter.sealed();
+        self.items.push(Item::From(letter));
+        sealed
     }
 
     /// Adds a picture. Its name still has to be put into a message.
@@ -255,6 +363,11 @@ impl Conversation {
     /// Lets the queue go on after an interruption or error.
     pub fn resume(&mut self) {
         self.paused = false;
+        if let Some(first) = self.queue.first_mut() {
+            first.held = false;
+            // The reader knows of it, so agents may go on for as long again.
+            first.alone = 0;
+        }
     }
 
     pub fn remove(&mut self, id: u64) {
@@ -304,6 +417,11 @@ impl Conversation {
                 self.notice = None;
                 self.model = model;
                 self.mode = mode;
+                if self.turn == Turn::Idle && !self.items.is_empty() {
+                    // It goes on by itself, such as after a subagent is done.
+                    self.turn_start = unchanged;
+                    self.turn = Turn::Working;
+                }
                 self.turn = working(self.turn, Turn::Working);
             }
             Event::Using {
@@ -338,14 +456,58 @@ impl Conversation {
             Event::Tool(tool) => {
                 self.turn = working(self.turn, Turn::Working);
                 self.writing = false;
+                let to = tool.sends.as_ref().and_then(|sends| sends.to.as_ref());
+                if to.is_some() && to == self.reports_to.as_ref() {
+                    // It does so itself.
+                    self.reports_to = None;
+                }
                 self.items.push(Item::Tool(tool));
             }
+            Event::HelperStarted {
+                step,
+                about,
+                kind,
+                task,
+                background,
+            } => {
+                let from = Sender {
+                    address: self.address.clone(),
+                    name: self.title().unwrap_or("The agent").to_owned(),
+                    ..Sender::default()
+                };
+                let helper = self.helper_of(&step);
+                helper.about = about;
+                helper.kind = kind;
+                helper.background = background;
+                helper.begin(Letter { from, text: task });
+                return self.place_of(&step);
+            }
+            Event::Helper { step, event } => {
+                if let Event::ToolDone { id, failed, .. } = &*event {
+                    self.end_waited_for(id, *failed);
+                }
+                self.helper_of(&step).apply(*event);
+                return self.place_of(&step);
+            }
+            Event::HelperEnded { step, state } => {
+                let mut helpers = self.helpers.iter_mut();
+                if let Some(helper) = helpers.find(|helper| helper.step == step) {
+                    helper.end(state);
+                    return self.place_of(&step);
+                }
+            }
+            // This is for Verso.
+            Event::Call(_) => {}
             Event::ToolDone { id, failed, output } => {
+                self.end_waited_for(&id, failed);
                 let find = |item: &Item| matches!(item, Item::Tool(tool) if tool.id == id);
                 let index = self.items.iter().rposition(find);
                 if let Some(index) = index
                     && let Item::Tool(tool) = &mut self.items[index]
                 {
+                    if let Some(sends) = tool.sends.as_mut().filter(|sends| sends.starts) {
+                        sends.to = letters::started(&output).map(String::from);
+                    }
                     tool.output = output;
                     tool.state = match failed {
                         true => ToolState::Failed,
@@ -370,7 +532,7 @@ impl Conversation {
                 self.cost = cost.or(self.cost);
                 self.window = window.or(self.window);
                 let start = self.turn_start.min(self.items.len());
-                let answered = |item: &Item| !matches!(item, Item::User(_));
+                let answered = |item: &Item| !matches!(item, Item::User(_) | Item::From(_));
                 if error.is_none()
                     && !result.is_empty()
                     && !self.items[start..].iter().any(answered)
@@ -381,24 +543,99 @@ impl Conversation {
                 return self.end(error);
             }
             Event::Exited(error) => {
+                let waiting = self.waits_for_helper();
+                for helper in &mut self.helpers {
+                    helper.end(ToolState::Stopped);
+                }
                 if !self.is_working() {
+                    if waiting {
+                        self.write_report(false, Some("The agent ended too early."));
+                    }
                     return unchanged;
                 }
                 let undelivered = self.turn == Turn::Sent;
                 let error = error.unwrap_or_else(|| "The agent ended unexpectedly.".into());
-                if undelivered
-                    && let Some(Item::User(text)) = self.items.get(self.turn_start).cloned()
-                {
+                let undelivered = undelivered.then(|| self.items.get(self.turn_start).cloned());
+                let undelivered = match undelivered.flatten() {
+                    Some(Item::User(text)) => Some((text, None)),
+                    Some(Item::From(letter)) => Some((letter.text, Some(letter.from))),
+                    _ => None,
+                };
+                if let Some((text, from)) = undelivered {
                     // The message was never read, so it is not lost.
                     self.items.truncate(self.turn_start);
                     self.last_id += 1;
                     let id = self.last_id;
-                    self.queue.insert(0, Queued { id, text });
+                    let queued = Queued {
+                        id,
+                        text,
+                        from,
+                        alone: self.alone,
+                        held: false,
+                    };
+                    self.queue.insert(0, queued);
                 }
                 return self.end(Some(error));
             }
         }
         unchanged
+    }
+
+    /// The record of a subagent, which may have begun before this program
+    /// took part.
+    fn helper_of(&mut self, step: &str) -> &mut Helper {
+        let index = self.helpers.iter().position(|helper| helper.step == step);
+        let index = index.unwrap_or_else(|| {
+            self.helpers.push(Helper::new(step.to_owned()));
+            self.helpers.len() - 1
+        });
+        &mut self.helpers[index]
+    }
+
+    /// A step that waited for its subagent is over, so that is as well.
+    fn end_waited_for(&mut self, step: &str, failed: bool) {
+        let mut helpers = self.helpers.iter_mut();
+        let helper = helpers.find(|helper| helper.step == step && !helper.background);
+        if let Some(helper) = helper {
+            helper.end(match failed {
+                true => ToolState::Failed,
+                false => ToolState::Done,
+            });
+        }
+    }
+
+    /// Where a step is, or the end if it is not one of the agent itself.
+    fn place_of(&self, step: &str) -> usize {
+        let find = |item: &Item| matches!(item, Item::Tool(tool) if tool.id == step);
+        let found = self.items.iter().rposition(find);
+        found.unwrap_or(self.items.len())
+    }
+
+    /// Whether a subagent is still at work, after which the agent goes on.
+    fn waits_for_helper(&self) -> bool {
+        let mut helpers = self.helpers.iter();
+        helpers.any(|helper| helper.background && helper.is_running())
+    }
+
+    /// Prepares what to tell the agent that gave the task.
+    fn write_report(&mut self, stopped: bool, error: Option<&str>) {
+        let unfinished = !stopped && error.is_none() && self.waits_for_helper();
+        if self.reports_to.is_none() || unfinished {
+            return;
+        }
+        let start = self.turn_start.min(self.items.len());
+        let last = self.items[start..]
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                Item::Agent(text) => Some(text.clone()),
+                _ => None,
+            });
+        self.report = Some(match (stopped, error) {
+            (true, _) => "The user stopped my work on this.".into(),
+            (_, Some(error)) => format!("My work on this failed: {error}"),
+            _ => last.unwrap_or_else(|| "My turn ended without an answer.".into()),
+        });
     }
 
     fn end(&mut self, error: Option<String>) -> usize {
@@ -407,6 +644,10 @@ impl Conversation {
         self.writing = false;
         self.asks.clear();
         self.paused = stopped || error.is_some();
+        self.write_report(stopped, error.as_deref());
+        for helper in self.helpers.iter_mut().filter(|helper| !helper.background) {
+            helper.end(ToolState::Stopped);
+        }
         let start = self.turn_start.min(self.items.len());
         for item in &mut self.items[start..] {
             if let Item::Tool(tool) = item
@@ -416,7 +657,7 @@ impl Conversation {
             }
         }
         if stopped {
-            self.items.push(Item::Note("Stopped".into()));
+            self.items.push(Item::Note(STOPPED.into()));
         } else if let Some(error) = error {
             self.items.push(Item::Error(error));
         }
@@ -424,9 +665,9 @@ impl Conversation {
     }
 
     /// Adds something that was said before this program took part.
-    pub(crate) fn recall(&mut self, text: String) {
+    pub(crate) fn recall(&mut self, item: Item) {
         self.writing = false;
-        self.items.push(Item::User(text));
+        self.items.push(item);
     }
 
     /// Leaves out the beginning if there are more items than this.
@@ -521,6 +762,11 @@ impl Conversation {
         if self.items.iter().any(unfinished) {
             self.turn_start = 0;
             self.end(None);
+            // Nobody knows how it would have ended.
+            self.report = None;
+        }
+        for helper in &mut self.helpers {
+            helper.end(ToolState::Stopped);
         }
         self.paused = true;
         self
@@ -553,7 +799,7 @@ mod tests {
 
         // One that was read from the agent's files names pictures it lacks.
         let mut old = Conversation::default();
-        old.recall("[Pasted Image #4]".into());
+        old.recall(Item::User("[Pasted Image #4]".into()));
         assert_eq!(old.add_image("d.png".into()).number, 5);
     }
 
@@ -614,6 +860,7 @@ mod tests {
                 name: "Bash".into(),
                 summary: String::new(),
                 path: None,
+                sends: None,
                 detail: String::new(),
                 output: String::new(),
                 state: ToolState::Running,
@@ -725,6 +972,7 @@ mod tests {
             name: "Bash".into(),
             summary: String::new(),
             path: None,
+            sends: None,
             detail: String::new(),
             output: String::new(),
             state: ToolState::Running,
@@ -739,5 +987,112 @@ mod tests {
         assert!(matches!(&talk.items()[1], Item::Tool(t) if t.state == ToolState::Stopped));
         assert_eq!(talk.next(None), None);
         assert_eq!(talk.session.as_deref(), Some("s"));
+    }
+
+    fn letter(text: &str) -> Letter {
+        let from = Sender {
+            address: "main".into(),
+            name: "Main".into(),
+            ..Sender::default()
+        };
+        Letter {
+            from,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn agents_reach_each_other_until_the_reader_is_needed() {
+        let mut talk = Conversation::default();
+        let sent = talk.receive(letter("Fix it"), 1, 2);
+        assert_eq!(sent, Received::Now(letter("Fix it").sealed()));
+        assert_eq!(talk.items(), [Item::From(letter("Fix it"))]);
+        assert_eq!(talk.receive(letter("Also that"), 2, 2), Received::Later);
+        talk.apply(ended(None));
+        assert_eq!(talk.next(None), Some(letter("Also that").sealed()));
+        assert_eq!(talk.alone(), 2);
+        // The next one would be a turn too many without the reader.
+        assert_eq!(talk.receive(letter("And"), 3, 2), Received::Held);
+        talk.apply(ended(None));
+        assert_eq!(talk.next(None), None);
+        assert!(talk.is_paused());
+        talk.resume();
+        assert!(talk.next(None).is_some());
+        assert_eq!(talk.alone(), 0);
+
+        // One that the reader stopped is not started again by others.
+        talk.stopping();
+        talk.apply(ended(None));
+        assert_eq!(talk.receive(letter("Go on"), 1, 2), Received::Held);
+        // What the reader says goes first.
+        assert_eq!(talk.submit("Wait".into()), Some("Wait".into()));
+        // An unread message is not lost.
+        let mut talk = Conversation::default();
+        talk.receive(letter("Fix it"), 1, 2);
+        talk.apply(Event::Exited(None));
+        assert_eq!(talk.queue()[0].from, Some(letter("").from));
+    }
+
+    #[test]
+    fn the_end_of_a_task_is_reported_once() {
+        let task = || {
+            let mut talk = Conversation {
+                reports_to: Some("main".into()),
+                ..Conversation::default()
+            };
+            talk.receive(letter("Fix it"), 1, 20);
+            talk
+        };
+        let mut talk = task();
+        talk.apply(Event::TextDone("Fixed.".into()));
+        talk.apply(ended(None));
+        assert_eq!(talk.take_report(), Some(("main".into(), "Fixed.".into())));
+        talk.submit("Thanks".into());
+        talk.apply(ended(None));
+        assert_eq!(talk.take_report(), None);
+
+        // It is not done while a subagent works in the background.
+        let mut talk = task();
+        let mut helper = Helper::new("look".into());
+        helper.background = true;
+        talk.helpers.push(helper);
+        talk.apply(Event::TextDone("I wait.".into()));
+        talk.apply(ended(None));
+        assert_eq!(talk.take_report(), None);
+        assert!(!talk.is_working());
+        talk.helpers[0].end(ToolState::Done);
+        // It goes on by itself, and others have to wait for that.
+        talk.apply(started());
+        assert!(talk.is_working());
+        talk.apply(Event::Text("Fix".into()));
+        assert_eq!(talk.receive(letter("Hm"), 1, 20), Received::Later);
+        talk.apply(Event::TextDone("Fixed.".into()));
+        talk.apply(ended(None));
+        assert_eq!(talk.take_report(), Some(("main".into(), "Fixed.".into())));
+        assert_eq!(talk.items().len(), 3);
+
+        let mut talk = task();
+        talk.apply(ended(Some("no network")));
+        assert!(talk.take_report().unwrap().1.ends_with("no network"));
+
+        // It need not be told what it was told already.
+        let mut talk = task();
+        talk.apply(Event::Tool(Tool {
+            id: "a".into(),
+            name: "mcp__verso__message_agent".into(),
+            summary: String::new(),
+            path: None,
+            sends: Some(Sends {
+                to: Some("main".into()),
+                starts: false,
+                text: "Ready to merge".into(),
+            }),
+            detail: String::new(),
+            output: String::new(),
+            state: ToolState::Running,
+            explanation: None,
+        }));
+        talk.apply(ended(None));
+        assert_eq!(talk.take_report(), None);
     }
 }

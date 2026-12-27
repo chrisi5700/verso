@@ -8,15 +8,19 @@
 mod claude;
 mod claude_chats;
 mod conversation;
+mod helper;
 mod image;
+mod letters;
 mod queue;
 mod read_only;
 mod session;
 mod workload;
 
 pub use claude_chats::{Chat, chats, open_chat};
-pub use conversation::{Conversation, Item, Queued, Side, Tool, ToolState, Turn};
+pub use conversation::{Conversation, Item, Queued, Received, Side, Tool, ToolState, Turn};
+pub use helper::Helper;
 pub use image::{Image, image_names};
+pub use letters::{Call, Letter, Maker, Sender, Sends, Wish, starts, welcome};
 pub use queue::{Entry, Judge, Queue, READER, Step};
 pub use session::{Launch, Session};
 pub use workload::{Load, Workload, workload};
@@ -54,6 +58,26 @@ pub enum Event {
         failed: bool,
         output: String,
     },
+    /// A subagent begins to work, or goes on.
+    HelperStarted {
+        /// The step that did this.
+        step: String,
+        about: String,
+        kind: String,
+        task: String,
+        background: bool,
+    },
+    /// What the subagent of a step does.
+    Helper {
+        step: String,
+        event: Box<Event>,
+    },
+    HelperEnded {
+        step: String,
+        state: ToolState,
+    },
+    /// Something for Verso to do, which has to be answered.
+    Call(Call),
     Ask(Ask),
     /// A question no longer needs an answer.
     Withdrawn(String),

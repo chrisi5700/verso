@@ -43,6 +43,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use verso_agent::Call;
 use verso_core::RepoPath;
 use verso_git::Repository;
 use verso_run::Choice;
@@ -112,6 +113,12 @@ pub(crate) enum WindowEvent {
     Go(PathBuf, EntityId),
     /// Show the chat of a running agent, by its number.
     GoToAgent(u64),
+    /// Show the chat that other agents know by this address.
+    GoToAddress(String),
+    /// Do what the agent of a chat asks for.
+    Call(EntityId, Call),
+    /// Tell an agent how the task ended that it gave to this chat.
+    Report(EntityId, String, String),
     /// Show what the reader runs in a worktree.
     GoToOutput(PathBuf),
     Quit,
@@ -280,6 +287,10 @@ impl VersoWindow {
     /// Uses the map that all worktrees of the repository share.
     pub(crate) fn set_map(&mut self, map: Entity<MapView>) {
         self.map = Some(map);
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
     }
 
     /// Puts it on screen or takes it off. It goes on working either way.
@@ -967,6 +978,7 @@ impl VersoWindow {
             self.set_layout(Layout::Both, cx);
         }
         self.wants_focus = false;
+        self.leave_helper();
     }
 
     /// Marks the current change, or takes the mark back, and moves on to the
@@ -1844,7 +1856,9 @@ impl Render for VersoWindow {
                                 .border_l_1()
                                 .border_color(rgb(theme::BORDER))
                                 .child(self.chat_strip(cx))
-                                .child(div().flex_1().min_h_0().child(self.agent().clone())),
+                                .child(
+                                    div().flex_1().min_h_0().child(self.chats.current().clone()),
+                                ),
                         )
                     }),
             )

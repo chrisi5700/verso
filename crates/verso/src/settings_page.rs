@@ -2,7 +2,9 @@
 
 use crate::command::{self, Command};
 use crate::model_settings::ModelSettings;
-use crate::settings::{self, CHANGES, FONT_SIZES, NOTIFY, OLD_CODE, THEMES, ThemeChoice};
+use crate::settings::{
+    self, AGENT_TURNS, CHANGES, FONT_SIZES, NOTIFY, OLD_CODE, THEMES, ThemeChoice,
+};
 use crate::theme::{self, rgb, ui};
 use crate::window::{icon_segment, list_row, muted, segment, segments};
 use gpui::{
@@ -308,6 +310,10 @@ impl Render for SettingsPage {
             .child(setting(
                 "Notify when it stops out of view",
                 self.choices("notifications", &NOTIFY, values.notify, cx),
+            ))
+            .child(setting(
+                "Turns agents may cause each other without you",
+                self.choices("agent-turns", &AGENT_TURNS, values.agent_turns, cx),
             ))
             .child(self.models.clone())
             .child(heading("Shortcuts"))

@@ -7,14 +7,16 @@ use crate::explain::Explaining;
 use crate::images::{self, mark_names};
 use crate::markdown;
 use crate::rendered::follow_link;
+use crate::reviewed::Fingerprint;
 use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, fold_icon, hint, icon, muted, segment};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, ExternalPaths, FollowMode, FontWeight,
-    ListAlignment, ListState, SharedString, Subscription, Task, Window, div, list, prelude::*, px,
+    AnyElement, App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, FollowMode,
+    FontWeight, ListAlignment, ListState, SharedString, Subscription, Task, Window, div, list,
+    prelude::*, px,
 };
 use gpui_base::SelectableText;
 use gpui_component::input::{Enter, InputEvent, Paste, Textarea, TextareaState};
@@ -22,10 +24,11 @@ use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use verso_agent::{
-    Ask, Conversation, Entry, Event, Item, Launch, Question, Queued, Reply, Session, Tool,
-    ToolState, Turn,
+    Ask, Call, Conversation, Entry, Event, Helper, Item, Launch, Letter, Question, Queued,
+    Received, Reply, Session, Tool, ToolState, Turn,
 };
 
 /// Reports that arrive together are shown together.
@@ -61,7 +64,7 @@ pub(crate) struct AgentPane {
     reports: Task<()>,
     list: ListState,
     /// Steps whose details are shown.
-    unfolded: HashSet<usize>,
+    pub(crate) unfolded: HashSet<usize>,
     /// Steps that a model is explaining, or could not explain.
     pub(crate) explaining: HashMap<String, Explaining>,
     pub(crate) message: Entity<TextareaState>,
@@ -76,11 +79,40 @@ pub(crate) struct AgentPane {
     since: Instant,
     clock: Task<()>,
     saving: Task<()>,
+    /// Set if it shows a subagent, which nobody can write to.
+    helper: Option<Beside>,
+    /// Has the focus where there is no message to write.
+    reading: FocusHandle,
     _events: [Subscription; 2],
+}
+
+/// The subagent that a tab shows.
+struct Beside {
+    parent: Entity<AgentPane>,
+    step: String,
+    version: Option<u64>,
+    _follows: Subscription,
 }
 
 pub(crate) enum AgentEvent {
     Open(PathBuf),
+    /// Show the chat with this address.
+    GoTo(String),
+    /// Show the subagent that a step has started.
+    Helper(String),
+    Call(Call),
+    /// The task that the agent with this address gave is over.
+    Report(String, String),
+}
+
+/// A short name that no other chat has.
+fn new_address() -> String {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_nanos().to_le_bytes();
+    let count = COUNT.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+    let name = Fingerprint::new([&now[..], &count, &std::process::id().to_le_bytes()]);
+    name.to_string()[..6].to_owned()
 }
 
 impl EventEmitter<AgentEvent> for AgentPane {}
@@ -110,10 +142,13 @@ impl AgentPane {
     pub fn new(
         root: PathBuf,
         file: Option<PathBuf>,
-        talk: Conversation,
+        mut talk: Conversation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if talk.address.is_empty() {
+            talk.address = new_address();
+        }
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 12)
@@ -174,8 +209,79 @@ impl AgentPane {
             since: Instant::now(),
             clock: Task::ready(()),
             saving: Task::ready(()),
+            helper: None,
+            reading: cx.focus_handle(),
             _events: events,
         }
+    }
+
+    /// Shows what a subagent of another chat does.
+    pub fn beside(
+        root: PathBuf,
+        parent: &Entity<Self>,
+        step: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(root, None, Conversation::default(), window, cx);
+        this.helper = Some(Beside {
+            parent: parent.clone(),
+            step: step.to_owned(),
+            version: None,
+            _follows: cx.observe(parent, |this, _, cx| this.follow_helper(cx)),
+        });
+        this.follow_helper(cx);
+        this
+    }
+
+    fn follow_helper(&mut self, cx: &mut Context<Self>) {
+        let Some(beside) = &mut self.helper else {
+            return;
+        };
+        let Some(helper) = beside.parent.read(cx).talk.helper(&beside.step) else {
+            return;
+        };
+        if beside.version == Some(helper.version) {
+            return;
+        }
+        beside.version = Some(helper.version);
+        let old = self.list.item_count();
+        let changed = self.talk.follow(helper).min(old);
+        self.list
+            .splice(changed..old, self.talk.items().len() - changed);
+        cx.notify();
+    }
+
+    /// The chat whose subagent it shows, and the step that started that.
+    pub fn helper_of(&self) -> Option<(&Entity<Self>, &str)> {
+        let beside = self.helper.as_ref()?;
+        Some((&beside.parent, &beside.step))
+    }
+
+    /// Whether it shows a subagent that works.
+    pub fn is_helping(&self, cx: &App) -> bool {
+        let shown = self.helper_of();
+        let helper = shown.and_then(|(parent, step)| parent.read(cx).talk.helper(step));
+        helper.is_some_and(Helper::is_running)
+    }
+
+    /// Answers what its agent asked Verso to do.
+    pub fn answer_call(&self, call: &Call, outcome: Result<String, String>) {
+        if let Some(session) = &self.session {
+            session.answer(call, outcome.as_deref().map_err(String::as_str));
+        }
+    }
+
+    /// Takes a message from another agent.
+    pub fn receive(&mut self, letter: Letter, alone: u32, cx: &mut Context<Self>) -> Received {
+        let most = settings::get(cx).agent_turns;
+        let received = self.talk.receive(letter, alone, most);
+        if let Received::Now(text) = &received {
+            self.deliver(text, cx);
+        }
+        self.save_soon(cx);
+        cx.notify();
+        received
     }
 
     pub fn save(&self) {
@@ -205,7 +311,7 @@ impl AgentPane {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.talk.items().is_empty()
+        self.talk.items().is_empty() && self.helper.is_none()
     }
 
     pub fn file(&self) -> Option<&PathBuf> {
@@ -300,6 +406,10 @@ impl AgentPane {
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.helper.is_some() {
+            self.reading.focus(window, cx);
+            return;
+        }
         self.message
             .update(cx, |message, cx| message.focus(window, cx));
     }
@@ -385,7 +495,12 @@ impl AgentPane {
         });
         self.prepare(cx);
         if let Some(session) = &self.session {
-            session.send(text, self.talk.images_in(text), self.talk.notice.clone());
+            // Another agent does not mean the pictures of this chat.
+            let images = match Letter::open(text) {
+                Some(_) => Vec::new(),
+                None => self.talk.images_in(text),
+            };
+            session.send(text, images, self.talk.notice.clone());
         }
     }
 
@@ -433,6 +548,9 @@ impl AgentPane {
                     self.talk.session = None;
                 }
             }
+            if let Event::Call(call) = &event {
+                cx.emit(AgentEvent::Call(call.clone()));
+            }
             self.note_offer(&event);
             let asked = self.talk.ask().map(|ask| ask.id.clone());
             let using = matches!(event, Event::Offer(_) | Event::Using { .. });
@@ -448,6 +566,9 @@ impl AgentPane {
             self.list.splice(changed..old, new - changed);
         }
         self.unfolded.retain(|index| *index < new);
+        if let Some((to, text)) = self.talk.take_report() {
+            cx.emit(AgentEvent::Report(to, text));
+        }
         self.go_on(cx);
         let ask = self.talk.ask().map(|ask| &ask.id);
         if ask.is_some() && ask != asked.as_ref() {
@@ -535,6 +656,9 @@ impl AgentPane {
 
     /// What closing the chat would lose, if anything.
     pub fn loss(&self) -> Option<String> {
+        if self.helper.is_some() {
+            return None;
+        }
         let talk = &self.talk;
         // Closing a side chat is not worth a question, unless something was
         // written that would be gone.
@@ -601,6 +725,9 @@ impl AgentPane {
         self.reports = Task::ready(());
         self.session = None;
         let mut old = std::mem::replace(&mut self.talk, talk);
+        if self.talk.address.is_empty() {
+            self.talk.address = new_address();
+        }
         self.talk.take_draft(&mut old);
         self.set_message(self.talk.draft.clone(), window, cx);
         self.editing = None;
@@ -673,18 +800,14 @@ impl AgentPane {
                 )
                 .into_any_element(),
             Item::Agent(text) => {
-                let text = markdown::prepare(text).into_owned();
-                let text = markdown::view(("agent-text", index), text);
-                let (root, pane) = (self.root.clone(), cx.weak_entity());
-                let text = text.on_link_click(move |url, _, window, cx| {
-                    follow_link(url, &root, &root, window, cx, |path, cx| {
-                        // Fails only if the window has closed.
-                        let _ = pane.update(cx, |_, cx| cx.emit(AgentEvent::Open(path)));
-                    });
-                });
+                let text = self.markdown(index, text, cx);
                 row.max_w(ui(LONGEST_LINE)).child(text).into_any_element()
             }
-            Item::Tool(tool) => self.tool(index, tool, window, cx),
+            Item::From(letter) => self.letter(index, letter, cx),
+            Item::Tool(tool) => match &tool.sends {
+                Some(sends) => self.sent(index, tool, sends, cx),
+                None => self.tool(index, tool, window, cx),
+            },
             Item::Note(text) => row
                 .text_size(ui(12.5))
                 .text_color(rgb(theme::MUTED))
@@ -703,6 +826,24 @@ impl AgentPane {
         inset(item)
             .pt(ui(space_above(above, &self.talk.items()[index])))
             .into_any_element()
+    }
+
+    /// The text of an agent, with links that work.
+    pub(crate) fn markdown(
+        &self,
+        index: usize,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let text = markdown::prepare(text).into_owned();
+        let text = markdown::view(("agent-text", index), text);
+        let (root, pane) = (self.root.clone(), cx.weak_entity());
+        text.on_link_click(move |url, _, window, cx| {
+            follow_link(url, &root, &root, window, cx, |path, cx| {
+                // Fails only if the window has closed.
+                let _ = pane.update(cx, |_, cx| cx.emit(AgentEvent::Open(path)));
+            });
+        })
     }
 
     /// Draws a step again, which may be higher now.
@@ -724,16 +865,33 @@ impl AgentPane {
             !entry.runs && Some(step.session) == self.session() && step.id == tool.id
         };
         let waits = self.waits && builds::queue(cx).entries().iter().any(waits);
-        let runs = tool.state == ToolState::Running && !waits;
-        let failed = tool.state == ToolState::Failed;
-        let state = match tool.state {
+        let helper = match &self.helper {
+            Some(beside) => beside.parent.read(cx).talk.helper(&tool.id),
+            None => self.talk.helper(&tool.id),
+        };
+        // One in the background goes on after its step.
+        let tool_state = helper.map_or(tool.state, |helper| helper.state);
+        let runs = tool_state == ToolState::Running && !waits;
+        let failed = tool_state == ToolState::Failed;
+        let summary = match helper {
+            Some(helper) => {
+                let doing = helper.doing().filter(|_| helper.is_running());
+                let doing = doing.map(|doing| without_folder(doing, &self.root));
+                let doing = doing.map_or(String::new(), |doing| format!(": {doing}"));
+                format!("{}{doing}", helper.about)
+            }
+            None => without_folder(&tool.summary, &self.root).to_owned(),
+        };
+        let has_helper = helper.is_some();
+        let id = tool.id.clone();
+        let state = match tool_state {
             ToolState::Running if waits => Some(("waiting", theme::MUTED)),
             ToolState::Running => Some(("running", theme::MUTED)),
             ToolState::Done => None,
             ToolState::Failed => Some(("failed", theme::REMOVED)),
             ToolState::Stopped => Some(("stopped", theme::MUTED)),
         };
-        let sign = match tool.state {
+        let sign = match tool_state {
             _ if runs => theme::ACCENT,
             _ if failed => theme::REMOVED,
             _ => theme::LINE_NUMBER,
@@ -783,7 +941,7 @@ impl AgentPane {
                     .child(step_name(&tool.name)),
             )
             .child(
-                ellipsis(without_folder(&tool.summary, &self.root).to_owned())
+                ellipsis(summary)
                     .font_family(theme::code_font())
                     .text_size(ui(12.))
                     .text_color(rgb(theme::LINE_NUMBER)),
@@ -791,8 +949,16 @@ impl AgentPane {
             .children(state.map(|(label, colour)| muted(label).text_color(rgb(colour))))
             // Kept free in every row, so that the states line up.
             .child(div().size(ui(20.)).flex_none().children(to_file))
-            .child(fold_icon(open))
+            .child(match has_helper {
+                true => icon("arrow-right", 14., theme::LINE_NUMBER),
+                false => fold_icon(open),
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
+                if has_helper {
+                    // Its task and its answer are there as well.
+                    cx.emit(AgentEvent::Helper(id.clone()));
+                    return;
+                }
                 if !this.unfolded.remove(&index) {
                     this.unfolded.insert(index);
                 }
@@ -836,6 +1002,7 @@ impl AgentPane {
         let title = match (ask.questions.is_empty(), ask.tool.as_str()) {
             (false, _) => "The agent has a question".to_owned(),
             (true, "ExitPlanMode") => "Go ahead with this plan?".to_owned(),
+            (true, tool) if verso_agent::starts(tool) => "Start another agent?".to_owned(),
             (true, tool) => format!("Allow {tool}?"),
         };
         let mut buttons = div().flex().flex_wrap().gap_2();
@@ -940,7 +1107,16 @@ impl AgentPane {
     fn queue(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let queue = self.talk.queue();
         let paused = self.talk.is_paused() && !self.is_working();
+        let far = queue
+            .first()
+            .is_some_and(|first| first.alone > 0 && first.held);
         let heading = match paused {
+            true if far => format!(
+                "{} from agents, which waits for you after {} without you or because you stopped \
+                 this one",
+                count(queue.len(), "message"),
+                count(settings::get(cx).agent_turns as usize, "turn"),
+            ),
             true => format!(
                 "{} waiting. The queue is paused.",
                 count(queue.len(), "message")
@@ -968,6 +1144,11 @@ impl AgentPane {
                     .into_any_element();
             }
             let line = queued.text.lines().next().unwrap_or_default().to_owned();
+            let line = match &queued.from {
+                Some(from) => format!("From {}: {line}", from.name),
+                None => line,
+            };
+            let own = queued.from.is_none();
             let copy = queued.clone();
             let sooner = (index > 0).then(|| {
                 let button = segment("Sooner", false).id(("sooner", id as usize));
@@ -989,7 +1170,7 @@ impl AgentPane {
                 }));
             row.child(ellipsis(line))
                 .children(sooner)
-                .child(edit)
+                .children(own.then_some(edit))
                 .child(remove)
                 .into_any_element()
         });
@@ -1078,9 +1259,11 @@ fn inset(row: impl IntoElement) -> gpui::Div {
 fn space_above(above: Option<&Item>, item: &Item) -> f32 {
     match (above, item) {
         (None, _) => 4.,
+        (_, Item::User(_) | Item::From(_)) => 28.,
+        (Some(Item::User(_) | Item::From(_)), _) => 14.,
+        (_, Item::Tool(tool)) if tool.sends.is_some() => 14.,
+        (Some(Item::Tool(tool)), _) if tool.sends.is_some() => 14.,
         (Some(Item::Tool(_)), Item::Tool(_)) => 0.,
-        (_, Item::User(_)) => 28.,
-        (Some(Item::User(_)), _) => 14.,
         _ => 10.,
     }
 }
@@ -1227,6 +1410,9 @@ impl Render for AgentPane {
         let composer = self.with_choice_keys(composer, cx);
         div()
             .key_context("Agent")
+            .when(self.helper.is_some(), |pane| {
+                pane.track_focus(&self.reading)
+            })
             // The text field would ignore a picture.
             .capture_action(cx.listener(|this, _: &Paste, window, cx| {
                 if this.paste_images(window, cx) {
@@ -1244,7 +1430,10 @@ impl Render for AgentPane {
             .child(div().flex_1().min_h_0().relative().child(conversation))
             .children(ask)
             .children(self.queue(cx))
-            .child(composer)
+            .child(match self.about_helper(cx) {
+                Some(about) => about,
+                None => composer.into_any_element(),
+            })
     }
 }
 

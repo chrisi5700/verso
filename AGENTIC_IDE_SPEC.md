@@ -224,6 +224,19 @@ As a developer, I want to see how my branches, worktrees and pull requests relat
 
 **Acceptance.** With a stack of three branches and four worktrees, the map shows what builds on what and which file conflicts, and `git count-objects` is the same before and after. Dropping a branch on a worktree with an uncommitted file changes nothing. Going to another worktree and back finds the same files, unsaved edits and drafts. The whole map except pull requests works in a repository without a remote.
 
+### US17 · Have agents work for each other
+
+As a developer, I want the agent I work with to hand something to another one, such as a UI fix in another worktree, and to hear from it when that is done, so that we can go on.
+
+- An agent can list the other chats, send one a message, and start a new agent in a tab, here or in another worktree. Verso offers this through tools of its own, which the agent learns about when it starts. Nothing has to be installed or configured.
+- A new agent gets the model and permissions of the one that starts it, and its task counts like that of a subagent. The mode that asks first also asks before an agent is started; the automatic mode does not. No agent can answer a permission question for the user.
+- When the task is done, fails or is stopped by the user, the agent that gave it is told. Subagents in the background are waited for.
+- Messages between agents never look like those of the user. They name their sender, lead to its chat and have the colour of the company that makes it.
+- A message waits until the agent has finished its turn. After a number of turns without the user, which is a setting, messages wait for the user. An agent that the user stopped is not started again by others.
+- An agent started in a worktree out of view does not take the focus.
+
+**Acceptance.** While the first agent goes on, one that it started in another worktree makes a commit, and its report appears in the first chat without the user doing anything.
+
 ## 4. Review loop and additional features
 
 ### Review checkpoints and feedback
