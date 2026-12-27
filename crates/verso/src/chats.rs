@@ -199,12 +199,22 @@ impl Chats {
             let folder = self.folder.as_ref()?;
             folder.number(self.tabs.get(index)?.pane.read(cx).file()?)
         };
+        // Its subagents stay next to it.
+        let helps = |tab: &ChatTab| tab.pane.read(cx).helper_of().is_some();
         // Chats begun on their own are far more than one apart.
         let next = number(index, cx).map(|mut next| {
             next += 1;
-            while number(place, cx) == Some(next) {
-                next += 1;
+            loop {
+                if number(place, cx) == Some(next) {
+                    next += 1;
+                } else if !self.tabs.get(place).is_some_and(helps) {
+                    break;
+                }
                 place += 1;
+            }
+            // Two chats must never share a file, wherever their tabs are.
+            while (0..self.tabs.len()).any(|index| number(index, cx) == Some(next)) {
+                next += 1;
             }
             next
         });
@@ -828,6 +838,61 @@ mod tests {
             assert!(view.can_run(Command::NextPermissions, cx));
             assert!(side.read(cx).loss().is_some());
         });
+    }
+
+    #[gpui::test]
+    fn side_chats_never_share_a_file(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
+        view.update_in(cx, |view, window, cx| {
+            // An empty one would be used again.
+            let first = view.agent().clone();
+            first.update(cx, |pane, cx| pane.send_text("First".into(), cx));
+            view.chats.folder = Some(Folder {
+                path: kept.path().into(),
+                name: "abc".into(),
+            });
+            view.run(Command::NewConversation, window, cx);
+            let main = view.agent().clone();
+            let started = Event::Started {
+                session: "s".into(),
+                model: "m".into(),
+                mode: "default".into(),
+            };
+            let within = Event::Helper {
+                step: "look".into(),
+                event: Box::new(Event::TextDone("Found".into())),
+            };
+            main.update(cx, |pane, cx| {
+                pane.send_text("Hello".into(), cx);
+                pane.apply(vec![started, Event::TextDone("Hi".into()), within], cx);
+            });
+            let place = |view: &VersoWindow| view.chats.index_of(main.entity_id()).unwrap();
+            for _ in 0..3 {
+                view.show_chat(place(view), window, cx);
+                view.run(Command::ForkChat, window, cx);
+                view.show_chat(place(view), window, cx);
+                view.open_helper(&main, "look", window, cx);
+            }
+            let files = view.chats.panes(cx).filter_map(|pane| pane.file().cloned());
+            let files: Vec<_> = files.collect();
+            let different: std::collections::HashSet<_> = files.iter().collect();
+            assert_eq!((files.len(), different.len()), (4, 4), "{files:?}");
+
+            // A task that waits for the reader is not lost to another chat.
+            view.run(Command::NewConversation, window, cx);
+            let letter = verso_agent::Letter {
+                from: verso_agent::Sender::default(),
+                text: "Fix it".into(),
+            };
+            view.agent().clone().update(cx, |pane, cx| {
+                assert!(pane.is_empty());
+                pane.receive(letter, 1000, cx);
+                assert!(!pane.is_empty() && !pane.is_working());
+            });
+        });
+        settle(cx);
     }
 
     #[test]

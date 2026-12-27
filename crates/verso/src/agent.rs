@@ -311,7 +311,8 @@ impl AgentPane {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.talk.items().is_empty() && self.helper.is_none()
+        let talk = &self.talk;
+        talk.items().is_empty() && talk.queue().is_empty() && self.helper.is_none()
     }
 
     pub fn file(&self) -> Option<&PathBuf> {

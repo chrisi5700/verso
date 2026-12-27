@@ -110,6 +110,9 @@ pub struct Conversation {
     /// What to tell the agent that started it.
     #[serde(skip)]
     report: Option<String>,
+    /// Whether it has heard from this one in the current turn.
+    #[serde(skip)]
+    told: bool,
     pub session: Option<String>,
     /// The session to begin with a copy of. It has none of its own until the
     /// first message.
@@ -289,11 +292,12 @@ impl Conversation {
     /// Begins a turn, and returns what the agent gets to read.
     fn begin(&mut self, text: String, from: Option<Sender>, alone: u32) -> String {
         self.alone = alone;
-        self.turn_start = self.items.len();
+        self.told = false;
         if let Some(Notice::Branch(name)) = &self.notice {
             self.items.push(Item::Note(on_branch(name)));
             self.branch = Some(name.clone());
         }
+        self.turn_start = self.items.len();
         if self.side.is_some() && self.title.is_none() {
             // How the other conversation began says nothing about this one.
             self.title = text.trim().lines().next().map(String::from);
@@ -420,6 +424,7 @@ impl Conversation {
                 if self.turn == Turn::Idle && !self.items.is_empty() {
                     // It goes on by itself, such as after a subagent is done.
                     self.turn_start = unchanged;
+                    self.told = false;
                     self.turn = Turn::Working;
                 }
                 self.turn = working(self.turn, Turn::Working);
@@ -456,11 +461,6 @@ impl Conversation {
             Event::Tool(tool) => {
                 self.turn = working(self.turn, Turn::Working);
                 self.writing = false;
-                let to = tool.sends.as_ref().and_then(|sends| sends.to.as_ref());
-                if to.is_some() && to == self.reports_to.as_ref() {
-                    // It does so itself.
-                    self.reports_to = None;
-                }
                 self.items.push(Item::Tool(tool));
             }
             Event::HelperStarted {
@@ -505,8 +505,17 @@ impl Conversation {
                 if let Some(index) = index
                     && let Item::Tool(tool) = &mut self.items[index]
                 {
-                    if let Some(sends) = tool.sends.as_mut().filter(|sends| sends.starts) {
-                        sends.to = letters::started(&output).map(String::from);
+                    match &mut tool.sends {
+                        Some(sends) if sends.starts => {
+                            sends.to = letters::started(&output).map(String::from);
+                        }
+                        Some(sends) if !failed && sends.to == self.reports_to => {
+                            self.told = true;
+                            if sends.done {
+                                self.reports_to = None;
+                            }
+                        }
+                        _ => {}
                     }
                     tool.output = output;
                     tool.state = match failed {
@@ -564,6 +573,13 @@ impl Conversation {
                 if let Some((text, from)) = undelivered {
                     // The message was never read, so it is not lost.
                     self.items.truncate(self.turn_start);
+                    if let Some(Notice::Branch(name)) = &self.notice
+                        && self.items.last() == Some(&Item::Note(on_branch(name)))
+                    {
+                        // The next attempt says it again.
+                        self.items.pop();
+                        self.turn_start = self.items.len();
+                    }
                     self.last_id += 1;
                     let id = self.last_id;
                     let queued = Queued {
@@ -619,7 +635,9 @@ impl Conversation {
 
     /// Prepares what to tell the agent that gave the task.
     fn write_report(&mut self, stopped: bool, error: Option<&str>) {
-        let unfinished = !stopped && error.is_none() && self.waits_for_helper();
+        // It also has nothing new to say if it just wrote, such as a question.
+        let unfinished = self.told || self.waits_for_helper();
+        let unfinished = unfinished && !stopped && error.is_none();
         if self.reports_to.is_none() || unfinished {
             return;
         }
@@ -962,6 +980,27 @@ mod tests {
     }
 
     #[test]
+    fn a_message_is_also_kept_after_a_note_about_the_branch() {
+        let mut talk = Conversation::default();
+        talk.on_branch(Some("main"));
+        talk.submit("Hello".into());
+        talk.apply(ended(None));
+        talk.on_branch(Some("feat"));
+        let before = talk.items().to_vec();
+        for _ in 0..2 {
+            assert!(talk.submit("Go on".into()).is_some());
+            assert_eq!(talk.items().len(), before.len() + 2);
+            let changed = talk.apply(Event::Exited(None));
+            assert_eq!(changed, before.len());
+            assert_eq!(talk.queue()[0].text, "Go on");
+            assert_eq!(talk.items()[..before.len()], before);
+            assert_eq!(talk.items().len(), before.len() + 1);
+            talk.remove(talk.queue()[0].id);
+            talk.items.pop();
+        }
+    }
+
+    #[test]
     fn a_saved_conversation_does_not_look_busy() {
         let mut talk = Conversation::default();
         talk.submit("a".into());
@@ -1075,24 +1114,40 @@ mod tests {
         talk.apply(ended(Some("no network")));
         assert!(talk.take_report().unwrap().1.ends_with("no network"));
 
-        // It need not be told what it was told already.
+        // A question is not the end, nor is a message that did not arrive.
+        let tell = |talk: &mut Conversation, done, failed, error| {
+            talk.apply(Event::Tool(Tool {
+                id: "a".into(),
+                name: "mcp__verso__message_agent".into(),
+                summary: String::new(),
+                path: None,
+                sends: Some(Sends {
+                    to: Some("main".into()),
+                    starts: false,
+                    done,
+                    text: "Well".into(),
+                }),
+                detail: String::new(),
+                output: String::new(),
+                state: ToolState::Running,
+                explanation: None,
+            }));
+            talk.apply(Event::ToolDone {
+                id: "a".into(),
+                failed,
+                output: String::new(),
+            });
+            talk.apply(ended(error));
+            talk.take_report().is_some()
+        };
         let mut talk = task();
-        talk.apply(Event::Tool(Tool {
-            id: "a".into(),
-            name: "mcp__verso__message_agent".into(),
-            summary: String::new(),
-            path: None,
-            sends: Some(Sends {
-                to: Some("main".into()),
-                starts: false,
-                text: "Ready to merge".into(),
-            }),
-            detail: String::new(),
-            output: String::new(),
-            state: ToolState::Running,
-            explanation: None,
-        }));
+        assert!(!tell(&mut talk, false, false, None));
+        talk.receive(letter("Yes"), 1, 20);
         talk.apply(ended(None));
-        assert_eq!(talk.take_report(), None);
+        assert!(talk.take_report().is_some());
+        assert!(!tell(&mut task(), true, false, None));
+        assert!(!tell(&mut task(), true, false, Some("no network")));
+        assert!(tell(&mut task(), true, true, None));
+        assert!(tell(&mut task(), false, false, Some("no network")));
     }
 }

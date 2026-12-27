@@ -187,6 +187,34 @@ OpenRouter. Everything must also work without a model.
 - [ ] Try creating, commenting and merging on a real GitHub repository. So far
       a stand-in for `gh` was used.
 
+## From the review of 27 December 2026
+
+Found by an agent by reading. The serious ones are fixed. These are likely:
+
+- [ ] A worktree that the user and an agent open at the same moment can be open
+      twice, and both write the same chats (`Workspaces::go`).
+- [ ] Windows: a commit of very many files does not fit on a command line.
+- [ ] A held message from an agent also holds the user's messages behind it.
+- [ ] An agent is told that a message is read after the current turn, also if
+      the other one is idle and its queue waits.
+- [ ] A chat is not saved while its agent writes without a pause.
+- [ ] The time shown is wrong for turns that an agent begins by itself.
+- [ ] An action on the map is dropped without a word while another one runs.
+- [ ] Chats are read on the UI thread when a worktree opens.
+
+Not confirmed:
+
+- [ ] Allowing a command just as the agent ends may block the build queue.
+- [ ] A process left behind by the agent may delay the news that it has ended.
+- [ ] Windows: stopping the agent may leave its child processes running.
+- [ ] Windows: a `claude` installed with npm may not be found.
+- [ ] Windows: `taskkill` runs on the UI thread.
+- [ ] Windows: ignored build output may cause constant reading during builds.
+- [ ] Each save may set up all folder watches again in large repositories.
+
+Not reviewed yet: `verso-model`, `verso-html`, `verso-syntax`, `verso-review`,
+most of `verso-run`, the diff code in `verso-git`, and much of the UI.
+
 ## Checks still to do
 
 - [ ] Build, test and run on Windows. So far only the types are checked.

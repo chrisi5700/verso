@@ -179,7 +179,11 @@ fn commands(line: &str) -> Option<Vec<Vec<String>>> {
             }
             '$' if next.is_some_and(hides) || matches!(next, Some('\'' | '"')) => return None,
             '`' | '<' | '(' | ')' | '{' | '}' | '!' => return None,
-            c if c.is_whitespace() => commands.last_mut()?.extend(word.take()),
+            // What is a comment is up to the shell, and could hide a command.
+            '#' if word.is_none() => return None,
+            // Others are part of a word for the shell.
+            c if c.is_whitespace() && !matches!(c, ' ' | '\t') => return None,
+            ' ' | '\t' => commands.last_mut()?.extend(word.take()),
             c => word.get_or_insert_default().push(c),
         }
     }
@@ -231,6 +235,7 @@ mod tests {
             "git status --short && git branch -a",
             "grep \"end$\" a > /dev/null || echo none",
             "git stash list",
+            "cat a#b '# c' ''#d",
             "cat a \\\n  b",
         ];
         for command in reading {
@@ -242,6 +247,9 @@ mod tests {
             "ls; rm a",
             "ls\nrm a",
             "ls & rm a",
+            "ls # what's here\nrm a # it's gone",
+            "ls \\\n# it's\nrm a # it's",
+            "ls \u{a0}# ; rm a",
             "echo x > a",
             "echo x >> a",
             "echo x >/dev/nullx",
