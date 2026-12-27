@@ -652,6 +652,7 @@ impl VersoWindow {
             Command::Back => !self.places_behind.is_empty(),
             Command::StopAgent => self.agent().read(cx).is_working(),
             Command::ForkChat => self.agent().read(cx).chat().is_some(),
+            Command::SwitchAgent => self.agent().read(cx).can_switch(),
             // A side chat only reads, whatever is chosen.
             Command::ChoosePermissions | Command::NextPermissions => {
                 self.agent().read(cx).talk.side.is_none()
@@ -859,6 +860,12 @@ impl VersoWindow {
             Command::NewConversation => self.new_chat(window, cx),
             Command::ForkChat => self.fork_chat(self.chats.current_index(), window, cx),
             Command::OpenChat => self.open_palette(Kind::Chats, window, cx),
+            Command::SwitchAgent => {
+                self.show_agent(cx);
+                self.agent()
+                    .clone()
+                    .update(cx, |agent, cx| agent.switch_to_next(window, cx));
+            }
             Command::ChooseModel
             | Command::ChoosePermissions
             | Command::NextPermissions
@@ -1997,7 +2004,7 @@ const TAB: &str = "tab";
 pub(crate) fn tab(
     id: ElementId,
     label: impl IntoElement,
-    icon: gpui::Svg,
+    icon: impl IntoElement,
     on: bool,
 ) -> Stateful<gpui::Div> {
     div()

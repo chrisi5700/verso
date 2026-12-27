@@ -12,9 +12,10 @@ const MOST_LINES: usize = 12;
 const MOST_LETTERS: usize = 1200;
 
 /// The colour of whoever made the model that writes.
-fn colour(maker: Maker) -> Color {
+pub(crate) fn colour(maker: Maker) -> Color {
     match maker {
         Maker::Anthropic => theme::AGENT,
+        Maker::OpenAi => theme::CODEX,
     }
 }
 
@@ -85,7 +86,13 @@ impl AgentPane {
             address: sends.to.clone(),
         };
         // Everything else in this chat is by the agent that sends it.
-        let card = self.card(index, heading, colour(Maker::default()), &sends.text, cx);
+        let card = self.card(
+            index,
+            heading,
+            colour(self.talk.agent.maker()),
+            &sends.text,
+            cx,
+        );
         let why = (tool.state == ToolState::Failed).then(|| {
             div()
                 .pt_1()

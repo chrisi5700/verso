@@ -4,6 +4,7 @@
 //! It is described as a server of the Model Context Protocol, which other
 //! agents than Claude know as well.
 
+use crate::Agent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -12,10 +13,10 @@ pub const SERVER: &str = "verso";
 const PREFIX: &str = "mcp__verso__";
 
 const LIST: &str = "list_agents";
-const MESSAGE: &str = "message_agent";
+pub const MESSAGE: &str = "message_agent";
 const START: &str = "start_agent";
 
-const INSTRUCTIONS: &str = "\
+pub const INSTRUCTIONS: &str = "\
 You run in Verso, an IDE where the user has several agents open. Each has a \
 tab, and some work in other Git worktrees of the same repository.
 
@@ -46,6 +47,7 @@ thanks or confirmations, because every message costs a turn.";
 pub enum Maker {
     #[default]
     Anthropic,
+    OpenAi,
 }
 
 /// The agent that wrote a message.
@@ -98,6 +100,8 @@ pub enum Wish {
         title: String,
         /// The name, path or branch of a worktree, unless it is the same one.
         worktree: Option<String>,
+        /// Which program, unless it is the same one.
+        agent: Option<Agent>,
     },
 }
 
@@ -107,7 +111,7 @@ pub enum Reaction {
     Wish(Wish),
 }
 
-fn tools() -> Value {
+pub fn tools() -> Value {
     let text = |about: &str| json!({ "type": "string", "description": about });
     let tool = |name: &str, about: &str, properties: Value, required: &[&str], reads: bool| {
         json!({
@@ -145,9 +149,9 @@ fn tools() -> Value {
         ),
         tool(
             START,
-            "Starts another agent in a tab of its own, with the same model and permissions as \
-             you. It works on its own while you go on, and sends you a message when it is done. \
-             It starts out knowing nothing of this chat.",
+            "Starts another agent in a tab of its own, with the same permissions as you, and the \
+             same model if it is the same kind of agent. It works on its own while you go on, and \
+             sends you a message when it is done. It starts out knowing nothing of this chat.",
             json!({
                 "task": text("Everything it needs to know, including what counts as done"),
                 "title": text("A few words that name its tab"),
@@ -155,6 +159,13 @@ fn tools() -> Value {
                     "The name, path or branch of the worktree to work in. Leave it out for this \
                      one. It has to exist already."
                 ),
+                "agent": {
+                    "type": "string",
+                    "enum": ["claude", "codex"],
+                    "description": "Which kind of agent: Claude Code by Anthropic or Codex by \
+                                    OpenAI. Leave it out for the same kind as you, unless the \
+                                    user wants the other one, such as for a second opinion.",
+                },
             }),
             &["task", "title"],
             false,
@@ -194,7 +205,7 @@ pub fn react(message: &Value) -> Reaction {
     }
 }
 
-fn wish(name: &str, arguments: &Value) -> Result<Wish, String> {
+pub fn wish(name: &str, arguments: &Value) -> Result<Wish, String> {
     let given = |key: &str| {
         let text = arguments[key].as_str().unwrap_or_default().trim();
         (!text.is_empty()).then(|| text.to_owned())
@@ -210,6 +221,12 @@ fn wish(name: &str, arguments: &Value) -> Result<Wish, String> {
             task: need("task")?,
             title: need("title")?,
             worktree: given("worktree"),
+            agent: match given("agent") {
+                None => None,
+                Some(name) => Some(Agent::called(&name).ok_or_else(|| {
+                    format!("There is no agent \"{name}\". There are \"claude\" and \"codex\".")
+                })?),
+            },
         }),
         _ => Err(format!("There is no tool called {name}.")),
     }
@@ -272,6 +289,8 @@ pub fn started(answer: &str) -> Option<&str> {
 }
 
 const TAG: &str = "message-from-agent";
+/// Follows the name if the agent is Codex.
+const OPENAI: &str = " agent=\"codex\"";
 
 impl Letter {
     /// How the agent that gets it reads it.
@@ -280,20 +299,29 @@ impl Letter {
         let text = self.text.replace(TAG, "message from agent");
         let name = self.from.name.replace(['"', '<', '>', '\n'], " ");
         let address = &self.from.address;
-        format!("<{TAG} id=\"{address}\" name=\"{name}\">\n{text}\n</{TAG}>")
+        let maker = match self.from.maker {
+            Maker::Anthropic => "",
+            Maker::OpenAi => OPENAI,
+        };
+        format!("<{TAG} id=\"{address}\" name=\"{name}\"{maker}>\n{text}\n</{TAG}>")
     }
 
     /// Reads one again from what was sent to an agent.
     pub fn open(sealed: &str) -> Option<Self> {
         let rest = sealed.trim().strip_prefix(&format!("<{TAG} id=\""))?;
         let (address, rest) = rest.split_once("\" name=\"")?;
-        let (name, rest) = rest.split_once("\">\n")?;
+        let (name, rest) = rest.split_once(">\n")?;
+        let (name, maker) = match name.strip_suffix(OPENAI) {
+            Some(name) => (name, Maker::OpenAi),
+            None => (name, Maker::Anthropic),
+        };
+        let name = name.strip_suffix('"')?;
         let text = rest.strip_suffix(&format!("\n</{TAG}>"))?;
         Some(Self {
             from: Sender {
                 address: address.to_owned(),
                 name: name.to_owned(),
-                maker: Maker::default(),
+                maker,
             },
             text: text.to_owned(),
         })

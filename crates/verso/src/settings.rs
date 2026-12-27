@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 use toml_edit::{DocumentMut, Item, Table, Value};
+use verso_agent::Agent;
 use verso_lang::Servers;
 use verso_model::OpenRouter;
 
@@ -59,6 +60,22 @@ impl SendCode {
     }
 }
 
+/// The program that is an agent, and arguments to add.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub command: String,
+    pub arguments: Vec<String>,
+}
+
+impl Program {
+    fn called(command: &str) -> Self {
+        Self {
+            command: command.into(),
+            arguments: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub theme: ThemeChoice,
@@ -77,9 +94,8 @@ pub struct Settings {
     pub shortcuts: BTreeMap<&'static str, String>,
     /// Language servers added by the user, in the form of `servers.toml`.
     pub servers: String,
-    /// The program that is the agent, and arguments to add.
-    pub agent_command: String,
-    pub agent_arguments: Vec<String>,
+    pub claude: Program,
+    pub codex: Program,
     /// The models for text and for quick choices, as OpenRouter names them.
     pub write_model: String,
     pub decide_model: String,
@@ -103,8 +119,8 @@ impl Default for Settings {
             agent_turns: 20,
             shortcuts: BTreeMap::new(),
             servers: String::new(),
-            agent_command: "claude".into(),
-            agent_arguments: Vec::new(),
+            claude: Program::called("claude"),
+            codex: Program::called("codex"),
             write_model: OpenRouter::WRITES.into(),
             decide_model: OpenRouter::DECIDES.into(),
             send_code: SendCode::From(Vec::new()),
@@ -133,6 +149,13 @@ pub const AGENT_TURNS: [(&str, u32); 4] = [("5", 5), ("10", 10), ("20", 20), ("5
 pub const NOTIFY: [(&str, bool); 2] = [("on", true), ("off", false)];
 
 impl Settings {
+    pub fn program(&self, agent: Agent) -> &Program {
+        match agent {
+            Agent::Claude => &self.claude,
+            Agent::Codex => &self.codex,
+        }
+    }
+
     /// Reads the file, keeping what `last` says wherever it cannot be used.
     fn parse(document: &DocumentMut, last: &Self, themes: &[Theme]) -> (Self, Vec<String>) {
         let mut reader = Reader {
@@ -212,18 +235,22 @@ impl Settings {
                         }
                     }
                 }
-                "agent" => {
+                // The first one there was is Claude Code.
+                "agent" | "codex" => {
+                    let (program, last) = match key {
+                        "agent" => (&mut settings.claude, last.claude),
+                        _ => (&mut settings.codex, last.codex),
+                    };
+                    let table = key;
                     for (key, item) in reader.table(key, item) {
-                        let name = format!("agent.{key}");
+                        let name = format!("{table}.{key}");
                         let last = last.clone();
                         match key {
                             "command" => {
-                                settings.agent_command =
-                                    reader.text(&name, item, last.agent_command);
+                                program.command = reader.text(&name, item, last.command);
                             }
                             "arguments" => {
-                                settings.agent_arguments =
-                                    reader.texts(&name, item, last.agent_arguments);
+                                program.arguments = reader.texts(&name, item, last.arguments);
                             }
                             _ => reader.unknown(&name),
                         }
@@ -786,8 +813,12 @@ mod tests {
         let text = "[agent]\ncommand = \"other\"\narguments = [\"--model\", \"x\"]";
         let (settings, problems) = parse(text);
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(settings.agent_command, "other");
-        assert_eq!(settings.agent_arguments, ["--model", "x"]);
+        assert_eq!(settings.claude.command, "other");
+        assert_eq!(settings.claude.arguments, ["--model", "x"]);
+        assert_eq!(settings.codex, Settings::default().codex);
+        let codex = parse("[codex]\ncommand = \"mine\"").0;
+        assert_eq!(codex.program(Agent::Codex).command, "mine");
+        assert_eq!(codex.program(Agent::Claude).command, "claude");
         assert_eq!(parse("[agent]\narguments = [1]").1.len(), 1);
     }
 

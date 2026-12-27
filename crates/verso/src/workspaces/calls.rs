@@ -6,7 +6,7 @@ use crate::window::{title, warn};
 use gpui::{App, Context, Entity, EntityId, Global, Window, prelude::*};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use verso_agent::{Call, Letter, Maker, Received, Sender, Wish, welcome};
+use verso_agent::{Agent, Call, Letter, Received, Sender, Wish, welcome};
 use verso_git::{Repository, Worktree};
 
 /// More agents that were started by others do not work at the same time.
@@ -54,6 +54,14 @@ fn tree_called<'a>(trees: &'a [Worktree], name: &str) -> Result<&'a Worktree, St
             names.join(", ")
         )
     })
+}
+
+/// What a new agent is to do.
+struct Order {
+    /// The same as the one that starts it, unless it says so.
+    agent: Option<Agent>,
+    task: String,
+    title: String,
 }
 
 impl Workspaces {
@@ -143,8 +151,10 @@ impl Workspaces {
                 task,
                 title,
                 worktree,
+                agent,
             } => cx
                 .spawn_in(window, async move |this, cx| {
+                    let order = Order { agent, task, title };
                     let place = match worktree {
                         None => Ok(root),
                         Some(name) => trees.await.and_then(|trees| {
@@ -157,9 +167,8 @@ impl Workspaces {
                     };
                     // Fails only if the window has closed.
                     let _ = this.update_in(cx, |this, window, cx| {
-                        let started = place.and_then(|place| {
-                            this.start_agent(&pane, &place, task, title, window, cx)
-                        });
+                        let started = place
+                            .and_then(|place| this.start_agent(&pane, &place, order, window, cx));
                         pane.read(cx).answer_call(&call, started);
                     });
                 })
@@ -193,7 +202,11 @@ impl Workspaces {
                     (None, false) => "is idle",
                 };
                 let title = chat_title(pane);
-                text += &format!("- {}{you}: \"{title}\", {state}\n", pane.talk.address);
+                let agent = pane.talk.agent.name();
+                text += &format!(
+                    "- {}{you}: \"{title}\" ({agent}), {state}\n",
+                    pane.talk.address
+                );
             }
         }
         text
@@ -237,7 +250,7 @@ impl Workspaces {
         let from = Sender {
             address: pane.talk.address.clone(),
             name: chat_title(pane),
-            maker: Maker::Anthropic,
+            maker: pane.talk.agent.maker(),
         };
         (Letter { from, text }, pane.talk.alone() + 1)
     }
@@ -254,8 +267,7 @@ impl Workspaces {
         &mut self,
         from: &Entity<AgentPane>,
         root: &Path,
-        task: String,
-        title: String,
+        order: Order,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
@@ -275,9 +287,11 @@ impl Workspaces {
             .ok_or("The worktree could not be opened.")?
             .view
             .clone();
+        let Order { agent, task, title } = order;
         let (letter, alone) = Self::letter(from, task, cx);
         let talk = &from.read(cx).talk;
         let mut new = talk.with_same_choices();
+        new.switch(agent.unwrap_or(talk.agent));
         if !talk.mode.is_empty() {
             // It must not be allowed more than the one that starts it.
             new.picks.mode = Some(talk.mode.clone());
@@ -377,7 +391,11 @@ mod tests {
         settle(cx);
         let main = this.read_with(cx, |this, cx| this.panes(cx)[0].1.clone());
         main.update(cx, |pane, cx| pane.send_text("Hello".into(), cx));
-        main.update(cx, |pane, cx| pane.apply(done("Hi"), cx));
+        main.update(cx, |pane, cx| {
+            pane.apply(done("Hi"), cx);
+            pane.talk.model = "opus".into();
+            pane.talk.mode = "auto".into();
+        });
 
         let opened = this.update_in(cx, |_, window, cx| {
             let other = other.clone();
@@ -391,7 +409,9 @@ mod tests {
         let answer = this.update_in(cx, |this, window, cx| {
             assert_eq!((this.open.len(), this.current), (2, 0));
             let (task, title) = ("Fix the button".into(), "Button".into());
-            this.start_agent(&main, &other, task, title, window, cx)
+            let agent = Some(Agent::Codex);
+            let order = Order { agent, task, title };
+            this.start_agent(&main, &other, order, window, cx)
         });
         assert!(answer.unwrap().starts_with("Agent "));
         settle(cx);
@@ -403,9 +423,16 @@ mod tests {
             let talk = &pane.read(cx).talk;
             assert_eq!((talk.title(), talk.alone()), (Some("Button"), 1));
             assert!(talk.is_working());
+            // It may do the same, but has models of its own.
+            assert_eq!(talk.agent, Agent::Codex);
+            assert_eq!(talk.picks.mode.as_deref(), Some("auto"));
+            assert_eq!(talk.picks.model, None);
             let list = this.list(&main, &trees, cx);
-            assert!(list.contains("(you): \"Hello\", is idle"), "{list}");
-            assert!(list.contains("\"Button\", is working"), "{list}");
+            assert!(
+                list.contains("(you): \"Hello\" (Claude), is idle"),
+                "{list}"
+            );
+            assert!(list.contains("\"Button\" (Codex), is working"), "{list}");
             pane
         });
 
@@ -418,6 +445,7 @@ mod tests {
             };
             assert_eq!(letter.text, "Ready to merge");
             assert_eq!(letter.from.name, "Button");
+            assert_eq!(letter.from.maker, Agent::Codex.maker());
             letter.from.address.clone()
         });
         // It is told once, and its name leads to it.

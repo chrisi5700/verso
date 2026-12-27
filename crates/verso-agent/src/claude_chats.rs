@@ -7,7 +7,7 @@
 
 use crate::conversation::on_branch;
 use crate::letters::Letter;
-use crate::{Conversation, Event, Item, Notice, Side, claude, image_names};
+use crate::{Agent, Conversation, Event, Item, Notice, Side, claude, image_names};
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -20,15 +20,16 @@ use verso_core::background_command;
 
 /// The files can be huge. What a list needs is near both ends.
 const END: u64 = 64 * 1024;
-const MAX_TITLE: usize = 120;
+pub const MAX_TITLE: usize = 120;
 /// Nobody scrolls back further than this.
-const MAX_ITEMS: usize = 2000;
+pub const MAX_ITEMS: usize = 2000;
 /// Longer names of folders end in a hash.
 const MAX_FOLDER: usize = 200;
 
 /// An earlier conversation about a project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chat {
+    pub agent: Agent,
     pub id: String,
     pub title: String,
     pub branch: String,
@@ -37,7 +38,8 @@ pub struct Chat {
     pub open: bool,
     /// Whether it began as a copy of another one.
     pub fork: bool,
-    file: PathBuf,
+    /// Where it is kept, if that has to be known.
+    pub(crate) file: PathBuf,
 }
 
 fn home() -> Option<PathBuf> {
@@ -176,6 +178,7 @@ fn chat(file: PathBuf, open: &HashSet<String>) -> Option<Chat> {
     let title = own_title.or(asked).or(title).or(first)?;
     let title = title.trim().lines().next().unwrap_or_default();
     Some(Chat {
+        agent: Agent::Claude,
         open: open.contains(&id),
         fork,
         id,
@@ -255,6 +258,22 @@ struct Link<'a> {
     is_sidechain: bool,
 }
 
+/// Notes what was told together with a message.
+pub(crate) fn recall_notice(talk: &mut Conversation, notice: Notice) {
+    let note = match notice {
+        Notice::Side => {
+            talk.side = Some(Side::default());
+            "Side chat.".into()
+        }
+        Notice::Ordinary => {
+            talk.side = None;
+            "This is an ordinary chat from here on.".into()
+        }
+        Notice::Branch(name) => on_branch(&name),
+    };
+    talk.apply(Event::Note(note));
+}
+
 /// Reads a whole conversation, so that it can be shown and gone on with.
 pub fn open_chat(chat: &Chat, root: &Path) -> io::Result<Conversation> {
     let mut file = BufReader::new(File::open(&chat.file)?);
@@ -280,18 +299,7 @@ pub fn open_chat(chat: &Chat, root: &Path) -> io::Result<Conversation> {
     let mut talk = Conversation::default();
     for record in current(&records, &parents) {
         if let Some(notice) = claude::notice(record) {
-            let note = match notice {
-                Notice::Side => {
-                    talk.side = Some(Side::default());
-                    "Side chat.".into()
-                }
-                Notice::Ordinary => {
-                    talk.side = None;
-                    "This is an ordinary chat from here on.".into()
-                }
-                Notice::Branch(name) => on_branch(&name),
-            };
-            talk.apply(Event::Note(note));
+            recall_notice(&mut talk, notice);
         }
         if let Some(text) = said(record) {
             match text.starts_with("[Request interrupted by user") {

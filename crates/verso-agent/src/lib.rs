@@ -3,30 +3,84 @@
 //! [`Event`] is what every agent is translated to, [`Conversation`] is what
 //! has been said and what is still to be sent, and [`Session`] is the running
 //! program. [`chats`] are earlier conversations, wherever they took place. Only
-//! the `claude` modules know how one particular agent talks and what it keeps.
+//! the `claude` and `codex` modules know how a particular agent talks and what it
+//! keeps.
 
 mod claude;
 mod claude_chats;
+mod codex;
+mod codex_chats;
 mod conversation;
 mod helper;
 mod image;
 mod letters;
 mod queue;
 mod read_only;
+mod relay;
 mod session;
 mod workload;
 
-pub use claude_chats::{Chat, chats, open_chat};
+pub use claude_chats::Chat;
 pub use conversation::{Conversation, Item, Queued, Received, Side, Tool, ToolState, Turn};
 pub use helper::Helper;
 pub use image::{Image, image_names};
 pub use letters::{Call, Letter, Maker, Sender, Sends, Wish, starts, welcome};
 pub use queue::{Entry, Judge, Queue, READER, Step};
+pub use relay::{HOOK, relay};
 pub use session::{Launch, Session};
 pub use workload::{Load, Workload, workload};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::Path;
+
+/// The programs that can be the agent of a chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Agent {
+    #[default]
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+
+    pub fn maker(self) -> Maker {
+        match self {
+            Self::Claude => Maker::Anthropic,
+            Self::Codex => Maker::OpenAi,
+        }
+    }
+
+    fn called(name: &str) -> Option<Self> {
+        let mut all = Self::ALL.into_iter();
+        all.find(|agent| agent.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Earlier conversations with an agent about the project in this folder,
+/// latest first. `command` is the program, which some have to ask.
+pub fn chats(agent: Agent, command: &str, root: &Path) -> Vec<Chat> {
+    match agent {
+        Agent::Claude => claude_chats::chats(root),
+        Agent::Codex => codex_chats::chats(command, root),
+    }
+}
+
+/// Reads a whole conversation, so that it can be shown and gone on with.
+pub fn open_chat(chat: &Chat, command: &str, root: &Path) -> std::io::Result<Conversation> {
+    match chat.agent {
+        Agent::Claude => claude_chats::open_chat(chat, root),
+        Agent::Codex => codex_chats::open_chat(chat, command, root),
+    }
+}
 
 /// Something an agent reports.
 #[derive(Clone, Debug, PartialEq)]

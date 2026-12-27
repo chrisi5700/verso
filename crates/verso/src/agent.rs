@@ -24,10 +24,11 @@ use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use verso_agent::{
-    Ask, Call, Conversation, Entry, Event, Helper, Item, Launch, Letter, Question, Queued,
+    Agent, Ask, Call, Conversation, Entry, Event, Helper, Item, Launch, Letter, Question, Queued,
     Received, Reply, Session, Tool, ToolState, Turn,
 };
 
@@ -505,6 +506,39 @@ impl AgentPane {
         }
     }
 
+    /// Whether another agent can take this chat over, as nothing was said yet.
+    pub(crate) fn can_switch(&self) -> bool {
+        self.is_empty() && self.talk.side.is_none()
+    }
+
+    pub(crate) fn switch_to_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let all = Agent::ALL;
+        let current = all.iter().position(|agent| *agent == self.talk.agent);
+        let next = all[(current.unwrap_or(0) + 1) % all.len()];
+        self.switch_to(next, window, cx);
+    }
+
+    pub(crate) fn switch_to(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_switch() && agent != self.talk.agent {
+            self.reports = Task::ready(());
+            self.session = None;
+            self.talk.switch(agent);
+            self.forget_offer();
+            self.prepare(cx);
+            self.save_soon(cx);
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The agent of this chat, or the one whose subagent it shows.
+    pub(crate) fn agent(&self, cx: &App) -> Agent {
+        match self.helper_of() {
+            Some((parent, _)) => parent.read(cx).talk.agent,
+            None => self.talk.agent,
+        }
+    }
+
     /// Starts the agent if it is not running, without sending anything. It is
     /// then ready sooner, and says what it offers.
     pub(crate) fn prepare(&mut self, cx: &mut Context<Self>) {
@@ -513,9 +547,12 @@ impl AgentPane {
             return;
         }
         let settings = settings::get(cx);
+        let program = settings.program(self.talk.agent);
         let launch = Launch {
-            command: settings.agent_command.clone(),
-            arguments: settings.agent_arguments.clone(),
+            agent: self.talk.agent,
+            command: program.command.clone(),
+            arguments: program.arguments.clone(),
+            relay: relay_program(),
             root: self.root.clone(),
             resume: self.talk.session.clone().or(self.talk.fork_of.clone()),
             fork: self.talk.session.is_none() && self.talk.fork_of.is_some(),
@@ -1269,6 +1306,17 @@ fn space_above(above: Option<&Item>, item: &Item) -> f32 {
     }
 }
 
+/// This program, which Codex has to be able to call. After an update while it
+/// runs, Linux says that the file it was started from is deleted.
+pub(crate) fn relay_program() -> Option<PathBuf> {
+    static PROGRAM: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+        let program = std::env::current_exe().ok()?;
+        let name = program.to_str()?;
+        Some(name.strip_suffix(" (deleted)").unwrap_or(name).into())
+    });
+    PROGRAM.clone()
+}
+
 fn step_icon(tool: &str) -> &'static str {
     match tool {
         "Bash" | "BashOutput" | "KillShell" => "terminal",
@@ -1279,13 +1327,16 @@ fn step_icon(tool: &str) -> &'static str {
         "WebSearch" | "WebFetch" => "globe",
         "Agent" | "Task" => "bot",
         "Skill" => "book-open",
-        "TodoWrite" => "list-todo",
+        "TodoWrite" | "ExitPlanMode" => "list-todo",
         _ => "wrench",
     }
 }
 
 /// Tools of other programs are called `mcp__program__what_it_does`.
 fn step_name(tool: &str) -> SharedString {
+    if tool == "ExitPlanMode" {
+        return "Plan".into();
+    }
     match tool
         .strip_prefix("mcp__")
         .and_then(|tool| tool.split_once("__"))
@@ -1393,7 +1444,7 @@ impl Render for AgentPane {
                     .items_center()
                     .gap_2()
                     .text_size(ui(12.))
-                    .child(div().flex_1().min_w_0().child(self.choice_buttons()))
+                    .child(div().flex_1().min_w_0().child(self.choice_buttons(cx)))
                     .children(stop)
                     .child(send),
             );
@@ -1604,6 +1655,7 @@ mod tests {
         }
         assert_eq!(step_name("mcp__docs__read_file"), "read file");
         assert_eq!(step_name("Bash"), "Bash");
+        assert_eq!(step_name("ExitPlanMode"), "Plan");
     }
 
     #[test]

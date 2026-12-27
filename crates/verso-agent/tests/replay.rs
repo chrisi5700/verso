@@ -7,6 +7,7 @@ use verso_agent::{Conversation, Event, Item, Launch, Reply, Session, ToolState, 
 fn start(command: &str) -> (Session, Receiver<Event>) {
     let (sender, events) = mpsc::channel();
     let launch = Launch {
+        agent: Default::default(),
         command: command.into(),
         arguments: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/session.jsonl").into()],
         root: env!("CARGO_MANIFEST_DIR").into(),
@@ -14,6 +15,7 @@ fn start(command: &str) -> (Session, Receiver<Event>) {
         fork: false,
         read_only: false,
         picks: Default::default(),
+        relay: None,
     };
     // Fails once the test has seen enough.
     let session = Session::start(launch, verso_agent::Queue::default(), move |event| {

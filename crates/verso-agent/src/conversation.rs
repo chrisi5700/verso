@@ -1,5 +1,5 @@
 use crate::letters::{self, Letter, Sender, Sends};
-use crate::{Ask, Event, Helper, Image, Notice, Picks, image_names};
+use crate::{Agent, Ask, Event, Helper, Image, Notice, Picks, image_names};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -15,7 +15,7 @@ pub enum Item {
     Error(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tool {
     pub id: String,
     pub name: String,
@@ -33,8 +33,9 @@ pub struct Tool {
     pub explanation: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolState {
+    #[default]
     Running,
     Done,
     Failed,
@@ -92,6 +93,8 @@ pub struct Side {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Conversation {
+    /// Who it is with.
+    pub agent: Agent,
     items: Vec<Item>,
     queue: Vec<Queued>,
     last_id: u64,
@@ -700,6 +703,7 @@ impl Conversation {
     /// A new conversation that uses the same model and permissions.
     pub fn with_same_choices(&self) -> Self {
         Self {
+            agent: self.agent,
             picks: self.picks.clone(),
             model: self.model.clone(),
             effort: self.effort.clone(),
@@ -740,6 +744,19 @@ impl Conversation {
             window: self.window,
             ..self.with_same_choices()
         })
+    }
+
+    /// Hands an empty chat to another agent, which has other models.
+    pub fn switch(&mut self, agent: Agent) {
+        let used = !self.items.is_empty() || !self.queue.is_empty() || self.fork_of.is_some();
+        if agent == self.agent || used {
+            return;
+        }
+        self.agent = agent;
+        self.session = None;
+        self.picks.model = None;
+        self.picks.effort = None;
+        (self.model, self.effort) = Default::default();
     }
 
     /// Lets a side chat change things like any other.

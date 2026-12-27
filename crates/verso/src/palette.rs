@@ -1,10 +1,12 @@
 //! The popup that finds files by name and commands.
 
 use crate::branches::ago;
+use crate::chats::agent_mark;
 use crate::command::Command;
 use crate::language::Languages;
 use crate::project::short;
 use crate::search::{Hit, on_thread};
+use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::tree::Folder;
 use crate::window::{count, ellipsis, list_row, muted};
@@ -23,7 +25,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use verso_agent::{Chat, Load, workload};
+use verso_agent::{Agent, Chat, Load, workload};
 use verso_core::RepoPath;
 use verso_git::{Commit, Repository};
 use verso_lang::{Cancel, Symbol, SymbolKind};
@@ -276,9 +278,20 @@ impl Palette {
         self.note = "No earlier chat was found for this folder".into();
         let (root, shown) = (self.sources.root.clone(), self.sources.chat.clone());
         let chats = self.chats.clone();
+        let settings = settings::get(cx);
+        let commands = Agent::ALL.map(|agent| (agent, settings.program(agent).command.clone()));
         let search = cx.background_executor().spawn(async move {
             let chats = chats.unwrap_or_else(|| {
-                let mut chats = verso_agent::chats(&root);
+                // They are asked at the same time, as some take a while.
+                let mut chats: Vec<Chat> = std::thread::scope(|scope| {
+                    let asked = commands.map(|(agent, command)| {
+                        let root = &root;
+                        scope.spawn(move || verso_agent::chats(agent, &command, root))
+                    });
+                    let found = asked.into_iter().filter_map(|asked| asked.join().ok());
+                    found.flatten().collect()
+                });
+                chats.sort_by_key(|chat| Reverse(chat.changed));
                 chats.retain(|chat| Some(&chat.id) != shown.as_ref());
                 Arc::new(chats)
             });
@@ -442,6 +455,7 @@ impl Palette {
                 .child(ellipsis(command.name()))
                 .children(command.shortcut(cx).map(muted)),
             Found::Chat(chat) => row
+                .child(agent_mark(chat.agent, 14.))
                 .child(ellipsis(chat.title.clone()))
                 .children(chat.fork.then(|| muted("fork")))
                 .children(if self.sources.open_chats.contains(&chat.id) {

@@ -58,6 +58,8 @@ use verso_git::Repository;
 
 /// Opens the main window and runs until it is closed.
 pub fn run(repository: Repository) {
+    // Later there may be another version in its place.
+    let _ = agent::relay_program();
     gpui_platform::application()
         .with_assets(assets())
         .run(move |cx: &mut App| {
@@ -97,6 +99,10 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         if path == chats::CLAUDE_ICON {
             let icon = include_bytes!("../assets/icons/claude.svg");
+            return Ok(Some(Cow::Borrowed(icon)));
+        }
+        if path == chats::CODEX_ICON {
+            let icon = include_bytes!("../assets/icons/codex.png");
             return Ok(Some(Cow::Borrowed(icon)));
         }
         AllAssets.load(path)

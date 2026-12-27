@@ -3,6 +3,7 @@
 
 use crate::agent::{AgentEvent, AgentPane};
 use crate::command::Command;
+use crate::letters;
 use crate::reviewed::Fingerprint;
 use crate::search::repo_path;
 use crate::settings;
@@ -12,18 +13,35 @@ use crate::window::{
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, EntityId, FocusHandle, MouseButton,
-    PromptLevel, Subscription, Task, Window, div, prelude::*, svg,
+    PromptLevel, Subscription, Task, Window, div, img, prelude::*, svg,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use verso_agent::{Chat, Conversation, Letter};
+use verso_agent::{Agent, Chat, Conversation, Letter};
 
-/// The mark of the agent's maker. Every chat is with Claude for now.
 pub(crate) const CLAUDE_ICON: &str = "icons/claude.svg";
+/// It has colours of its own, which are not to be changed.
+pub(crate) const CODEX_ICON: &str = "icons/codex.png";
 const SIDE_ICON: &str = "icons/git-fork.svg";
 const HELPER_ICON: &str = "icons/bot.svg";
+
+/// The mark of an agent's maker.
+pub(crate) fn agent_mark(agent: Agent, size: f32) -> AnyElement {
+    match agent {
+        Agent::Claude => svg()
+            .path(CLAUDE_ICON)
+            .flex_none()
+            .size(ui(size))
+            .text_color(rgb(theme::AGENT))
+            .into_any_element(),
+        Agent::Codex => img(CODEX_ICON)
+            .flex_none()
+            .size(ui(size))
+            .into_any_element(),
+    }
+}
 
 pub(crate) struct Chats {
     /// Never empty.
@@ -480,8 +498,9 @@ impl VersoWindow {
             return;
         }
         let root = self.repository.root().to_owned();
+        let command = settings::get(cx).program(chat.agent).command.clone();
         let read = cx.background_executor().spawn(async move {
-            let talk = verso_agent::open_chat(&chat, &root);
+            let talk = verso_agent::open_chat(&chat, &command, &root);
             (talk, chat)
         });
         self.chats.opening = cx.spawn_in(window, async move |this, cx| {
@@ -615,16 +634,21 @@ impl VersoWindow {
                     .bg(rgb(colour))
             });
             let side = pane.talk.side.is_some();
-            let icon = svg()
-                .path(match pane.helper_of() {
-                    Some(_) => HELPER_ICON,
-                    None if side => SIDE_ICON,
-                    None => CLAUDE_ICON,
-                })
-                .flex_none()
-                .size(ui(14.))
-                .mr(ui(6.))
-                .text_color(rgb(theme::AGENT));
+            let agent = pane.agent(cx);
+            let other = |path| {
+                svg()
+                    .path(path)
+                    .flex_none()
+                    .size(ui(14.))
+                    .text_color(rgb(letters::colour(agent.maker())))
+                    .into_any_element()
+            };
+            let icon = match pane.helper_of() {
+                Some(_) => other(HELPER_ICON),
+                None if side => other(SIDE_ICON),
+                None => agent_mark(agent, 14.),
+            };
+            let icon = div().flex_none().mr(ui(6.)).child(icon);
             let can_close = self.chats.len() > 1 || !pane.talk.is_blank();
             let close = can_close.then(|| {
                 close_button(index == self.chats.current, false).on_click(cx.listener(

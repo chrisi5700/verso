@@ -99,6 +99,7 @@ As a developer, I want the agent, code and running work accessible together.
 
 - Proposed layout uses a menu bar, an icon sidebar that switches between files, search and Git changes, a collapsible pane for the chosen one, central editor, dockable agent conversation and bottom drawer for processes, terminal, diagnostics and artifacts. Restore layout and per-task navigation history across sessions. Switching agents preserves unsent drafts, selection and scroll position.
 - Stream the main conversation. Allow interruption and a separate queue of follow-up messages that can be reordered, edited or removed until dispatched. Send the next message when the current turn finishes. Pause after interruption or error.
+- Claude Code and Codex can both be the agent of a chat, each run as the program that the user installed and signed in to. A new chat has a switch between them. Chat, models, permissions, skills, side chats, earlier chats, pictures and the build queue work the same with both.
 - Support scratch buffers for pseudocode, direct attachments and per-agent usage/cost statistics where available. Mark estimates and missing data explicitly.
 
 **Acceptance.** Monitor a running command and queue a follow-up without losing the main reply. Return to the same code and draft after switching tasks.
@@ -229,7 +230,7 @@ As a developer, I want to see how my branches, worktrees and pull requests relat
 As a developer, I want the agent I work with to hand something to another one, such as a UI fix in another worktree, and to hear from it when that is done, so that we can go on.
 
 - An agent can list the other chats, send one a message, and start a new agent in a tab, here or in another worktree. Verso offers this through tools of its own, which the agent learns about when it starts. Nothing has to be installed or configured.
-- A new agent gets the model and permissions of the one that starts it, and its task counts like that of a subagent. The mode that asks first also asks before an agent is started; the automatic mode does not. No agent can answer a permission question for the user.
+- A new agent can be Claude or Codex, whichever the one that starts it asks for. Without a request it is of the same kind and gets the same model. It always gets the same permissions, and its task counts like that of a subagent. The mode that asks first also asks before an agent is started; the automatic mode does not. No agent can answer a permission question for the user.
 - When the task is done, fails or is stopped by the user, the agent that gave it is told. Subagents in the background are waited for.
 - Messages between agents never look like those of the user. They name their sender, lead to its chat and have the colour of the company that makes it.
 - A message waits until the agent has finished its turn. After a number of turns without the user, which is a setting, messages wait for the user. An agent that the user stopped is not started again by others.

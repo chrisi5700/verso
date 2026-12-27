@@ -108,7 +108,14 @@ Everything below hangs off this, so it comes first.
 - [x] Agents start each other, also in other worktrees, and send each other
       messages (US17).
 - [ ] Let an agent make a new worktree for the one it starts.
-- [ ] A second agent, such as Codex, with its own colour for its messages.
+- [x] Codex as a second agent, with its own colour. A new chat has a switch,
+      and either can start the other.
+- [ ] Codex: chats begun in a terminal cannot write to other agents, as it only
+      takes tools when a chat begins.
+- [ ] Codex: look at its hook for the build queue on Windows. Only Linux was
+      tried.
+- [ ] Before Verso is given to others: the terms of Anthropic and OpenAI for
+      signing in, and permission for their logos.
 
 ## 7. Models over the network
 

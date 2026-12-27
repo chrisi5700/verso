@@ -60,6 +60,7 @@ colors! {
     PARTIAL "partial" 0xe0b050 0x9a6b00,
     ACCENT "accent" 0x5b9bf0 0x2f6fd0,
     AGENT "agent" 0xd97757 0xc4633f,
+    CODEX "codex" 0x9a9dff 0x4a4fe0,
     CONFLICT "conflict" 0xff8d80 0xc4372b,
     CONFLICT_BACK "conflict-background" 0x43262a 0xfbe3e0,
     UNCOMMITTED "uncommitted" 0x6e4623 0xf6d6b0,

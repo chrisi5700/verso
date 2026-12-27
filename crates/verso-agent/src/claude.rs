@@ -6,6 +6,7 @@
 use crate::image_names;
 use crate::letters::{self, Reaction};
 use crate::read_only;
+use crate::session::Progress;
 use crate::{
     Ask, Call, Event, Image, Load, Mode, Model, Notice, Offer, Pick, Picks, Question, Reply, Skill,
     Tool, ToolState, workload,
@@ -144,24 +145,20 @@ pub fn hello(guarded: bool) -> Value {
     request("hello", hello)
 }
 
-/// The command that is held until it is answered, if this asks about one.
-pub fn command(message: &Value) -> Option<Command> {
+/// The command that is held until it is answered, and the answer that lets it
+/// run, if this asks about one.
+pub fn command(message: &Value) -> Option<(Command, Value)> {
     let request = &message["request"];
     if message["type"] != "control_request" || request["callback_id"] != QUEUE {
         return None;
     }
     let (step, input) = (&request["input"], &request["input"]["tool_input"]);
-    Some(Command {
+    let command = Command {
         id: text(&step["tool_use_id"]),
         command: text(&input["command"]),
         about: text(&input["description"]),
-        go: json!({
-            "type": "control_response",
-            "response": {
-                "subtype": "success", "request_id": message["request_id"], "response": {},
-            },
-        }),
-    })
+    };
+    Some((command, success(&message["request_id"], json!({}))))
 }
 
 /// A command the agent wants to run.
@@ -169,8 +166,6 @@ pub struct Command {
     pub id: String,
     pub command: String,
     pub about: String,
-    /// Lets it run once this is sent.
-    pub go: Value,
 }
 
 impl Command {
@@ -182,24 +177,17 @@ impl Command {
             id: ask.step.clone(),
             command: text(&ask.input["command"]),
             about: text(&ask.input["description"]),
-            go: self::reply(ask, reply),
         })
     }
-}
 
-/// What became of a command.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Progress {
-    /// It goes on in the background.
-    GoesOn(String),
-    /// The agent goes on. In the background it may still run.
-    Returned(String),
-    /// Nothing of it runs any more.
-    Ended(String),
-    /// It waits for the reader and does not run yet.
-    Asks(String),
-    /// The agent has nothing in the foreground.
-    Idle,
+    /// The one that a hook asks about.
+    pub fn held(step: &Value) -> Self {
+        Self {
+            id: text(&step["tool_use_id"]),
+            command: text(&step["tool_input"]["command"]),
+            about: String::new(),
+        }
+    }
 }
 
 /// Also tells about the commands of helper agents.
@@ -236,7 +224,7 @@ pub fn progress(message: &Value) -> Vec<Progress> {
 const BRANCH: &str = "<system-reminder>\nThe user has checked out another branch in this folder \
                       since your last turn: ";
 
-fn notice_text(notice: &Notice) -> Cow<'static, str> {
+pub fn notice_text(notice: &Notice) -> Cow<'static, str> {
     match notice {
         Notice::Side => {
             "<system-reminder>\nFrom here on this is a side chat: a copy of the conversation so \
@@ -266,14 +254,16 @@ pub fn notice(message: &Value) -> Option<Notice> {
     let texts = blocks(message)
         .iter()
         .filter_map(|block| block["text"].as_str());
-    let mut notices = texts.filter_map(|text| {
-        if let Some(rest) = text.strip_prefix(BRANCH) {
-            return Some(Notice::Branch(rest.lines().next()?.to_owned()));
-        }
-        let known = [Notice::Side, Notice::Ordinary];
-        known.into_iter().find(|notice| text == notice_text(notice))
-    });
-    notices.next()
+    texts.filter_map(notice_in).next()
+}
+
+/// The notice that a text is, if it is one.
+pub fn notice_in(text: &str) -> Option<Notice> {
+    if let Some(rest) = text.strip_prefix(BRANCH) {
+        return Some(Notice::Branch(rest.lines().next()?.to_owned()));
+    }
+    let known = [Notice::Side, Notice::Ordinary];
+    known.into_iter().find(|notice| text == notice_text(notice))
 }
 
 pub fn pick(pick: Pick, value: &str) -> Value {
@@ -292,7 +282,7 @@ pub fn pick(pick: Pick, value: &str) -> Value {
 }
 
 /// What comes before a picture in a message.
-fn label(number: u32) -> String {
+pub fn label(number: u32) -> String {
     format!("{}:", Image::name_of(number))
 }
 
@@ -477,7 +467,7 @@ fn refusal(message: &Value) -> Option<Value> {
     })
 }
 
-fn text(value: &Value) -> String {
+pub fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
 }
 
@@ -715,7 +705,7 @@ fn blocks(message: &Value) -> &[Value] {
 }
 
 fn output(content: &Value) -> String {
-    let mut output = match content {
+    let output = match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => {
             let texts = blocks.iter().filter_map(|block| block["text"].as_str());
@@ -723,6 +713,11 @@ fn output(content: &Value) -> String {
         }
         _ => String::new(),
     };
+    cut(output)
+}
+
+/// Shortens what nobody would read to its end.
+pub fn cut(mut output: String) -> String {
     if output.len() > MAX_OUTPUT {
         output.truncate(output.floor_char_boundary(MAX_OUTPUT));
         output += "\n[Cut off here]";
@@ -731,12 +726,12 @@ fn output(content: &Value) -> String {
 }
 
 /// Shortens a path in the project to how the reader knows it.
-fn relative(path: &str, root: &Path) -> String {
+pub fn relative(path: &str, root: &Path) -> String {
     let inside = Path::new(path).strip_prefix(root);
     inside.map_or(path.to_owned(), |path| path.display().to_string())
 }
 
-fn summary(input: &Value, root: &Path) -> String {
+pub fn summary(input: &Value, root: &Path) -> String {
     for key in ["file_path", "notebook_path", "path"] {
         if let Some(path) = input[key].as_str() {
             return relative(path, root);
@@ -769,7 +764,7 @@ fn summary(input: &Value, root: &Path) -> String {
     line.chars().take(MAX_SUMMARY).collect()
 }
 
-fn detail(input: &Value) -> String {
+pub fn detail(input: &Value) -> String {
     let Some(fields) = input.as_object() else {
         return String::new();
     };
