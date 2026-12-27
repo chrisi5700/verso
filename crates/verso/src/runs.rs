@@ -6,6 +6,7 @@
 
 use crate::builds;
 use crate::command::{ChooseMode, Command};
+use crate::debug::{self, DebugView, Part, Plan};
 use crate::frame::Edge;
 use crate::reviewed::Fingerprint;
 use crate::search::repo_path;
@@ -19,12 +20,14 @@ use gpui::{
     AnyElement, Context, Entity, FontWeight, IntoElement, ParentElement, PromptLevel, Styled,
     Subscription, Task as Job, Window, div, prelude::*, svg,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use verso_agent::{Queue, READER, Step};
+use verso_debug::Phase;
 use verso_run::{Choice, Chosen, Kind, Spot, Task, What};
-use verso_syntax::Runs as Found;
+use verso_syntax::{Runnable, Runs as Found};
 use verso_terminal::Terminal;
 
 /// The least time between drawing new output.
@@ -32,8 +35,33 @@ const PAUSE: Duration = Duration::from_millis(16);
 /// How many lines an agent gets around the first problem, and from the end.
 const SENT: (usize, usize) = (120, 40);
 /// The colours of what Verso itself says in a terminal: blue and red.
-const COMMAND: u8 = 4;
-const PROBLEM: u8 = 1;
+pub(crate) const COMMAND: u8 = 4;
+pub(crate) const PROBLEM: u8 = 1;
+
+/// Has what changed drawn. It can be called from any thread.
+pub(crate) type Changed = Arc<dyn Fn() + Send + Sync>;
+
+/// The file, and what in it something was started from.
+type Origin = (PathBuf, Found);
+
+/// How to run something.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Way {
+    #[default]
+    Run,
+    Debug,
+    /// Debug a program that already runs, by its number and with this
+    /// debugger.
+    Attach(u32, String),
+}
+
+#[derive(Clone)]
+struct Last {
+    task: Task,
+    /// The modes it was made for.
+    chosen: Chosen,
+    origin: Option<Origin>,
+}
 
 /// What runs in one worktree, and what ran last.
 #[derive(Default)]
@@ -42,8 +70,7 @@ pub(crate) struct Runs {
     current: usize,
     /// Whether the panel is visible.
     open: bool,
-    /// With the modes it was made for.
-    last: Option<(Task, Chosen)>,
+    last: Option<Last>,
     last_id: u64,
     /// Finds out how to run a place in the code.
     finding: Option<Job<()>>,
@@ -107,6 +134,8 @@ struct Run {
     chosen: Chosen,
     /// Whether it is nothing to run again: a shell, or what prepares a mode.
     aside: bool,
+    origin: Option<Origin>,
+    debug: Option<Debugged>,
     queue: Queue,
     log: Arc<Mutex<Log>>,
     terminal: Terminal,
@@ -115,8 +144,15 @@ struct Run {
     _reading: Job<()>,
 }
 
+/// What there is besides if it is debugged.
+struct Debugged {
+    plan: Arc<Plan>,
+    view: Entity<DebugView>,
+    _events: Subscription,
+}
+
 /// How a run is going. It is written on the thread that runs it.
-struct Log {
+pub(crate) struct Log {
     state: State,
     /// What was started last.
     step: String,
@@ -137,7 +173,7 @@ enum State {
     Ended(bool),
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -161,7 +197,7 @@ impl Log {
     }
 
     /// Takes in a line of output.
-    fn read(&mut self, text: String, task: &Task) {
+    pub fn read(&mut self, text: String, task: &Task) {
         let outcome = task.system.and_then(|system| system.outcome(&text));
         let problem = match outcome {
             Some(outcome) if outcome.passed => {
@@ -246,10 +282,40 @@ impl Run {
     }
 
     fn stop(&self) {
+        if let Some(debug) = &self.debug {
+            debug.plan.stop();
+        }
         self.terminal.stop();
         // If it still waits, it never runs.
         if lock(&self.log).state == State::Waiting {
             self.queue.leave(READER, &self.id.to_string(), true);
+        }
+    }
+
+    /// How it is going, in words, and whether it is paused.
+    fn summary(&self) -> (String, bool) {
+        let log = lock(&self.log);
+        if let (Some(debug), State::Running) = (&self.debug, &log.state) {
+            let session = debug.plan.session();
+            let now = session.as_ref().and_then(debug::summary);
+            return now.unwrap_or(("Building".into(), false));
+        }
+        (log.summary(&self.task), false)
+    }
+
+    /// The mark of a line that it was started from.
+    fn mark(&self) -> Option<(&'static str, theme::Color)> {
+        let state = lock(&self.log).state.clone();
+        let paused = || self.summary().1;
+        match state {
+            State::Waiting => Some(("clock", theme::MUTED)),
+            State::Running if paused() => Some(("pause", theme::PARTIAL)),
+            State::Running => match &self.debug {
+                Some(debug) if debug.plan.session().is_none() => Some(("hammer", theme::MUTED)),
+                Some(_) => Some(("bug", theme::ADDED)),
+                None => Some(("loader", theme::ACCENT)),
+            },
+            State::Stopped | State::Ended(_) => None,
         }
     }
 
@@ -272,88 +338,200 @@ impl Drop for Run {
 }
 
 /// Runs a task to its end, on a thread of its own.
-fn work(
-    task: &Task,
-    root: &Path,
-    id: &str,
-    terminal: &Terminal,
-    queue: &Queue,
-    log: &Mutex<Log>,
-    changed: &dyn Fn(),
-) {
-    let shell = task.kind == Kind::Shell;
-    let mut holds = false;
-    let mut end = State::Ended(true);
-    for step in &task.steps {
-        if step.heavy && !holds {
-            lock(log).state = State::Waiting;
-            changed();
-            let (go, turn) = std::sync::mpsc::channel();
-            let wanted = Step {
-                session: READER,
-                id: id.to_owned(),
-                command: step.to_string(),
-                about: String::new(),
-                root: root.to_owned(),
-            };
-            // Fails if it was stopped.
-            queue.enter_first(wanted, move || {
-                let _ = go.send(());
-            });
-            holds = true;
-            if terminal.is_stopped() || turn.recv().is_err() {
-                end = State::Stopped;
-                break;
-            }
-        } else if holds && !step.heavy {
-            queue.leave(READER, id, true);
-            holds = false;
+struct Worker {
+    task: Task,
+    root: PathBuf,
+    id: String,
+    terminal: Terminal,
+    queue: Queue,
+    log: Arc<Mutex<Log>>,
+    changed: Changed,
+    debug: Option<Arc<Plan>>,
+}
+
+impl Worker {
+    fn work(&self) {
+        let end = match &self.debug {
+            Some(plan) => self.debug(plan).unwrap_or_else(|problem| {
+                for line in problem.lines().filter(|line| !line.trim().is_empty()) {
+                    self.terminal.say(line, Some(PROBLEM));
+                }
+                let mut log = lock(&self.log);
+                log.problem = problem.lines().next().map(String::from);
+                State::Ended(false)
+            }),
+            None => self.run(&self.task.steps),
+        };
+        {
+            let mut log = lock(&self.log);
+            log.took = log.started.map(|started| started.elapsed());
+            log.state = end;
+        }
+        (self.changed)();
+    }
+
+    /// Builds what there is to debug and debugs it.
+    fn debug(&self, plan: &Plan) -> Result<State, String> {
+        // Building is in vain without one.
+        let debugger = plan.debugger(&self.task, &self.root)?;
+        let built = match plan.attach {
+            Some(_) => State::Ended(true),
+            None => self.run(&self.task.steps_before_debugging()),
+        };
+        if built != State::Ended(true) {
+            return Ok(built);
         }
         {
-            let mut log = lock(log);
+            let mut log = lock(&self.log);
             log.started.get_or_insert_with(Instant::now);
             log.state = State::Running;
-            log.step = step.to_string();
+            log.step = format!("{} with {}", self.task.name, debugger.name);
         }
-        if !shell {
-            terminal.say(&format!("> {step}"), Some(COMMAND));
+        (self.changed)();
+        let ran = plan.run(
+            &debugger,
+            &self.task,
+            &self.root,
+            &self.terminal,
+            &self.log,
+            &self.changed,
+        );
+        match plan.is_stopped() {
+            true => Ok(State::Stopped),
+            false => ran.map(State::Ended),
         }
-        changed();
-        let ran = verso_run::run(step, terminal, &mut |lines| {
-            if !shell && !lines.is_empty() {
+    }
+
+    fn run(&self, steps: &[verso_run::Step]) -> State {
+        let mut holds = false;
+        let end = self.run_steps(steps, &mut holds);
+        if holds {
+            self.queue.leave(READER, &self.id, true);
+        }
+        end
+    }
+
+    /// `holds` says whether it has its turn to use the whole computer.
+    fn run_steps(&self, steps: &[verso_run::Step], holds: &mut bool) -> State {
+        let Self {
+            task,
+            id,
+            terminal,
+            queue,
+            log,
+            changed,
+            ..
+        } = self;
+        let shell = task.kind == Kind::Shell;
+        for step in steps {
+            if step.heavy && !*holds {
+                lock(log).state = State::Waiting;
+                changed();
+                let (go, turn) = std::sync::mpsc::channel();
+                let wanted = Step {
+                    session: READER,
+                    id: id.clone(),
+                    command: step.to_string(),
+                    about: String::new(),
+                    root: self.root.clone(),
+                };
+                // Fails if it was stopped.
+                queue.enter_first(wanted, move || {
+                    let _ = go.send(());
+                });
+                *holds = true;
+                if terminal.is_stopped() || turn.recv().is_err() {
+                    return State::Stopped;
+                }
+            } else if *holds && !step.heavy {
+                queue.leave(READER, id, true);
+                *holds = false;
+            }
+            {
                 let mut log = lock(log);
-                lines.into_iter().for_each(|line| log.read(line, task));
+                log.started.get_or_insert_with(Instant::now);
+                log.state = State::Running;
+                log.step = step.to_string();
+            }
+            if !shell {
+                terminal.say(&format!("> {step}"), Some(COMMAND));
             }
             changed();
-        });
-        if terminal.is_stopped() {
-            end = State::Stopped;
-            break;
+            let ran = verso_run::run(step, terminal, &mut |lines| {
+                if !shell && !lines.is_empty() {
+                    let mut log = lock(log);
+                    lines.into_iter().for_each(|line| log.read(line, task));
+                }
+                changed();
+            });
+            if terminal.is_stopped() {
+                return State::Stopped;
+            }
+            if let Err(problem) = &ran {
+                terminal.say(problem, Some(PROBLEM));
+                lock(log).problem.get_or_insert(problem.clone());
+            }
+            // How the last command in a shell went says nothing about the
+            // shell.
+            if ran.is_err() || (ran == Ok(false) && !shell) {
+                return State::Ended(false);
+            }
         }
-        if let Err(problem) = &ran {
-            terminal.say(problem, Some(PROBLEM));
-            lock(log).problem.get_or_insert(problem.clone());
-        }
-        // How the last command in a shell went says nothing about the shell.
-        if ran.is_err() || (ran == Ok(false) && !shell) {
-            end = State::Ended(false);
-            break;
-        }
+        State::Ended(true)
     }
-    if holds {
-        queue.leave(READER, id, true);
-    }
-    {
-        let mut log = lock(log);
-        log.took = log.started.map(|started| started.elapsed());
-        log.state = end;
-    }
-    changed();
 }
 
 impl VersoWindow {
     pub(crate) fn last_task(&self) -> Option<&Task> {
-        self.runs.last.as_ref().map(|(task, _)| task)
+        self.runs.last.as_ref().map(|last| &last.task)
+    }
+
+    /// Everything that is or was debugged: what is on screen, then the latest.
+    fn debugged(&self) -> impl Iterator<Item = &Debugged> {
+        let others = self.runs.all.iter().rev();
+        let all = self.current_run().into_iter().chain(others);
+        all.filter_map(|run| run.debug.as_ref())
+    }
+
+    pub(crate) fn debug_views(&self) -> impl Iterator<Item = &Entity<DebugView>> {
+        self.debugged().map(|debug| &debug.view)
+    }
+
+    /// The panel of what is being debugged: the one on screen, or else the
+    /// latest.
+    pub(crate) fn debugging(&self) -> Option<&Entity<DebugView>> {
+        let live = |debug: &&Debugged| {
+            let session = debug.plan.session();
+            session.is_some_and(|session| session.state().phase != Phase::Ended)
+        };
+        self.debugged().find(live).map(|debug| &debug.view)
+    }
+
+    /// Puts something that runs on screen.
+    pub(crate) fn show_run(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(index) = self.runs.all.iter().position(|run| run.id == id) {
+            self.runs.current = index;
+            self.show_output(true, cx);
+        }
+    }
+
+    /// How what was started from the lines of a file is doing.
+    pub(crate) fn states_of_runs(
+        &self,
+        path: &Path,
+        runnables: &[Runnable],
+    ) -> HashMap<usize, (&'static str, theme::Color)> {
+        let mut states = HashMap::new();
+        for run in &self.runs.all {
+            let Some((_, what)) = run.origin.as_ref().filter(|(from, _)| from == path) else {
+                continue;
+            };
+            let line = runnables.iter().find(|runnable| runnable.what == *what);
+            if let (Some(line), Some(mark)) = (line, run.mark()) {
+                states.insert(line.line, mark);
+            }
+        }
+        states
     }
 
     fn current_run(&self) -> Option<&Run> {
@@ -408,8 +586,13 @@ impl VersoWindow {
     }
 
     fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hidden = |run: &Run| {
+            let debug = run.debug.as_ref();
+            debug.is_some_and(|debug| debug.view.read(cx).part != Part::Terminal)
+        };
         let focus = self
             .current_run()
+            .filter(|run| !hidden(run))
             .map(|run| run.view.read(cx).focus.clone());
         if let Some(focus) = focus {
             self.wants_focus = false;
@@ -417,10 +600,33 @@ impl VersoWindow {
         }
     }
 
+    /// Keeps the focus in the panel when another part of it is shown, as keys
+    /// do nothing if what has the focus is gone.
+    pub(crate) fn keep_panel_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.refocus) {
+            return;
+        }
+        let Some(run) = self.current_run() else {
+            return;
+        };
+        let Some(debug) = &run.debug else {
+            return;
+        };
+        let (view, terminal) = (debug.view.read(cx), &run.view.read(cx).focus);
+        let (panel, terminal) = (view.focus.clone(), terminal.clone());
+        let part = view.part;
+        if terminal.is_focused(window) || panel.contains_focused(window, cx) {
+            match part {
+                Part::Terminal => terminal.focus(window, cx),
+                _ => panel.focus(window, cx),
+            }
+        }
+    }
+
     pub(crate) fn new_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shell = settings::get(cx).shell.clone();
         let task = Task::shell(&shell.command, &shell.arguments, &self.root());
-        self.open_terminal(task, true, window, cx);
+        self.open_terminal(task, true, Way::Run, None, window, cx);
         self.focus_terminal(window, cx);
     }
 
@@ -478,20 +684,59 @@ impl VersoWindow {
         cx.notify();
     }
 
-    pub(crate) fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_again(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.current_run();
         let shown = shown.filter(|run| self.runs.open && !run.aside);
-        let shown = shown.map(|run| (run.task.clone(), run.chosen.clone()));
-        let Some((task, chosen)) = shown.or(self.runs.last.clone()) else {
+        let shown = shown.map(|run| Last {
+            task: run.task.clone(),
+            chosen: run.chosen.clone(),
+            origin: run.origin.clone(),
+        });
+        let Some(last) = shown.or(self.runs.last.clone()) else {
             return;
         };
+        let Last {
+            task,
+            chosen,
+            origin,
+        } = last;
         if chosen == self.runs.chosen {
-            self.run_task(task, window, cx);
+            self.start(task, false, way, origin, window, cx);
             return;
         }
         let (root, chosen) = (self.root(), self.runs.chosen.clone());
         let found = move || verso_run::again(&root, &task, &chosen);
-        self.run_when_found(found, window, cx);
+        self.run_when_found(found, way, origin, window, cx);
+    }
+
+    /// Whether what ran last can be debugged.
+    pub(crate) fn can_debug_again(&self) -> bool {
+        let shown = self
+            .current_run()
+            .filter(|run| self.runs.open && !run.aside);
+        let task = shown.map(|run| &run.task).or(self.last_task());
+        task.is_some_and(|task| task.language().is_some())
+    }
+
+    /// Debugs a program that already runs.
+    pub(crate) fn attach(
+        &mut self,
+        id: u32,
+        name: String,
+        debugger: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = Task {
+            name,
+            detail: id.to_string(),
+            mode: String::new(),
+            kind: Kind::Program,
+            steps: Vec::new(),
+            spot: None,
+            system: None,
+        };
+        self.start(task, true, Way::Attach(id, debugger), None, window, cx);
     }
 
     fn root(&self) -> PathBuf {
@@ -556,7 +801,7 @@ impl VersoWindow {
             // Fails only if the window has closed.
             let _ = this.update_in(cx, |this, window, cx| {
                 this.map_open = false;
-                this.start(task, true, window, cx);
+                this.start(task, true, Way::Run, None, window, cx);
             });
         }));
         cx.notify();
@@ -564,24 +809,59 @@ impl VersoWindow {
 
     /// Runs something. The same thing that still runs is stopped, and other
     /// output is dropped unless it is still coming.
-    pub(crate) fn run_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
-        self.start(task, false, window, cx);
+    pub(crate) fn run_task(
+        &mut self,
+        task: Task,
+        way: Way,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start(task, false, way, None, window, cx);
     }
 
-    fn start(&mut self, task: Task, aside: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn start(
+        &mut self,
+        task: Task,
+        aside: bool,
+        way: Way,
+        origin: Option<Origin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let unsaved = self.unsaved();
         if !unsaved.is_empty() && !self.save(&unsaved, window, cx) {
             return;
         }
         let chosen = self.runs.chosen.clone();
         if !aside {
-            self.runs.last = Some((task.clone(), chosen.clone()));
+            self.runs.last = Some(Last {
+                task: task.clone(),
+                chosen,
+                origin: origin.clone(),
+            });
         }
+        if way != Way::Run {
+            self.find_breakpoints_again();
+        }
+        let focused = self.runs.all.iter().any(|run| {
+            let panel = run.debug.as_ref().map(|debug| &debug.view.read(cx).focus);
+            run.view.read(cx).focus.is_focused(window)
+                || panel.is_some_and(|panel| panel.contains_focused(window, cx))
+        });
+        // Programs that were attached to have no steps.
+        let same = |run: &Run| match task.steps.is_empty() {
+            true => run.task.steps.is_empty() && run.task.detail == task.detail,
+            false => run.task.is(&task),
+        };
         self.runs.all.retain(|run| {
-            let done = run.task.is(&task) || run.is_over();
+            let done = same(run) || run.is_over();
             run.is_shell() || !done
         });
-        self.open_terminal(task, aside, window, cx);
+        self.open_terminal(task, aside, way, origin, window, cx);
+        // What had it may be gone.
+        if focused {
+            self.focus_terminal(window, cx);
+        }
     }
 
     /// Runs something in a terminal of its own.
@@ -589,6 +869,8 @@ impl VersoWindow {
         &mut self,
         task: Task,
         aside: bool,
+        way: Way,
+        origin: Option<Origin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -611,16 +893,40 @@ impl VersoWindow {
             let TerminalEvent::Go(path, line, column) = event;
             this.go_to_output_place(path.clone(), *line, *column, cx);
         });
-        {
-            let (log, terminal, queue) = (log.clone(), terminal.clone(), queue.clone());
-            let task = task.clone();
-            std::thread::spawn(move || {
-                // Fails once nobody listens any more.
-                let changed = || drop(sender.unbounded_send(()));
-                let id = id.to_string();
-                work(&task, &root, &id, &terminal, &queue, &log, &changed);
+        let attach = match &way {
+            Way::Attach(id, debugger) => Some((*id, debugger.clone())),
+            _ => None,
+        };
+        let debug = (way != Way::Run).then(|| {
+            let plan = Arc::new(Plan::new(
+                settings::get(cx).debuggers(),
+                self.breakpoints.chosen.clone(),
+                self.breakpoints.shared(),
+                attach,
+            ));
+            let watches = self.breakpoints.watches.clone();
+            let view = cx.new(|cx| DebugView::new(plan.clone(), watches, window, cx));
+            let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
+                this.note_debug_event(event, window, cx);
             });
-        }
+            Debugged {
+                plan,
+                view,
+                _events: events,
+            }
+        });
+        let worker = Worker {
+            task: task.clone(),
+            root,
+            id: id.to_string(),
+            terminal: terminal.clone(),
+            queue: queue.clone(),
+            log: log.clone(),
+            // Fails once nobody listens any more.
+            changed: Arc::new(move || drop(sender.unbounded_send(()))),
+            debug: debug.as_ref().map(|debug| debug.plan.clone()),
+        };
+        std::thread::spawn(move || worker.work());
         let reading = cx.spawn(async move |this, cx| {
             let mut changes = changes.ready_chunks(1000);
             while changes.next().await.is_some() {
@@ -638,6 +944,8 @@ impl VersoWindow {
             task,
             chosen: self.runs.chosen.clone(),
             aside,
+            origin,
+            debug,
             queue,
             log,
             terminal,
@@ -656,6 +964,12 @@ impl VersoWindow {
             return;
         };
         run.view.update(cx, |_, cx| cx.notify());
+        if let Some(view) = run.debug.as_ref().map(|debug| debug.view.clone()) {
+            self.follow_debugger(id, &view, cx);
+        }
+        let Some(run) = self.runs.all.iter().find(|run| run.id == id) else {
+            return;
+        };
         if !run.is_over() {
             return;
         }
@@ -695,20 +1009,28 @@ impl VersoWindow {
         found.last().map(|runnable| runnable.what.clone())
     }
 
-    pub(crate) fn run_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_here(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(found) = self.found_here() {
-            self.run_found(found, window, cx);
+            self.run_found(found, way, window, cx);
         }
     }
 
     /// Runs something in the file on screen.
-    pub(crate) fn run_found(&mut self, found: Found, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_found(
+        &mut self,
+        found: Found,
+        way: Way,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let root = self.repository.root().to_owned();
         let Some(path) = self.file().and_then(|file| file.path.to_path()) else {
             return;
         };
+        let path = root.join(path);
+        let origin = Some((path.clone(), found.clone()));
         let spot = Spot {
-            path: root.join(path),
+            path,
             what: match found {
                 Found::Main => What::Main,
                 Found::Test(name) => What::Test(name),
@@ -717,12 +1039,14 @@ impl VersoWindow {
         };
         let chosen = self.runs.chosen.clone();
         let found = move || verso_run::task_at(&root, &spot, &chosen);
-        self.run_when_found(found, window, cx);
+        self.run_when_found(found, way, origin, window, cx);
     }
 
     fn run_when_found(
         &mut self,
         find: impl FnOnce() -> Result<Task, String> + Send + 'static,
+        way: Way,
+        origin: Option<Origin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -731,7 +1055,7 @@ impl VersoWindow {
             let task = task.await;
             // Fails only if the window has closed.
             let _ = this.update_in(cx, |this, window, cx| match task {
-                Ok(task) => this.run_task(task, window, cx),
+                Ok(task) => this.start(task, false, way, origin, window, cx),
                 Err(problem) => warn("This could not be run", &problem, window, cx),
             });
         }));
@@ -789,11 +1113,10 @@ impl VersoWindow {
     /// Says how a run is going while its output is hidden.
     pub(crate) fn run_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let run = self.current_run().filter(|_| !self.runs.open)?;
-        let log = lock(&run.log);
-        let failed = log.state == State::Ended(false);
+        let failed = lock(&run.log).state == State::Ended(false);
         let text = match run.is_shell() {
             true => run.name(),
-            false => format!("{}: {}", run.task.name, log.summary(&run.task)),
+            false => format!("{}: {}", run.task.name, run.summary().0),
         };
         let status = div()
             .id("run-status")
@@ -809,10 +1132,8 @@ impl VersoWindow {
     /// The terminals, below the code.
     pub(crate) fn output_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let run = self.current_run().filter(|_| self.runs.open)?;
-        let (state, summary) = {
-            let log = lock(&run.log);
-            (log.state.clone(), log.summary(&run.task))
-        };
+        let state = lock(&run.log).state.clone();
+        let (summary, paused) = run.summary();
         let id = run.id;
         let shell = run.is_shell();
         let waits = state == State::Waiting && !shell;
@@ -820,6 +1141,7 @@ impl VersoWindow {
         let color = match state {
             State::Ended(true) => theme::ADDED,
             State::Ended(false) => theme::CONFLICT,
+            _ if paused => theme::PARTIAL,
             _ => theme::MUTED,
         };
         let names = self.runs.all.iter().enumerate().map(|(index, run)| {
@@ -887,10 +1209,27 @@ impl VersoWindow {
         });
         let shown = !waits && !(shell && runs);
         let ended = shown.then(|| div().flex_none().text_color(rgb(color)).child(summary));
-        let again = segments().child(match runs {
-            true => command_icon("square", Command::StopRun, false, cx),
-            false => command_icon("rotate-cw", Command::RunAgain, false, cx),
-        });
+        let again = match (&run.debug, run.aside) {
+            // It is attached to again from the list of what runs.
+            (Some(_), true) => None,
+            (Some(_), false) => Some(command_icon("bug", Command::DebugAgain, false, cx)),
+            _ => Some(command_icon("rotate-cw", Command::RunAgain, false, cx)),
+        };
+        // What is debugged is often started again before it ends.
+        let again = again.filter(|_| !runs || run.debug.is_some());
+        let stop = runs.then(|| command_icon("square", Command::StopRun, false, cx));
+        let again = segments().children(again).children(stop);
+        let debug = run.debug.as_ref().map(|debug| debug.view.clone());
+        let parts = debug.as_ref().map(|view| self.debug_parts(view, cx));
+        let live = debug
+            .as_ref()
+            .is_some_and(|view| self.debugging() == Some(view));
+        let steps = live.then(|| self.step_buttons(cx)).flatten();
+        let shown_part = debug.filter(|view| view.read(cx).part != Part::Terminal);
+        let body = match shown_part {
+            Some(view) => view.into_any_element(),
+            None => run.view.clone().into_any_element(),
+        };
         let header = div()
             .h(ui(34.))
             .flex_none()
@@ -903,6 +1242,8 @@ impl VersoWindow {
             .border_color(rgb(theme::BORDER))
             .children(names)
             .child(segments().child(command_icon("plus", Command::NewTerminal, false, cx)))
+            .children(parts)
+            .children(steps)
             .children(ended)
             .children(wait)
             .child(div().flex_1())
@@ -917,7 +1258,7 @@ impl VersoWindow {
             .flex()
             .flex_col()
             .child(header)
-            .child(div().flex_1().min_h_0().w_full().child(run.view.clone()))
+            .child(div().flex_1().min_h_0().w_full().child(body))
             .child(self.edge(Edge::Output, cx));
         Some(panel.into_any_element())
     }
@@ -933,16 +1274,24 @@ fn offset(text: &str, line: usize, column: usize) -> usize {
     before + within
 }
 
-/// Runs what a line defines. It is drawn beside the line's number.
-pub(crate) fn run_mark(what: &Found, cx: &mut Context<VersoWindow>) -> AnyElement {
-    let (what, hint) = (
-        what.clone(),
-        match what {
-            Found::Main => "Run this program",
-            Found::Test(_) => "Run this test",
-            Found::Tests(_) => "Run these tests",
-        },
-    );
+/// Runs what a line defines, or shows how that is doing. It is drawn beside
+/// the line's number.
+pub(crate) fn run_mark(
+    what: &Found,
+    state: Option<(&'static str, theme::Color)>,
+    cx: &mut Context<VersoWindow>,
+) -> AnyElement {
+    let hint = match (state.map(|(name, _)| name), what) {
+        (Some("clock"), _) => "It waits for its turn",
+        (Some("hammer"), _) => "It is being built",
+        (Some("pause"), _) => "The program is paused",
+        (Some(_), _) => "It is running",
+        (None, Found::Main) => "Run this program. Right click to debug it.",
+        (None, Found::Test(_)) => "Run this test. Right click to debug it.",
+        (None, Found::Tests(_)) => "Run these tests. Right click to debug them.",
+    };
+    let (name, color) = state.unwrap_or(("play", theme::ADDED));
+    let what = what.clone();
     div()
         .id("run-mark")
         .absolute()
@@ -956,26 +1305,27 @@ pub(crate) fn run_mark(what: &Found, cx: &mut Context<VersoWindow>) -> AnyElemen
         .cursor_pointer()
         .child(
             svg()
-                .path("icons/play.svg")
+                .path(format!("icons/{name}.svg"))
                 .size(ui(11.))
-                .text_color(rgb(theme::ADDED)),
+                .text_color(rgb(color)),
         )
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(hint).build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
-            this.run_found(what.clone(), window, cx);
+            this.run_found(what.clone(), Way::Run, window, cx);
         }))
         .into_any_element()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::code::tests::{open, settle};
     use gpui::{TestAppContext, VisualTestContext};
     use verso_run::tasks;
 
-    fn wait(
+    #[track_caller]
+    pub fn wait(
         view: &gpui::Entity<VersoWindow>,
         cx: &mut VisualTestContext,
         done: impl Fn(&VersoWindow) -> bool,
@@ -988,7 +1338,11 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        panic!("nothing happened");
+        let output = view.read_with(cx, |view, _| {
+            let run = view.current_run();
+            run.map(|run| (lock(&run.log).state.clone(), run.terminal.text()))
+        });
+        panic!("nothing happened: {output:#?}");
     }
 
     fn state(view: &VersoWindow) -> State {
@@ -1003,7 +1357,7 @@ mod tests {
         let run = |command: &str, cx: &mut VisualTestContext| {
             view.update_in(cx, |view, window, cx| {
                 let root = view.repository.root().to_owned();
-                view.run_task(Task::custom(command, &root, true), window, cx);
+                view.run_task(Task::custom(command, &root, true), Way::Run, window, cx);
             });
         };
         // An agent builds something.
@@ -1166,7 +1520,7 @@ mod tests {
         // Another command does not replace the shell.
         view.update_in(cx, |view, window, cx| {
             let root = view.root();
-            view.run_task(Task::custom("echo hi", &root, false), window, cx);
+            view.run_task(Task::custom("echo hi", &root, false), Way::Run, window, cx);
         });
         wait(&view, cx, |view| state(view) == State::Ended(true));
         view.update_in(cx, |view, window, cx| {
@@ -1191,7 +1545,7 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             let root = view.root();
             let size = "stty size; trap 'stty size; exit' WINCH; while true; do sleep 0.02; done";
-            view.run_task(Task::custom(size, &root, false), window, cx);
+            view.run_task(Task::custom(size, &root, false), Way::Run, window, cx);
         });
         let text = |view: &VersoWindow| view.current_run().unwrap().terminal.text();
         wait(&view, cx, |view| text(view).len() > 1);

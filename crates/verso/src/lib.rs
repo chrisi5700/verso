@@ -2,6 +2,7 @@
 
 mod agent;
 mod branches;
+mod breakpoints;
 mod builds;
 mod by_name;
 mod by_purpose;
@@ -11,6 +12,7 @@ mod code;
 mod command;
 mod comments;
 mod commit;
+mod debug;
 mod document;
 mod edit;
 mod explain;

@@ -35,6 +35,8 @@ pub struct Document {
     pub runnables: Vec<Runnable>,
     /// Whether the new version is an ordinary text file in the working tree.
     pub editable: bool,
+    /// The edits since breakpoints were last moved along.
+    pub moved: Vec<Edited>,
     language: Option<Language>,
     /// Whether the syntax of the old version is known.
     parsed: bool,
@@ -157,6 +159,7 @@ impl Document {
             changes: Vec::new(),
             runnables: Vec::new(),
             editable: valid && file.after.as_ref().is_some_and(is_plain_file),
+            moved: Vec::new(),
             language: language(file.after.as_ref()),
             parsed: true,
             path: file.path.clone(),
@@ -179,6 +182,15 @@ impl Document {
             Side::Before => &mut self.before,
             Side::After => &mut self.after,
         }
+    }
+
+    /// The lines of the function around a line of the new version, as far as
+    /// it was known when the text was last prepared.
+    pub fn function_around(&self, line: usize) -> Option<Range<usize>> {
+        let buffer = &self.after.buffer;
+        let function = self.after.syntax.function_at(buffer.line(line).end)?;
+        let end = function.bytes.end.min(buffer.text().len());
+        Some(buffer.line_at(function.bytes.start.min(end))..buffer.line_at(end) + 1)
     }
 
     pub fn input(&self) -> Input {
@@ -234,6 +246,7 @@ impl Document {
     /// and how many it replaced.
     pub fn edited(&mut self, edited: Edited) -> (usize, usize) {
         let Edited { start, old, new } = edited;
+        self.moved.push(edited);
         let buffer = &self.after.buffer;
         let first_old = &self.after.lines[start];
         let last_old = &self.after.lines[start + old - 1];

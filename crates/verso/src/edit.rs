@@ -139,6 +139,25 @@ pub(crate) fn handle_mouse(
                 cx.notify();
             }),
         )
+        .on_mouse_move(
+            cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                // Nothing is worked out unless there is a value to show.
+                if !this.can_debug(Command::StepOver, cx) {
+                    this.hover = None;
+                    return;
+                }
+                let on = match event.pressed_button {
+                    None => this.code().name_under(pane, event.position, window),
+                    Some(_) => None,
+                };
+                this.hover_code(on, event.position, cx);
+            }),
+        )
+        .on_hover(cx.listener(|this, on: &bool, _, cx| {
+            if !on {
+                this.hover_code(None, Point::default(), cx);
+            }
+        }))
 }
 
 pub(crate) fn code_menu(
@@ -160,7 +179,13 @@ pub(crate) fn code_menu(
                 Command::FindReferences,
                 Command::FindCallers,
             ],
-            &[Command::RunHere],
+            &[Command::RunHere, Command::DebugHere],
+            &[Command::ToggleBreakpoint, Command::EditBreakpoint],
+            &[
+                Command::RunToCursor,
+                Command::SetNextLine,
+                Command::WatchSelection,
+            ],
             &[
                 Command::CommentOnCode,
                 Command::AddToMessage,
@@ -168,6 +193,11 @@ pub(crate) fn code_menu(
             ],
             &[Command::Undo, Command::Redo, Command::Save],
         ] {
+            // These only mean something while a program is stopped.
+            let debugs = group.contains(&Command::RunToCursor);
+            if debugs && !window.can_run(Command::StepOver, cx) {
+                continue;
+            }
             for &command in group {
                 let off = !window.can_run(command, cx);
                 menu = menu.menu_with_disabled(command.name(), Box::new(Run(command)), off);
@@ -299,6 +329,19 @@ impl CodePane {
         let range = text.buffer.line(line);
         let original = &text.buffer.text()[range.clone()];
         Some((side, range.start + Line::original(original, drawn)))
+    }
+
+    /// The line and the byte in it under the mouse, in the new version.
+    fn name_under(&self, pane: Pane, at: Point<Pixels>, window: &Window) -> Option<(usize, usize)> {
+        let (side, byte) = self.hit(pane, at, None, window)?;
+        let document = self.document().filter(|_| side == Side::After)?;
+        let buffer = &document.after.buffer;
+        let line = buffer.line_at(byte);
+        let handle = self.pane(pane).scroll.0.borrow().base_handle.clone();
+        let x = at.x - handle.bounds().origin.x - handle.offset().x - text_left();
+        let right = self.x_of(side, line, buffer.line(line).end, window);
+        // Beside the text the nearest letter is not what the mouse is on.
+        (x >= px(0.) && x <= right).then(|| (line, byte - buffer.line(line).start))
     }
 
     /// Handles a click in the text. Returns whether it was one.

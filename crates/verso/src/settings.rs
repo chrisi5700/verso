@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 use toml_edit::{DocumentMut, Item, Table, Value};
 use verso_agent::Agent;
+use verso_debug::Debuggers;
 use verso_lang::Servers;
 use verso_model::OpenRouter;
 
@@ -94,6 +95,8 @@ pub struct Settings {
     pub shortcuts: BTreeMap<&'static str, String>,
     /// Language servers added by the user, in the form of `servers.toml`.
     pub servers: String,
+    /// Debuggers added by the user, in the form of `debuggers.toml`.
+    pub debuggers: String,
     pub claude: Program,
     pub codex: Program,
     /// For new terminals. Without a command it is the one of the system.
@@ -121,6 +124,7 @@ impl Default for Settings {
             agent_turns: 20,
             shortcuts: BTreeMap::new(),
             servers: String::new(),
+            debuggers: String::new(),
             claude: Program::called("claude"),
             codex: Program::called("codex"),
             shell: Program::called(""),
@@ -301,6 +305,18 @@ impl Settings {
                         }
                     };
                 }
+                "debugger" => {
+                    let mut debuggers = DocumentMut::new();
+                    debuggers.insert(key, item.clone());
+                    let debuggers = debuggers.to_string();
+                    settings.debuggers = match Debuggers::parse(&debuggers) {
+                        Ok(_) => debuggers,
+                        Err(error) => {
+                            reader.problem(key, &format!("cannot be used: {error}"));
+                            last.debuggers
+                        }
+                    };
+                }
                 _ => reader.unknown(key),
             }
         }
@@ -327,6 +343,15 @@ impl Settings {
     pub fn servers(&self) -> Servers {
         let builtin = Servers::builtin();
         match Servers::parse(&self.servers) {
+            Ok(added) => builtin.with(added),
+            Err(_) => builtin,
+        }
+    }
+
+    /// The debuggers to choose from.
+    pub fn debuggers(&self) -> Debuggers {
+        let builtin = Debuggers::builtin();
+        match Debuggers::parse(&self.debuggers) {
             Ok(added) => builtin.with(added),
             Err(_) => builtin,
         }
@@ -860,5 +885,30 @@ mod tests {
         assert_eq!(servers.named("clice").unwrap().command, "/opt/clice");
         assert!(servers.named("other").is_some() && servers.named("rust-analyzer").is_some());
         assert_eq!(parse("server = 3").1.len(), 1);
+    }
+
+    #[test]
+    fn debuggers_can_be_added_and_replaced() {
+        let text = r#"
+            [[debugger]]
+            name = "GDB"
+            command = "/opt/gdb"
+            languages = ["cpp"]
+
+            [debugger.launch]
+            program = "${program}"
+
+            [[debugger]]
+            name = "Mine"
+            connect = "127.0.0.1:4711"
+            languages = ["other"]
+        "#;
+        let (settings, problems) = parse(text);
+        assert!(problems.is_empty(), "{problems:?}");
+        let debuggers = settings.debuggers();
+        let named = |name: &str| debuggers.all.iter().filter(|d| d.name == name).count();
+        assert_eq!((named("GDB"), named("Mine"), named("LLDB")), (1, 1, 1));
+        assert_eq!(debuggers.for_language("cpp").next().unwrap().name, "GDB");
+        assert_eq!(parse("debugger = 3").1.len(), 1);
     }
 }

@@ -5,6 +5,7 @@ use crate::chats::agent_mark;
 use crate::command::Command;
 use crate::language::Languages;
 use crate::project::short;
+use crate::runs::Way;
 use crate::search::{Hit, on_thread};
 use crate::settings;
 use crate::theme::{self, rgb, ui};
@@ -27,6 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use verso_agent::{Agent, Chat, Load, workload};
 use verso_core::RepoPath;
+use verso_debug::Process;
 use verso_git::{Commit, Repository};
 use verso_lang::{Cancel, Symbol, SymbolKind};
 use verso_run::{Chosen, Kind as TaskKind, Task};
@@ -41,6 +43,10 @@ const CHAT_PREFIX: char = '#';
 const COMMIT_PREFIX: char = '!';
 /// Text starting with this searches what can be run, or is run itself.
 const TASK_PREFIX: char = '$';
+/// Text starting with this searches what can be debugged.
+const DEBUG_PREFIX: char = '%';
+/// Text starting with this searches what already runs, to debug it.
+const PROCESS_PREFIX: char = '&';
 /// Nobody reads further than this; typing more is quicker.
 const MAX_RESULTS: usize = 200;
 const ROW_HEIGHT: f32 = 26.;
@@ -73,6 +79,8 @@ pub struct Sources {
     pub repository: Arc<Repository>,
     /// What was run last.
     pub last_task: Option<Task>,
+    /// The debuggers that can attach to what runs.
+    pub attachers: Vec<String>,
     /// The mode of each project.
     pub modes: Chosen,
     /// The chat that is shown already.
@@ -88,6 +96,7 @@ pub struct Palette {
     chats: Option<Arc<Vec<Chat>>>,
     commits: Option<Arc<Vec<Commit>>>,
     tasks: Option<Arc<(Vec<Task>, Vec<String>)>>,
+    processes: Option<Arc<Vec<Process>>>,
     /// Why there are no results.
     note: SharedString,
     cancel: Cancel,
@@ -103,11 +112,20 @@ pub struct Palette {
 #[derive(Clone, Debug)]
 enum Found {
     Command(Command),
-    File { path: RepoPath, changed: bool },
-    Symbol { name: SharedString, hit: Hit },
+    File {
+        path: RepoPath,
+        changed: bool,
+    },
+    Symbol {
+        name: SharedString,
+        hit: Hit,
+    },
     Chat(Chat),
     Commit(Commit),
-    Task(Task),
+    /// Whether it is to be debugged.
+    Task(Task, bool),
+    /// With the debugger for it.
+    Process(Process, String),
 }
 
 /// What the popup searches when it opens.
@@ -119,6 +137,8 @@ pub enum Kind {
     Chats,
     Commits,
     Tasks,
+    Debug,
+    Processes,
 }
 
 pub enum PaletteEvent {
@@ -127,7 +147,10 @@ pub enum PaletteEvent {
     Go(Hit),
     Chat(Chat),
     Commit(Commit),
-    Task(Task),
+    /// Run or debug something.
+    Task(Task, Way),
+    /// Debug what already runs, with this debugger.
+    Attach(Process, String),
     Close,
 }
 
@@ -151,6 +174,7 @@ impl Palette {
             chats: None,
             commits: None,
             tasks: None,
+            processes: None,
             note: "".into(),
             cancel: Cancel::new(),
             results: Vec::new(),
@@ -173,6 +197,8 @@ impl Palette {
                 Kind::Chats => CHAT_PREFIX.to_string(),
                 Kind::Commits => COMMIT_PREFIX.to_string(),
                 Kind::Tasks => TASK_PREFIX.to_string(),
+                Kind::Debug => DEBUG_PREFIX.to_string(),
+                Kind::Processes => PROCESS_PREFIX.to_string(),
                 Kind::Files => String::new(),
             };
             input.set_value(text, window, cx);
@@ -198,7 +224,15 @@ impl Palette {
             return;
         }
         if let Some(query) = text.strip_prefix(TASK_PREFIX) {
-            self.search_tasks(query.trim().to_owned(), cx);
+            self.search_tasks(query.trim().to_owned(), false, cx);
+            return;
+        }
+        if let Some(query) = text.strip_prefix(DEBUG_PREFIX) {
+            self.search_tasks(query.trim().to_owned(), true, cx);
+            return;
+        }
+        if let Some(query) = text.strip_prefix(PROCESS_PREFIX) {
+            self.search_processes(query.trim().to_owned(), cx);
             return;
         }
         let commands = self.sources.commands.clone();
@@ -367,7 +401,33 @@ impl Palette {
         }));
     }
 
-    fn search_tasks(&mut self, query: String, cx: &mut Context<Self>) {
+    fn search_processes(&mut self, query: String, cx: &mut Context<Self>) {
+        let debuggers = self.sources.attachers.clone();
+        self.note = match debuggers.is_empty() {
+            true => "No debugger is installed that can attach to a program".into(),
+            false => "No program was found".into(),
+        };
+        let known = self.processes.clone();
+        let search = cx.background_executor().spawn(async move {
+            let known = known.unwrap_or_else(|| Arc::new(verso_debug::processes()));
+            (find_processes(&known, &debuggers, &query), known)
+        });
+        self.searching = Some(cx.spawn(async move |this, cx| {
+            let (results, known) = search.await;
+            // Fails only if the popup has closed.
+            let _ = this.update(cx, |this, cx| {
+                this.processes = Some(known);
+                this.results = results;
+                this.searching = None;
+                this.select(0, cx);
+                if std::mem::take(&mut this.confirmed) {
+                    this.confirm(cx);
+                }
+            });
+        }));
+    }
+
+    fn search_tasks(&mut self, query: String, debug: bool, cx: &mut Context<Self>) {
         if self.tasks.is_none() {
             self.results.clear();
             self.note = "Looking for what can be run".into();
@@ -378,7 +438,9 @@ impl Palette {
         let search = cx.background_executor().spawn(async move {
             let tasks = tasks.unwrap_or_else(|| Arc::new(verso_run::tasks(&root, &modes)));
             let mut found = find_tasks(&tasks.0, last.as_ref(), &query);
-            if !query.is_empty() {
+            if debug {
+                found.retain(|task| task.language().is_some());
+            } else if !query.is_empty() {
                 let heavy = workload(&query).load == Load::Heavy;
                 found.push(Task::custom(&query, &root, heavy));
             }
@@ -389,11 +451,15 @@ impl Palette {
             // Fails only if the popup has closed.
             let _ = this.update(cx, |this, cx| {
                 this.note = match &tasks.1[..] {
+                    [] if debug => "Nothing was found that can be debugged".into(),
                     [] => "Nothing was found. Type a command to run it.".into(),
                     problems => problems.join("\n").into(),
                 };
                 this.tasks = Some(tasks);
-                this.results = found.into_iter().map(Found::Task).collect();
+                this.results = found
+                    .into_iter()
+                    .map(|task| Found::Task(task, debug))
+                    .collect();
                 this.searching = None;
                 this.select(0, cx);
                 if std::mem::take(&mut this.confirmed) {
@@ -427,7 +493,13 @@ impl Palette {
             Some(Found::File { path, .. }) => cx.emit(PaletteEvent::Open(path.clone())),
             Some(Found::Chat(chat)) => cx.emit(PaletteEvent::Chat(chat.clone())),
             Some(Found::Commit(commit)) => cx.emit(PaletteEvent::Commit(commit.clone())),
-            Some(Found::Task(task)) => cx.emit(PaletteEvent::Task(task.clone())),
+            Some(Found::Task(task, debug)) => {
+                let way = if *debug { Way::Debug } else { Way::Run };
+                cx.emit(PaletteEvent::Task(task.clone(), way));
+            }
+            Some(Found::Process(process, debugger)) => {
+                cx.emit(PaletteEvent::Attach(process.clone(), debugger.clone()));
+            }
             Some(Found::Symbol { hit, .. }) => cx.emit(PaletteEvent::Go(hit.clone())),
             None => {}
         }
@@ -474,8 +546,15 @@ impl Palette {
                 .child(ellipsis(commit.title.clone()))
                 .child(muted(commit.author.clone()))
                 .child(muted(ago(commit.time)).w(ui(96.)).text_right()),
-            Found::Task(task) => {
+            Found::Process(process, debugger) => row
+                .child(muted(process.id.to_string()).w(ui(56.)))
+                .child(div().flex_none().child(process.name.clone()))
+                .child(ellipsis(process.command.clone()).text_color(rgb(theme::MUTED)))
+                .children((self.sources.attachers.len() > 1).then(|| muted(debugger.clone()))),
+            Found::Task(task, debug) => {
+                let (task, debug) = (task.clone(), *debug);
                 let icon = match task.kind {
+                    _ if debug => "bug",
                     TaskKind::Program => "play",
                     TaskKind::Tests => "flask-conical",
                     TaskKind::Build => "hammer",
@@ -494,6 +573,22 @@ impl Palette {
                 )
                 .child(ellipsis(task.name.clone()))
                 .child(muted(detail))
+                .children((!debug && task.language().is_some()).then(|| {
+                    div()
+                        .id(("debug-result", index))
+                        .flex_none()
+                        .p(ui(3.))
+                        .rounded(ui(3.))
+                        .hover(|button| button.bg(rgb(theme::PRESSED)))
+                        .child(crate::window::icon("bug", 13., theme::MUTED))
+                        .tooltip(|window, cx| {
+                            gpui_component::tooltip::Tooltip::new("Debug it").build(window, cx)
+                        })
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(PaletteEvent::Task(task.clone(), Way::Debug));
+                        }))
+                }))
             }
             Found::Symbol { name, hit } => row
                 .child(div().flex_none().child(name.clone()))
@@ -514,7 +609,7 @@ impl Render for Palette {
         // As high as the rows are drawn, which on a scaled display differs.
         let height = window.pixel_snap(ui(ROW_HEIGHT));
         let rows = self.results.len().min(VISIBLE_ROWS);
-        let slow = [SYMBOL_PREFIX, TASK_PREFIX];
+        let slow = [SYMBOL_PREFIX, TASK_PREFIX, DEBUG_PREFIX];
         let slow = self.input.read(cx).value().starts_with(slow);
         let nothing = self.results.is_empty() && (slow || self.searching.is_none());
         div()
@@ -598,6 +693,28 @@ fn find_tasks(tasks: &[Task], last: Option<&Task>, query: &str) -> Vec<Task> {
     found.sort_by_key(|(score, _)| *score);
     let found = found.into_iter().take(MAX_RESULTS);
     found.map(|(_, task)| task.clone()).collect()
+}
+
+/// Finds programs that run by their name, number and command.
+fn find_processes(processes: &[Process], debuggers: &[String], query: &str) -> Vec<Found> {
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = pattern(query);
+    let mut found: Vec<_> = processes
+        .iter()
+        .filter_map(|process| {
+            let text = format!("{} {} {}", process.name, process.id, process.command);
+            Some((Reverse(score(&pattern, &text, &mut matcher)?), process))
+        })
+        .collect();
+    found.sort_by_key(|(score, _)| *score);
+    let found = found
+        .into_iter()
+        .take(MAX_RESULTS)
+        .flat_map(|(_, process)| {
+            let with = |debugger: &String| Found::Process(process.clone(), debugger.clone());
+            debuggers.iter().map(with)
+        });
+    found.collect()
 }
 
 fn find_commands(commands: &[Command], query: &str) -> Vec<Found> {

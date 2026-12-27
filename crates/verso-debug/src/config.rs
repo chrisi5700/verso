@@ -1,5 +1,6 @@
 //! Which debuggers there are, and what each wants to be told.
 
+use crate::Filter;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -296,6 +297,16 @@ impl Debugger {
             map.is_some_and(|map| asks(&map.to_string()))
         };
         self.args.iter().any(|arg| asks(arg)) || request(&self.launch)
+    }
+
+    /// The kinds of exceptions that are found by their functions.
+    pub(crate) fn own_filters(&self) -> Vec<Filter> {
+        let own = self.exceptions.iter().map(|own| Filter {
+            id: format!("functions:{}", own.name),
+            name: own.name.clone(),
+            on: true,
+        });
+        own.collect()
     }
 
     pub fn can_attach(&self) -> bool {

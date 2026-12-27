@@ -1,5 +1,6 @@
 //! Where a program should stop. This exists without a debugger.
 
+use crate::Debugger;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -97,6 +98,14 @@ impl Marks {
             At::Line { path: own, line } if own == path => Some((*line, b)),
             _ => None,
         })
+    }
+
+    /// Lists the kinds of exceptions that a definition names itself, unless
+    /// the debugger was used before.
+    pub fn expect(&mut self, debugger: &Debugger) {
+        if !self.exceptions.contains_key(&debugger.name) {
+            self.note_filters(&debugger.name, debugger.own_filters());
+        }
     }
 
     /// Remembers what a debugger offers. What was chosen before stays.

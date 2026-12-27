@@ -1,7 +1,9 @@
 //! The code pane: a complete file with its changes marked, and the old code.
 
+use crate::breakpoints::{Gutter, dot};
 use crate::command::{Command, Run};
 use crate::comments::{Note, note_row};
+use crate::debug::stopped_color;
 use crate::document::{Change, Derived, Document};
 use crate::html_view::is_html;
 use crate::rendered::{Page, is_markdown};
@@ -56,6 +58,8 @@ pub(crate) struct CodePane {
     pub page: Page,
     /// The comments on this file.
     pub notes: Vec<Note>,
+    /// What debugging shows beside the lines.
+    pub gutter: Gutter,
 }
 
 /// The file was changed by something else while it had unsaved edits.
@@ -119,6 +123,7 @@ impl Default for CodePane {
             rendered: false,
             page: Page::default(),
             notes: Vec::new(),
+            gutter: Gutter::default(),
         }
     }
 }
@@ -621,6 +626,33 @@ impl CodePane {
         }
     }
 
+    /// Puts the caret in a line of the new version, and scrolls only if that
+    /// cannot be seen.
+    pub fn show_line(&mut self, line: usize) {
+        self.rendered = false;
+        self.show_side(Side::After);
+        self.select_line_start(Side::After, line);
+        let is_line =
+            |row: &Row| matches!(*row, Row::Line { side: Side::After, line: l, .. } if l == line);
+        let Some(row) = self.main.rows.iter().position(is_line) else {
+            return;
+        };
+        let visible = {
+            let state = self.main.scroll.0.borrow();
+            let (bounds, offset) = (state.base_handle.bounds(), state.base_handle.offset());
+            let height = self.main.row_height();
+            let top = height * row as f32 + offset.y;
+            state.deferred_scroll_to_item.is_none()
+                && top >= px(0.)
+                && top + height * 2. <= bounds.size.height
+        };
+        if !visible {
+            self.main
+                .scroll
+                .scroll_to_item_strict_with_offset(row, ScrollStrategy::Top, LEAD);
+        }
+    }
+
     /// Shows comments between the lines, keeping the reader's place.
     pub fn set_notes(&mut self, notes: Vec<Note>) {
         if self.notes == notes {
@@ -1084,11 +1116,13 @@ impl CodePane {
             self.current,
             columns,
             overlays,
+            &self.gutter,
             cx,
         ))
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn code_row(
     document: &Document,
     row: Row,
@@ -1096,6 +1130,7 @@ fn code_row(
     current: usize,
     columns: &Columns,
     overlays: Vec<gpui::Div>,
+    gutter: &Gutter,
     cx: &mut Context<VersoWindow>,
 ) -> AnyElement {
     let block = match row {
@@ -1138,28 +1173,81 @@ fn code_row(
             let mut runs = document.runnables.iter();
             let runs =
                 runs.find(|r| side == Side::After && document.editable && r.line + 1 == number);
-            let runs = runs.map(|runnable| run_mark(&runnable.what, cx));
+            let runs = runs.map(|runnable| {
+                run_mark(&runnable.what, gutter.runs.get(&(number - 1)).copied(), cx)
+            });
+            let index = number - 1;
+            let debugs = gutter.on && side == Side::After;
+            let mark = gutter.marks.get(&index).filter(|_| debugs);
+            let stopped = gutter.stopped.filter(|(at, _)| debugs && *at == index);
+            let reason = gutter.reason.clone().filter(|_| stopped.is_some());
+            let value = gutter.values.get(&index).filter(|_| debugs).cloned();
+            let act = Rc::new(act);
+            let toggle = cx.listener(
+                move |this: &mut VersoWindow, _: &gpui::ClickEvent, window, cx| {
+                    if let Some(path) = this.path_for_breakpoints() {
+                        this.toggle_breakpoint(path, index, window, cx);
+                    }
+                },
+            );
+            let beside = act.clone();
+            let number_cell = div()
+                .id("number")
+                .debug_selector(|| format!("number-{index}"))
+                .w(ui(52.))
+                .pr(ui(10.))
+                .flex()
+                .items_center()
+                .justify_end()
+                .text_color(rgb(theme::LINE_NUMBER))
+                .map(|cell| match mark {
+                    Some(mark) => {
+                        let hint = mark.hint.clone();
+                        cell.child(dot(mark))
+                            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                    }
+                    None => cell.child(number.to_string()),
+                })
+                .map(|cell| match (debugs, block.is_some()) {
+                    (true, _) => cell.cursor_pointer().on_click(toggle),
+                    (false, true) => cell
+                        .cursor_pointer()
+                        .on_click(move |event, window, cx| beside(event, window, cx)),
+                    _ => cell,
+                });
+            let arrow = stopped.map(|(_, innermost)| {
+                let color = match innermost {
+                    true => theme::PARTIAL,
+                    false => theme::MUTED,
+                };
+                icon("arrow-right", 13., color)
+                    .absolute()
+                    .left(ui(15.))
+                    .top(ui(3.))
+            });
             base.when(unfolded && block != Some(current), |row| {
                 row.bg(rgb(theme::OLD_CODE))
             })
+            .when(stopped.is_some(), |row| row.bg(stopped_color()))
             .child(
                 div()
                     .id("gutter")
                     .flex()
                     .flex_none()
                     .cursor_default()
-                    .when(block.is_some(), |gutter| {
-                        gutter.cursor_pointer().on_click(act)
-                    })
+                    .child(number_cell)
                     .child(
                         div()
-                            .w(ui(52.))
-                            .pr(ui(10.))
-                            .text_right()
-                            .text_color(rgb(theme::LINE_NUMBER))
-                            .child(number.to_string()),
+                            .id("change-bar")
+                            .flex_none()
+                            .pr(ui(12.))
+                            .when(block.is_some(), |edge| {
+                                edge.cursor_pointer()
+                                    .on_click(move |event, window, cx| act(event, window, cx))
+                            })
+                            .child(bar(kind).h_full()),
                     )
-                    .child(bar(kind).h_full().mr(ui(12.)))
+                    .children(arrow)
                     .relative()
                     .children(runs),
             )
@@ -1175,6 +1263,21 @@ fn code_row(
                     .flex_none()
                     .w(columns.width * (line.columns - content.columns.end) as f32),
             )
+            .children(value.map(|value| {
+                div()
+                    .flex_none()
+                    .pr_4()
+                    .text_color(rgb(theme::LINE_NUMBER))
+                    .child(value)
+            }))
+            .children(reason.map(|reason| {
+                div()
+                    .flex_none()
+                    .px_2()
+                    .bg(rgb(theme::CONFLICT_BACK))
+                    .text_color(rgb(theme::CONFLICT))
+                    .child(reason)
+            }))
             .children(overlays)
             .into_any_element()
         }

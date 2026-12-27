@@ -122,6 +122,8 @@ pub struct State {
     pub frame: usize,
     /// Goes up with every stop, and when values may have changed.
     pub version: u64,
+    /// How often it stopped.
+    pub stops: u64,
     pub accepted: HashMap<u64, Accepted>,
     /// What the debugger and the reader said to each other.
     pub console: VecDeque<String>,
@@ -449,11 +451,7 @@ impl Session {
                 })
             });
             let debugger = self.debugger();
-            let own = debugger.exceptions.iter().map(|own| Filter {
-                id: format!("functions:{}", own.name),
-                name: own.name.clone(),
-                on: true,
-            });
+            let own = debugger.own_filters().into_iter();
             let all = own.chain(filters).collect();
             lock(&self.0.marks).note_filters(&debugger.name, all);
         }
@@ -766,6 +764,7 @@ impl Session {
             state.frame = frame;
             state.stop = Some(stop);
             state.version += 1;
+            state.stops += 1;
         });
     }
 

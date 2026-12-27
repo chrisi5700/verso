@@ -8725,6 +8725,7 @@ dependencies = [
  "unicode-width",
  "verso-agent",
  "verso-core",
+ "verso-debug",
  "verso-edit",
  "verso-git",
  "verso-github",

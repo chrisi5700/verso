@@ -133,7 +133,7 @@ impl Comment {
 }
 
 /// The first line of `quote` in `lines`, as near to line `near` as possible.
-fn locate(lines: &[&str], quote: &str, near: usize) -> Option<usize> {
+pub(crate) fn locate(lines: &[&str], quote: &str, near: usize) -> Option<usize> {
     /// Lines such as a lone bracket are everywhere, so one far away is
     /// probably another one.
     const NEARBY: usize = 20;

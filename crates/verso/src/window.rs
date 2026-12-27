@@ -1,13 +1,15 @@
 //! The window: its state, its frame and the panels around the code.
 
 use crate::agent::AgentPane;
+use crate::breakpoints::{Breakpoints, Offer};
 use crate::by_purpose::ByPurpose;
 use crate::chats::Chats;
 use crate::choices::Panel;
 use crate::code::{CodePane, Pane, check_mark};
-use crate::command::{ChooseMode, Command, Group, Run};
+use crate::command::{ChooseDebugger, ChooseMode, Command, Group, Run};
 use crate::comments::{Comments, selected_lines};
 use crate::commit::Shown;
+use crate::debug::Hover;
 use crate::find::Find;
 use crate::frame::{Edge, Frame, ICON_BAR, KeptFrame, Sizes};
 use crate::language::Languages;
@@ -18,7 +20,7 @@ use crate::palette::{Kind, Palette, PaletteEvent, Sources};
 use crate::project::{Base, ChangedFile, Snapshot, short};
 use crate::review::Progress;
 use crate::reviewed::Reviewed;
-use crate::runs::Runs;
+use crate::runs::{Runs, Way};
 use crate::search::Search;
 use crate::settings;
 use crate::settings_page::SettingsPage;
@@ -79,6 +81,8 @@ pub enum Files {
     All,
     /// Results of a search instead of files.
     Search,
+    /// Where programs stop.
+    Breakpoints,
 }
 
 impl Files {
@@ -181,6 +185,11 @@ pub struct VersoWindow {
     pub(crate) comments: Comments,
     pub(crate) by_purpose: ByPurpose,
     pub(crate) runs: Runs,
+    pub(crate) breakpoints: Breakpoints,
+    /// What the mouse is on while a program is stopped.
+    pub(crate) hover: Option<Hover>,
+    /// Whether another part of the panel below the code is shown.
+    pub(crate) refocus: bool,
     /// How changes were last shown: as a list or a tree.
     pub(crate) changes_panel: Files,
     pub(crate) sidebar: bool,
@@ -188,12 +197,13 @@ pub struct VersoWindow {
     pub(crate) kept_frame: KeptFrame,
     menu_bar: Entity<AppMenuBar>,
     /// Which commands can run and which are on, as the menus show them.
-    menu_state: (Vec<(bool, bool)>, Vec<Choice>),
+    menu_state: (Vec<(bool, bool)>, Vec<Choice>, Vec<Offer>),
     palette: Option<(Entity<Palette>, Subscription)>,
     settings: Option<Entity<SettingsPage>>,
     /// The settings that decide the colours in the open document.
     colors: theme::file::Palette,
     servers: String,
+    debuggers: String,
     /// Folders the reader closed among the changes, where they start open.
     closed: HashSet<SharedString>,
     /// Folders the reader opened among all files, where they start closed.
@@ -222,11 +232,13 @@ impl VersoWindow {
         let root = repository.root().to_owned();
         let languages = Arc::new(Languages::new(root.clone(), settings.servers()));
         let servers = settings.servers.clone();
+        let debuggers = settings.debuggers.clone();
         // Tests keep neither settings nor marks.
         let reviews = settings::path(cx).and(dirs::data_local_dir());
         let kept = reviews.map(|directory| directory.join("verso"));
         let reviews = kept.as_ref().map(|directory| directory.join("reviewed"));
         let comments = kept.as_ref().map(|directory| directory.join("comments"));
+        let breakpoints = kept.as_ref().map(|directory| directory.join("breakpoints"));
         let modes = kept.as_ref().map(|directory| directory.join("modes"));
         let frames = kept.as_ref().map(|directory| directory.join("frames"));
         let purposes = kept.map(|directory| directory.join("purposes"));
@@ -248,7 +260,11 @@ impl VersoWindow {
             comments: Comments::open(comments.as_deref(), &root),
             by_purpose: ByPurpose::open(purposes.as_deref(), &root),
             runs: Runs::open(modes.as_deref(), &root),
+            breakpoints: Breakpoints::open(breakpoints.as_deref(), &root),
+            hover: None,
+            refocus: false,
             servers,
+            debuggers,
             repository: Arc::new(repository),
             snapshot: None,
             commit: Shown::default(),
@@ -321,6 +337,7 @@ impl VersoWindow {
             // The menus still show what the other one could do.
             self.menu_state = Default::default();
             self.follow_modes(cx);
+            self.look_for_debuggers(cx);
             self.map_open = false;
             self.focus_code();
             if let Some(file) = self.file().cloned() {
@@ -391,6 +408,10 @@ impl VersoWindow {
             let root = self.repository.root().to_owned();
             self.languages = Arc::new(Languages::new(root, settings.servers()));
             self.servers = settings.servers.clone();
+        }
+        if self.debuggers != settings.debuggers {
+            self.debuggers = settings.debuggers.clone();
+            self.look_for_debuggers(cx);
         }
         let colors = theme::current();
         if self.colors != colors {
@@ -517,6 +538,9 @@ impl VersoWindow {
         self.follow_changes(cx);
         self.follow_progress(cx);
         self.follow_modes(cx);
+        if first {
+            self.look_for_debuggers(cx);
+        }
         self.update_tabs(moved, cx);
         if moved {
             self.follow_commit(cx);
@@ -574,7 +598,7 @@ impl VersoWindow {
                 let full = snapshot.map(|snapshot| &snapshot.full_tree);
                 full.map(|tree| tree.rows(&|folder| self.opened.contains(folder)))
             }
-            Files::List | Files::Purpose | Files::Search => None,
+            Files::List | Files::Purpose | Files::Search | Files::Breakpoints => None,
         };
         let rows = rows.unwrap_or_default();
         self.tree = Rc::new(rows);
@@ -705,9 +729,31 @@ impl VersoWindow {
             Command::RunAgain => self.last_task().is_some(),
             Command::RunHere => self.reads_code() && self.can_run_here(),
             Command::StopRun => self.can_stop_run(),
+            Command::DebugAgain => self.can_debug_again(),
+            Command::DebugHere => self.reads_code() && self.can_run_here(),
+            Command::Continue
+            | Command::Pause
+            | Command::StepOver
+            | Command::StepInto
+            | Command::StepOut
+            | Command::ChooseStep
+            | Command::RunToCursor
+            | Command::SetNextLine
+            | Command::StepBack
+            | Command::ContinueBack
+            | Command::WatchSelection => self.can_debug(command, cx),
+            Command::ToggleBreakpoint | Command::EditBreakpoint => {
+                self.line_for_breakpoint().is_some()
+            }
+            Command::ShowDebugLog => self.has_debug_log(cx),
             Command::SendOutput => self.has_output(),
             Command::OpenFolder
             | Command::ChooseTask
+            | Command::DebugTask
+            | Command::AttachTo
+            | Command::AddFunctionBreakpoint
+            | Command::MuteBreakpoints
+            | Command::ShowBreakpoints
             | Command::NewTerminal
             | Command::ToggleOutput
             | Command::OpenSettings
@@ -753,6 +799,7 @@ impl VersoWindow {
             Command::ChangesByPurpose => self.changes_panel == Files::Purpose,
             Command::ShowBranches => self.map_open,
             Command::ToggleOutput => self.shows_output(),
+            Command::MuteBreakpoints => self.breakpoints.marks().muted,
             Command::OldCodeBelow => self.code().mode() == Mode::Below,
             Command::OldCodeInPlace => self.code().mode() == Mode::InPlace,
             Command::OldCodeUnfolded => self.code().mode() == Mode::Unfolded,
@@ -775,6 +822,8 @@ impl VersoWindow {
                 | Command::StopAgent
                 | Command::StopRun
                 | Command::ChooseTask
+                | Command::DebugTask
+                | Command::AttachTo
                 | Command::OpenSettingsFile
                 | Command::ShowBranches
                 | Command::Commit
@@ -857,8 +906,33 @@ impl VersoWindow {
             Command::SearchCommands => self.open_palette(Kind::Commands, window, cx),
             Command::GoToFile => self.open_palette(Kind::Files, window, cx),
             Command::ChooseTask => self.open_palette(Kind::Tasks, window, cx),
-            Command::RunAgain => self.run_again(window, cx),
-            Command::RunHere => self.run_here(window, cx),
+            Command::RunAgain => self.run_again(Way::Run, window, cx),
+            Command::RunHere => self.run_here(Way::Run, window, cx),
+            Command::DebugTask => self.open_palette(Kind::Debug, window, cx),
+            Command::AttachTo => self.open_palette(Kind::Processes, window, cx),
+            Command::DebugAgain => self.run_again(Way::Debug, window, cx),
+            Command::DebugHere => self.run_here(Way::Debug, window, cx),
+            Command::Continue
+            | Command::Pause
+            | Command::StepOver
+            | Command::StepInto
+            | Command::StepOut
+            | Command::ChooseStep
+            | Command::RunToCursor
+            | Command::SetNextLine
+            | Command::StepBack
+            | Command::ContinueBack
+            | Command::WatchSelection => self.run_debugger(command, cx),
+            Command::ToggleBreakpoint => {
+                if let Some((path, line)) = self.line_for_breakpoint() {
+                    self.toggle_breakpoint(path, line, window, cx);
+                }
+            }
+            Command::EditBreakpoint => self.edit_breakpoint_here(window, cx),
+            Command::AddFunctionBreakpoint => self.add_function_breakpoint(window, cx),
+            Command::MuteBreakpoints => self.mute_breakpoints(window, cx),
+            Command::ShowBreakpoints => self.show_breakpoints(cx),
+            Command::ShowDebugLog => self.show_debug_log(window, cx),
             Command::StopRun => self.stop_run(cx),
             Command::NewTerminal => self.new_shell(window, cx),
             Command::ToggleOutput => self.toggle_terminal(window, cx),
@@ -1070,7 +1144,11 @@ impl VersoWindow {
         let state = Command::ALL
             .iter()
             .map(|&c| (self.can_run(c, cx), self.is_on(c)));
-        let state = (state.collect::<Vec<_>>(), self.runs.choices().to_vec());
+        let state = (
+            state.collect::<Vec<_>>(),
+            self.runs.choices().to_vec(),
+            self.breakpoints.offers.clone(),
+        );
         if state == self.menu_state {
             return;
         }
@@ -1109,7 +1187,21 @@ impl VersoWindow {
                     let divider = (index == 0).then(MenuItem::separator);
                     divider.into_iter().chain([MenuItem::submenu(menu)])
                 });
-                Menu::new(format!("{group:?}")).items(items.chain(modes))
+                let offers = state.2.iter().filter(|_| group == Group::Run);
+                let offers = offers.map(|offer| {
+                    let all = offer.all.iter().map(|(name, missing)| {
+                        let choose = ChooseDebugger {
+                            language: offer.language.clone(),
+                            debugger: name.clone(),
+                        };
+                        MenuItem::action(name.clone(), choose)
+                            .disabled(missing.is_some())
+                            .checked(offer.current.as_ref() == Some(name))
+                    });
+                    let title = format!("Debugger for {}", offer.language);
+                    MenuItem::submenu(Menu::new(title).items(all))
+                });
+                Menu::new(format!("{group:?}")).items(items.chain(modes).chain(offers))
             })
         };
         cx.set_menus(menus());
@@ -1137,6 +1229,7 @@ impl VersoWindow {
             root: self.repository.root().to_owned(),
             repository: self.repository.clone(),
             last_task: self.last_task().cloned(),
+            attachers: self.breakpoints.attachers.clone(),
             modes: self.runs.chosen().clone(),
             chat: self.agent().read(cx).chat().map(String::from),
             open_chats: self
@@ -1162,7 +1255,13 @@ impl VersoWindow {
                     this.remember_place();
                     this.open_path(path, cx);
                 }
-                PaletteEvent::Task(task) => this.run_task(task.clone(), window, cx),
+                PaletteEvent::Task(task, way) => {
+                    this.run_task(task.clone(), way.clone(), window, cx);
+                }
+                PaletteEvent::Attach(process, debugger) => {
+                    let (name, debugger) = (process.name.clone(), debugger.clone());
+                    this.attach(process.id, name, debugger, window, cx);
+                }
                 PaletteEvent::Go(hit) => this.go_to(Some(hit.clone()), cx),
                 PaletteEvent::Chat(chat) => this.open_chat(chat.clone(), window, cx),
                 PaletteEvent::Commit(commit) => {
@@ -1272,6 +1371,13 @@ impl VersoWindow {
             } else {
                 menus.child(self.menu_bar.clone())
             })
+            // They have to be at hand while the panel with them is away.
+            .children(
+                (!self.shows_output())
+                    .then(|| self.step_buttons(cx))
+                    .flatten()
+                    .map(|steps| div().pr_2().child(steps)),
+            )
             .child(
                 segments()
                     .child(button("code", Command::LayoutCode, cx))
@@ -1329,6 +1435,12 @@ impl VersoWindow {
                 "icons/git-branch.svg",
                 Command::ShowChanges,
                 changes,
+                cx,
+            ))
+            .child(icon(
+                "icons/bug.svg",
+                Command::ShowBreakpoints,
+                self.panel == Files::Breakpoints,
                 cx,
             ))
             .child(icon(
@@ -1488,6 +1600,7 @@ impl VersoWindow {
         let title = match self.panel {
             Files::All => "Files",
             Files::Search => "Search",
+            Files::Breakpoints => "Breakpoints",
             Files::List | Files::Tree | Files::Purpose => "Changes",
         };
         let button = |icon, command, cx: &mut Context<Self>| {
@@ -1514,7 +1627,7 @@ impl VersoWindow {
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(
                 div().flex_1().children(
-                    (self.panel != Files::Search)
+                    (!matches!(self.panel, Files::Search | Files::Breakpoints))
                         // There is a button more beside the changes.
                         .then(|| match self.panel.shows_changes() {
                             true => muted(self.files().len().to_string()),
@@ -1522,6 +1635,11 @@ impl VersoWindow {
                         }),
                 ),
             )
+            .children((self.panel == Files::Breakpoints).then(|| {
+                segments()
+                    .child(button("plus", Command::AddFunctionBreakpoint, cx))
+                    .child(button("circle-off", Command::MuteBreakpoints, cx))
+            }))
             .children(commit)
             .children(views)
     }
@@ -1529,8 +1647,10 @@ impl VersoWindow {
     fn changes_panel(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let list = self.panel == Files::List;
         let purposes = (self.panel == Files::Purpose).then(|| self.purpose_panel(cx));
-        let files = !matches!(self.panel, Files::Search | Files::Purpose);
+        let breakpoints = self.panel == Files::Breakpoints;
+        let list_of_breakpoints = breakpoints.then(|| self.breakpoint_list(cx));
         let search = self.panel == Files::Search;
+        let files = !search && !breakpoints && self.panel != Files::Purpose;
         let results = search.then(|| self.search_results(cx)).flatten();
         let rows = if list {
             self.files().len()
@@ -1555,6 +1675,7 @@ impl VersoWindow {
             .children(self.panel.shows_changes().then(|| self.commit_bar(cx)))
             .children(results)
             .children(purposes)
+            .children(list_of_breakpoints)
             .children(files.then(|| {
                 uniform_list(
                     // Each view keeps its own place.
@@ -1574,7 +1695,7 @@ impl VersoWindow {
                 .py_1()
             }))
             .children(
-                (!search)
+                (!search && !breakpoints)
                     .then(|| self.code().change_list(&self.reviewed, cx))
                     .flatten(),
             )
@@ -1714,6 +1835,7 @@ impl VersoWindow {
                 }
                 let find = self.find_bar(cx);
                 self.sync_notes();
+                self.sync_gutter(cx);
                 let root = self.repository.root();
                 let code =
                     self.code()
@@ -1725,6 +1847,8 @@ impl VersoWindow {
                     .flex_col()
                     .child(code)
                     .children(self.comment_editor(cx))
+                    .children(self.breakpoint_editor(cx))
+                    .children(self.hovered_value())
                     .into_any_element()
             }
         }
@@ -1819,6 +1943,7 @@ impl VersoWindow {
 impl Render for VersoWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::set_component_scale(window);
+        self.keep_panel_focus(window, cx);
         self.note_focus(window, cx);
         self.room = (self.frame(), window.viewport_size().width);
         let (files_width, agent_width) = self.widths(self.room.1);
@@ -1841,6 +1966,10 @@ impl Render for VersoWindow {
             }))
             .on_action(cx.listener(|this, choose: &ChooseMode, window, cx| {
                 this.choose_mode(choose, window, cx);
+            }))
+            .on_action(cx.listener(|this, choose: &ChooseDebugger, window, cx| {
+                let ChooseDebugger { language, debugger } = choose.clone();
+                this.choose_debugger(language, debugger, window, cx);
             }))
             .key_context("Window")
             .on_mouse_down(

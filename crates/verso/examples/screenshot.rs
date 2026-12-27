@@ -42,6 +42,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
     }
 
+    // Stops at the first change, if that is in something that can be debugged.
+    let debugs = window.update(&mut cx, |view, window, cx| {
+        view.run(Command::LayoutCode, window, cx);
+        view.run(Command::NextChange, window, cx);
+        view.run(Command::PreviousChange, window, cx);
+        view.run(Command::ToggleBreakpoint, window, cx);
+        view.run(Command::ShowBreakpoints, window, cx);
+        let can = view.can_run(Command::DebugHere, cx);
+        view.run(Command::DebugHere, window, cx);
+        can
+    })?;
+    if debugs {
+        let mut stopped = false;
+        for _ in 0..400 {
+            cx.run_until_parked();
+            cx.advance_clock(std::time::Duration::from_millis(50));
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let now = window.update(&mut cx, |view, _, cx| view.can_run(Command::StepOver, cx))?;
+            if stopped {
+                break;
+            }
+            if now {
+                stopped = true;
+                // Its values are read now.
+                std::thread::sleep(std::time::Duration::from_millis(700));
+            }
+        }
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        }
+        let image = cx.capture_screenshot(window.into())?;
+        image.save(output.join("16-debugger.png"))?;
+        window.update(&mut cx, |view, window, cx| {
+            view.run(Command::EditBreakpoint, window, cx);
+        })?;
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        }
+        let image = cx.capture_screenshot(window.into())?;
+        image.save(output.join("17-breakpoint.png"))?;
+        window.update(&mut cx, |view, window, cx| {
+            view.run(Command::StopRun, window, cx);
+            view.run(Command::ToggleOutput, window, cx);
+            view.run(Command::ToggleBreakpoint, window, cx);
+        })?;
+    }
     let steps: [(&str, Command); 13] = [
         ("1-start", Command::LayoutCode),
         ("2-next", Command::NextChange),

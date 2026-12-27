@@ -23,6 +23,15 @@ pub struct ChooseMode {
     pub mode: String,
 }
 
+/// Debugs a language with another debugger from now on. The definitions decide
+/// which ones there are.
+#[derive(Clone, Debug, PartialEq, Eq, Action)]
+#[action(namespace = verso, no_json)]
+pub struct ChooseDebugger {
+    pub language: String,
+    pub debugger: String,
+}
+
 /// The menu a command is found in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -103,6 +112,7 @@ commands! {
         SearchCommands "Search commands" "mod-shift-p",
         ShowFiles "Show all files" "mod-shift-e",
         ShowChanges "Show changes" "mod-shift-g",
+        ShowBreakpoints "Show breakpoints" "mod-shift-d",
         ShowBranches "Show branches and worktrees" "mod-shift-b",
         ToggleSidebar "Show or hide the sidebar" "mod-b",
         ChangesAsList "Show changes as a list",
@@ -141,6 +151,26 @@ commands! {
         RunAgain "Run again" "f5",
         RunHere "Run the test or program at the cursor" "mod-f5",
         StopRun "Stop what runs" "shift-f5",
+        DebugTask "Debug a program or test" "mod-alt-d",
+        DebugAgain "Debug again" "shift-f9",
+        DebugHere "Debug the test or program at the cursor" "mod-shift-f5",
+        AttachTo "Debug a program that already runs",
+        Continue "Continue the program" "f9",
+        Pause "Pause the program",
+        StepOver "Step over" "f10",
+        StepInto "Step into" "f11",
+        StepOut "Step out" "shift-f11",
+        ChooseStep "Choose what to step into",
+        RunToCursor "Run to the cursor" "alt-f9",
+        SetNextLine "Go on from the cursor without running to it",
+        StepBack "Step back",
+        ContinueBack "Run backwards",
+        WatchSelection "Watch the selected code",
+        ToggleBreakpoint "Set or remove a breakpoint" "mod-f8",
+        EditBreakpoint "Options of the breakpoint" "mod-shift-f8",
+        AddFunctionBreakpoint "Stop at a function",
+        MuteBreakpoints "Mute all breakpoints",
+        ShowDebugLog "Show the log of the debugger",
         NewTerminal "New terminal" "mod-shift-t",
         ToggleOutput "Show or hide the terminal" "mod-j",
         SendOutput "Send the output to the agent",
@@ -220,6 +250,9 @@ impl Command {
                 | Self::ShowNew
                 | Self::Fetch
                 | Self::StopRun
+                | Self::DebugTask
+                | Self::Continue
+                | Self::ToggleBreakpoint
                 | Self::NewTerminal
                 | Self::ChooseModel
                 | Self::OpenChat
