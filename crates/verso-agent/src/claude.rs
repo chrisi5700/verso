@@ -3,6 +3,7 @@
 //! The control messages are described by the type definitions of the Agent
 //! SDK, not by its documentation, so they are read leniently.
 
+use crate::codex;
 use crate::image_names;
 use crate::letters::{self, Reaction};
 use crate::read_only;
@@ -107,14 +108,23 @@ pub fn arguments(resume: Option<&str>, copy: bool) -> Vec<String> {
 
 /// Added after the arguments of the user, so that these win.
 pub fn picked(picks: &Picks) -> Vec<String> {
+    // Codex has a mode that this does not know. Asking comes closest.
+    let mode = picks.mode.as_deref();
+    let mode = mode.map(|mode| {
+        if mode == codex::READS {
+            "default"
+        } else {
+            mode
+        }
+    });
     let options = [
-        ("model", &picks.model),
-        ("effort", &picks.effort),
-        ("permission-mode", &picks.mode),
+        ("model", picks.model.as_deref()),
+        ("effort", picks.effort.as_deref()),
+        ("permission-mode", mode),
     ];
     let options = options
         .iter()
-        .filter_map(|(name, value)| Some(format!("--{name}={}", value.as_ref()?)));
+        .filter_map(|(name, value)| Some(format!("--{name}={}", (*value)?)));
     options.collect()
 }
 

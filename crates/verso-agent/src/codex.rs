@@ -18,14 +18,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const ASKS: &str = "default";
-/// Not offered, but what side chats do.
-const READS: &str = "readOnly";
+/// What side chats do. Others only have it from the settings of Codex, and only
+/// then is it offered.
+pub const READS: &str = "readOnly";
 const PLANS: &str = "plan";
 const AUTOMATIC: &str = "auto";
 const UNCHECKED: &str = "bypassPermissions";
 /// They have the names that Claude Code uses, so that one agent can start the
 /// other with the same permissions. Codex keeps them with a sandbox.
-const MODES: [Mode; 6] = [
+const MODES: [Mode; 7] = [
+    Mode {
+        id: READS,
+        name: "Read only",
+        about: "Changes nothing, and asks before anything else than reading",
+        unchecked: false,
+    },
     Mode {
         id: ASKS,
         name: "Ask first",
@@ -125,13 +132,19 @@ pub struct Talk {
     model: String,
     effort: String,
     mode: String,
-    /// The mode to go back to when a plan is agreed on.
-    before_plan: String,
+    /// What is allowed. The modes do not cover all that Codex can be set to, so
+    /// this only changes when a mode is chosen.
+    allowed: Value,
+    /// The folders and network that the user has set for writing in general.
+    workspace: Option<Value>,
+    /// The mode to go back to when a plan is agreed on, and what it allows.
+    before_plan: Option<(String, Value)>,
     /// Something was chosen while the conversation was being opened.
     changed: bool,
     offer: Option<Offer>,
+    skills: Vec<Skill>,
     /// The files of the skills by their name.
-    skills: HashMap<String, String>,
+    skill_files: HashMap<String, String>,
     offered: bool,
     window: Option<u64>,
     /// The steps that started the subagents, by their conversations, and what
@@ -210,13 +223,23 @@ fn mode_of(settings: &Value, sandbox: &Value) -> &'static str {
         return PLANS;
     }
     match sandbox["type"].as_str().unwrap_or_default() {
+        // This comes first, so that nobody is taken to be allowed more.
+        "readOnly" => READS,
         "dangerFullAccess" if settings["approvalPolicy"] == "never" => UNCHECKED,
         _ if settings["approvalPolicy"] == "never" => "dontAsk",
-        "readOnly" => ASKS,
         _ if settings["approvalPolicy"] == "untrusted" => ASKS,
         _ if settings["approvalsReviewer"] == "user" => "acceptEdits",
         _ => AUTOMATIC,
     }
+}
+
+/// The settings that say what is allowed, as they are changed.
+fn allowed(settings: &Value, sandbox: &Value) -> Value {
+    json!({
+        "approvalPolicy": settings["approvalPolicy"],
+        "approvalsReviewer": settings["approvalsReviewer"],
+        "sandboxPolicy": sandbox,
+    })
 }
 
 /// The tools of Verso in the form that Codex knows.
@@ -270,10 +293,13 @@ impl Talk {
             model: String::new(),
             effort: String::new(),
             mode: String::new(),
-            before_plan: ASKS.into(),
+            allowed: Value::Null,
+            workspace: None,
+            before_plan: None,
             changed: false,
             offer: None,
-            skills: HashMap::new(),
+            skills: Vec::new(),
+            skill_files: HashMap::new(),
             offered: false,
             window: None,
             helpers: HashMap::new(),
@@ -355,7 +381,7 @@ impl Talk {
         self.thread = answer["thread"]["id"].as_str().map(String::from);
         self.model = text(&answer["model"]);
         self.effort = text(&answer["reasoningEffort"]);
-        self.mode = mode_of(answer, &answer["sandbox"]).into();
+        self.note_mode(answer, &answer["sandbox"]);
         let mut outcome = Outcome::default();
         if !self.start.read_only && self.start.picks.mode.as_deref() == Some(PLANS) {
             // This cannot be said when opening it.
@@ -369,10 +395,11 @@ impl Talk {
             if let Some(effort) = &picks.effort {
                 self.effort.clone_from(effort);
             }
-            if let Some(mode) = &picks.mode {
-                self.mode.clone_from(mode);
-            }
-            outcome.answers.push(self.settings());
+            let mode = picks.mode.clone().filter(|_| !self.start.read_only);
+            outcome.answers.push(match mode {
+                Some(mode) => self.set_mode(mode),
+                None => self.settings(false),
+            });
         }
         outcome.events.push(self.using());
         outcome.events.extend(self.offer());
@@ -380,6 +407,27 @@ impl Talk {
             outcome.answers.push(self.begin(message));
         }
         outcome
+    }
+
+    fn note_mode(&mut self, settings: &Value, sandbox: &Value) {
+        self.mode = mode_of(settings, sandbox).into();
+        self.allowed = allowed(settings, sandbox);
+        if sandbox["type"] == "workspaceWrite" {
+            self.workspace = Some(sandbox.clone());
+        }
+    }
+
+    fn set_mode(&mut self, mode: String) -> Value {
+        let (approval, sandbox, reviewer) = permissions(&mode);
+        let sandbox = match &self.workspace {
+            Some(own) if sandbox == "workspace-write" => own.clone(),
+            _ => policy(sandbox),
+        };
+        self.allowed = json!({
+            "approvalPolicy": approval, "approvalsReviewer": reviewer, "sandboxPolicy": sandbox,
+        });
+        self.mode = mode;
+        self.settings(true)
     }
 
     fn using(&self) -> Event {
@@ -396,28 +444,31 @@ impl Talk {
         let mut offer = self.offer.clone().filter(|_| !self.offered)?;
         self.offered = true;
         let unchecked = self.start.unchecked || self.mode == UNCHECKED;
-        offer.modes.retain(|mode| unchecked || !mode.unchecked);
+        let reads = self.mode == READS;
+        let known = |mode: &Mode| (unchecked || !mode.unchecked) && (reads || mode.id != READS);
+        offer.modes.retain(known);
         Some(Event::Offer(offer))
     }
 
-    /// Sets all that can be chosen, as one choice can change another.
-    fn settings(&mut self) -> Value {
-        // The sandbox of a side chat stays, whatever is chosen.
-        let mode = match self.start.read_only {
-            true => READS,
-            false => &self.mode,
-        };
-        let (approval, sandbox, reviewer) = permissions(mode);
+    /// Sets the model and effort, as one can change the other, and what is
+    /// allowed only if that was chosen.
+    fn settings(&mut self, permissions: bool) -> Value {
         let effort = Some(&self.effort).filter(|effort| !effort.is_empty());
-        let plans = if mode == PLANS { PLANS } else { "default" };
-        let params = json!({
+        let plans = match self.mode == PLANS {
+            true => PLANS,
+            false => "default",
+        };
+        let mut params = json!({
             "threadId": self.thread, "model": self.model, "effort": effort,
-            "approvalPolicy": approval, "approvalsReviewer": reviewer,
-            "sandboxPolicy": policy(sandbox),
             "collaborationMode": { "mode": plans, "settings": {
                 "model": self.model, "reasoning_effort": effort, "developer_instructions": null,
             }},
         });
+        if permissions && let Some(allowed) = self.allowed.as_object() {
+            for (name, value) in allowed {
+                params[name] = value.clone();
+            }
+        }
         self.request(Asked::Setting, "thread/settings/update", params)
     }
 
@@ -443,30 +494,34 @@ impl Talk {
             }
             Pick::Mode => {
                 picks.mode = picked;
-                if value == PLANS && self.mode != PLANS && !self.mode.is_empty() {
-                    self.before_plan = std::mem::take(&mut self.mode);
+                // A side chat only reads, whatever is chosen.
+                if self.thread.is_some() && !self.start.read_only {
+                    if value == PLANS && self.mode != PLANS {
+                        self.before_plan = Some((self.mode.clone(), self.allowed.clone()));
+                    }
+                    return vec![self.set_mode(value.to_owned())];
                 }
-                value.clone_into(&mut self.mode);
             }
         }
         if self.thread.is_none() {
             self.changed = true;
             return Vec::new();
         }
-        vec![self.settings()]
+        vec![self.settings(false)]
     }
 
     /// Ends being read-only.
     pub fn allow_changes(&mut self) -> Vec<Value> {
         self.start.read_only = false;
+        let mode = self.start.picks.mode.take();
+        let mode = mode.filter(|mode| mode != READS);
+        let mode = mode.unwrap_or_else(|| ASKS.into());
+        self.start.picks.mode = Some(mode.clone());
         if self.thread.is_none() {
             self.changed = true;
             return Vec::new();
         }
-        if let Some(mode) = &self.start.picks.mode {
-            self.mode.clone_from(mode);
-        }
-        vec![self.settings()]
+        vec![self.set_mode(mode)]
     }
 
     pub fn send(&mut self, text: String, images: Vec<Image>, notice: Option<Notice>) -> Vec<Value> {
@@ -506,7 +561,7 @@ impl Talk {
             _ => {
                 let mut input = input(&message);
                 if let Some((name, rest)) = name
-                    && let Some(path) = self.skills.get(name)
+                    && let Some(path) = self.skill_files.get(name)
                 {
                     // This is how Codex writes them.
                     input[0] = written(format!("${name} {rest}").trim_end());
@@ -563,10 +618,16 @@ impl Talk {
                 outcome.events.extend(end);
                 return outcome;
             }
-            self.mode.clone_from(&self.before_plan);
+            let settings = match self.before_plan.take() {
+                Some((mode, allowed)) => {
+                    (self.mode, self.allowed) = (mode, allowed);
+                    self.settings(true)
+                }
+                None => self.set_mode(ASKS.into()),
+            };
             self.start.picks.mode = Some(self.mode.clone());
             outcome.events.push(self.using());
-            outcome.answers.push(self.settings());
+            outcome.answers.push(settings);
             let go = Waiting {
                 text: "Go ahead with this plan.".into(),
                 images: Vec::new(),
@@ -644,6 +705,8 @@ impl Talk {
             }
             (Some(Asked::Skills), None) => {
                 let skills = self.note_skills(result);
+                // They can be known before the models are.
+                self.skills.clone_from(&skills);
                 if let Some(offer) = &mut self.offer {
                     offer.skills.clone_from(&skills);
                 }
@@ -700,16 +763,10 @@ impl Talk {
                     .collect(),
             }
         });
-        let mut skills: Vec<_> = self
-            .skills
-            .keys()
-            .map(|name| skill(name, "", false))
-            .collect();
-        skills.sort_by(|a, b| a.name.cmp(&b.name));
         Offer {
             models: models.collect(),
             modes: MODES.into(),
-            skills,
+            skills: self.skills.clone(),
         }
     }
 
@@ -717,14 +774,14 @@ impl Talk {
         let places = result["data"].as_array().into_iter().flatten();
         let known = places.flat_map(|place| place["skills"].as_array().into_iter().flatten());
         let mut skills = Vec::new();
-        self.skills.clear();
+        self.skill_files.clear();
         for known in known.filter(|skill| skill["enabled"] != false) {
             let name = text(&known["name"]);
             let short = known["interface"]["shortDescription"].as_str();
             let short = short.or(known["shortDescription"].as_str());
             let about = short.map_or_else(|| text(&known["description"]), String::from);
             skills.push(skill(&name, &about, known["scope"] == "system"));
-            self.skills.insert(name, text(&known["path"]));
+            self.skill_files.insert(name, text(&known["path"]));
         }
         skills.push(skill("compact", "Summarizes the chat to make room", true));
         skills.push(skill("review", "Reviews the uncommitted changes", true));
@@ -831,7 +888,7 @@ impl Talk {
                 let settings = &params["threadSettings"];
                 self.model = text(&settings["model"]);
                 self.effort = text(&settings["effort"]);
-                self.mode = mode_of(settings, &settings["sandboxPolicy"]).into();
+                self.note_mode(settings, &settings["sandboxPolicy"]);
                 events.push(self.using());
             }
             "error" if params["willRetry"] == true => events.push(Event::Note(format!(

@@ -226,7 +226,7 @@ fn a_side_chat_only_reads() {
     });
     // Choosing something else does not change that.
     let said = talk.pick(Pick::Mode, "bypassPermissions");
-    assert_eq!(said[0]["params"]["sandboxPolicy"]["type"], "readOnly");
+    assert_eq!(said[0]["params"]["sandboxPolicy"], Value::Null);
     let ask = json!({ "itemId": "c", "threadId": "t", "command": "rm x" });
     let refused = talk.read(&json!({
         "id": 7, "method": "item/commandExecution/requestApproval", "params": ask,
@@ -445,4 +445,94 @@ fn asking_first_leaves_out_what_only_reads() {
         assert!(outcome.answers.is_empty(), "{asked}");
         assert!(matches!(&outcome.events[..], [Event::Ask(_)]));
     }
+}
+
+#[test]
+fn only_choosing_a_mode_changes_what_is_allowed() {
+    // The user has set Codex to something that no mode covers.
+    let mut set = opened_with("readOnly");
+    set["approvalPolicy"] = json!("never");
+    let mut talk = Talk::new(start());
+    let open = greeted(&mut talk);
+    let events = talk.read(&answer_to(&open, set)).events;
+    let mode = Some(READS.to_owned());
+    assert!(matches!(&events[0], Event::Using { mode: m, .. } if *m == mode));
+    let offers = |event: &Event| matches!(event, Event::Offer(o) if o.mode(READS).is_some());
+    assert!(events.iter().any(offers));
+    for (pick, value) in [(Pick::Effort, "low"), (Pick::Model, "tiny")] {
+        let said = talk.pick(pick, value);
+        for name in ["sandboxPolicy", "approvalPolicy", "approvalsReviewer"] {
+            assert_eq!(said[0]["params"][name], Value::Null, "{name}");
+        }
+    }
+
+    // It is the same again after a plan.
+    talk.pick(Pick::Mode, "plan");
+    let ask = Ask {
+        tool: PLAN_TOOL.into(),
+        ..Ask::default()
+    };
+    let agreed = talk.reply(&ask, &Reply::Allow);
+    let settings = &sent(&agreed.answers, "thread/settings/update")["params"];
+    assert_eq!(settings["sandboxPolicy"]["type"], "readOnly");
+    assert_eq!(settings["approvalPolicy"], "never");
+    let picks = Picks {
+        mode,
+        ..Picks::default()
+    };
+    assert_eq!(crate::claude::picked(&picks), ["--permission-mode=default"]);
+}
+
+#[test]
+fn own_folders_and_network_are_kept() {
+    let mut set = opened_with("workspaceWrite");
+    set["sandbox"]["writableRoots"] = json!(["/cache"]);
+    set["sandbox"]["networkAccess"] = json!(true);
+    let sandbox = set["sandbox"].clone();
+    let mut talk = Talk::new(start());
+    let open = greeted(&mut talk);
+    talk.read(&answer_to(&open, set));
+    let said = talk.pick(Pick::Mode, "auto");
+    assert_eq!(said[0]["params"]["sandboxPolicy"], sandbox);
+}
+
+#[test]
+fn a_side_chat_that_may_change_things_asks_first() {
+    let mut talk = opened(Start {
+        read_only: true,
+        ..start()
+    });
+    let said = talk.allow_changes();
+    assert_eq!(said[0]["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(said[0]["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+}
+
+#[test]
+fn skills_can_be_known_before_the_models() {
+    let mut talk = Talk::new(start());
+    let hello = talk.hello();
+    let said = talk.read(&answer_to(&hello, json!({}))).answers;
+    let skills = json!({ "data": [{ "skills": [
+        { "name": "tidy", "description": "Tidies up", "path": "/s/tidy", "enabled": true },
+    ]}]});
+    talk.read(&answer_to(sent(&said, "skills/list"), skills));
+    talk.read(&answer_to(sent(&said, "model/list"), json!({ "data": [] })));
+    let open = talk
+        .read(&answer_to(sent(&said, "hooks/list"), json!({})))
+        .answers;
+    let events = talk
+        .read(&answer_to(&open[0], opened_with("readOnly")))
+        .events;
+    let Some(Event::Offer(offer)) = events.last() else {
+        panic!("{events:?}");
+    };
+    let skills = offer.skills.iter();
+    let skills: Vec<_> = skills
+        .map(|s| (&s.name[..], &s.about[..], s.builtin))
+        .collect();
+    assert_eq!(skills[0], ("tidy", "Tidies up", false));
+    assert_eq!(
+        (skills[1].0, skills[2].0, skills[2].2),
+        ("compact", "review", true)
+    );
 }
