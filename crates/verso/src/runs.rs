@@ -5,6 +5,7 @@
 
 use crate::builds;
 use crate::command::{ChooseMode, Command};
+use crate::frame::Edge;
 use crate::reviewed::Fingerprint;
 use crate::search::repo_path;
 use crate::theme::{self, line_height, rgb, ui};
@@ -857,12 +858,14 @@ impl VersoWindow {
             .scrollbar(&run.scroll, ScrollbarAxis::Both);
         let panel = div()
             .flex_none()
-            .h(gpui::relative(0.38))
+            .relative()
+            .h(gpui::relative(self.sizes.output))
             .w_full()
             .flex()
             .flex_col()
             .child(header)
-            .child(output);
+            .child(output)
+            .child(self.edge(Edge::Output, cx));
         Some(panel.into_any_element())
     }
 }

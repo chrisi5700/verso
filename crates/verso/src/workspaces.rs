@@ -12,7 +12,7 @@ use crate::project::Base;
 use crate::settings;
 use crate::window::{VersoWindow, WindowEvent, title, warn};
 use gpui::{
-    Context, Entity, EntityId, SharedString, Subscription, SystemNotification, Task, Window,
+    App, Context, Entity, EntityId, SharedString, Subscription, SystemNotification, Task, Window,
     prelude::*,
 };
 use std::collections::HashMap;
@@ -111,10 +111,14 @@ impl Workspaces {
             };
             let free = |open: &Workspace| open.view.read(cx).is_occupied(cx).is_none();
             if this.read(cx).open.iter().all(free) {
+                this.read(cx).save(cx);
                 return true;
             }
             this.update(cx, |this, cx| {
-                let close: Then = Box::new(|_, window, _| window.remove_window());
+                let close: Then = Box::new(|this, window, cx| {
+                    this.save(cx);
+                    window.remove_window();
+                });
                 this.before_leaving(0, close, window, cx);
             });
             false
@@ -137,6 +141,15 @@ impl Workspaces {
             _activation: activation,
             _queue: builds::follow(window, cx, Self::note_queue),
             going: Task::ready(()),
+        }
+    }
+
+    /// Writes what would be written soon, as closing the window ends that.
+    fn save(&self, cx: &App) {
+        for open in &self.open {
+            let view = open.view.read(cx);
+            view.chats.save(cx);
+            view.kept_frame.save();
         }
     }
 
@@ -407,9 +420,7 @@ impl Workspaces {
         }
         let repository = repository.clone();
         let replace: Then = Box::new(move |this, window, cx| {
-            for open in &this.open {
-                open.view.read(cx).chats.save(cx);
-            }
+            this.save(cx);
             let (map, events) = Self::new_map(&repository, window, cx);
             this.open = vec![Self::workspace(repository, &map, window, cx)];
             this.map = map;

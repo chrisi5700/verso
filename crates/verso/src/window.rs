@@ -9,6 +9,7 @@ use crate::command::{ChooseMode, Command, Group, Run};
 use crate::comments::{Comments, selected_lines};
 use crate::commit::Shown;
 use crate::find::Find;
+use crate::frame::{Edge, Frame, ICON_BAR, KeptFrame, Sizes};
 use crate::language::Languages;
 use crate::map::MapView;
 #[cfg(test)]
@@ -37,6 +38,7 @@ use gpui_base::{TextSelection, TextSelectionLayer};
 use gpui_component::GlobalState;
 use gpui_component::menu::{AppMenuBar, ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -86,7 +88,7 @@ impl Files {
 }
 
 /// Which halves of the window are visible.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Layout {
     Code,
     Both,
@@ -171,7 +173,9 @@ pub struct VersoWindow {
     pub(crate) runs: Runs,
     /// How changes were last shown: as a list or a tree.
     pub(crate) changes_panel: Files,
-    sidebar: bool,
+    pub(crate) sidebar: bool,
+    pub(crate) sizes: Sizes,
+    pub(crate) kept_frame: KeptFrame,
     menu_bar: Entity<AppMenuBar>,
     /// Which commands can run and which are on, as the menus show them.
     menu_state: (Vec<(bool, bool)>, Vec<Choice>),
@@ -214,13 +218,15 @@ impl VersoWindow {
         let reviews = kept.as_ref().map(|directory| directory.join("reviewed"));
         let comments = kept.as_ref().map(|directory| directory.join("comments"));
         let modes = kept.as_ref().map(|directory| directory.join("modes"));
+        let frames = kept.as_ref().map(|directory| directory.join("frames"));
         let purposes = kept.map(|directory| directory.join("purposes"));
+        let (kept_frame, frame) = KeptFrame::open(frames.as_deref(), &root);
         let chats = Chats::open(&root, window, cx);
         let mut this = Self {
             chats,
             files_focus: cx.focus_handle(),
             strip: TabStrip::default(),
-            room: (Layout::Code, true, px(0.)),
+            room: (frame, px(0.)),
             search: None,
             languages,
             language_note: None,
@@ -248,7 +254,9 @@ impl VersoWindow {
             wants_focus: false,
             panel: Files::List,
             changes_panel: Files::List,
-            sidebar: true,
+            sidebar: frame.sidebar,
+            sizes: frame.sizes,
+            kept_frame,
             menu_bar: AppMenuBar::new(cx),
             menu_state: Default::default(),
             palette: None,
@@ -258,7 +266,7 @@ impl VersoWindow {
             opened: HashSet::new(),
             tree: Rc::default(),
             tab: Tab::Code,
-            layout: Layout::Code,
+            layout: frame.layout,
             focus,
             watching: Task::ready(()),
             map: None,
@@ -268,7 +276,9 @@ impl VersoWindow {
             wanted: None,
         };
         cx.observe_self(Self::update_menus).detach();
+        cx.observe_self(Self::keep_frame).detach();
         cx.on_app_quit(|this, _| {
+            this.kept_frame.save();
             this.stop_all_runs();
             async {}
         })
@@ -1280,7 +1290,7 @@ impl VersoWindow {
                 .on_click(cx.listener(move |this, _, window, cx| this.run(action, window, cx)))
         };
         div()
-            .w(ui(44.))
+            .w(ui(ICON_BAR))
             .flex_none()
             .h_full()
             .bg(rgb(theme::PANEL))
@@ -1491,7 +1501,7 @@ impl VersoWindow {
             .children(views)
     }
 
-    fn changes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn changes_panel(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let list = self.panel == Files::List;
         let purposes = (self.panel == Files::Purpose).then(|| self.purpose_panel(cx));
         let files = !matches!(self.panel, Files::Search | Files::Purpose);
@@ -1507,7 +1517,8 @@ impl VersoWindow {
             *names.entry(file.name_and_directory().0).or_insert(0) += 1;
         }
         div()
-            .w(ui(280.))
+            .relative()
+            .w(width)
             .flex_none()
             .h_full()
             .flex()
@@ -1543,6 +1554,7 @@ impl VersoWindow {
                     .flatten(),
             )
             .children(self.comment_list(cx))
+            .child(self.edge(Edge::Files, cx))
     }
 
     fn tab_strip(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1780,7 +1792,8 @@ impl Render for VersoWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::set_component_scale(window);
         self.note_focus(window, cx);
-        self.room = (self.layout, self.sidebar, window.viewport_size().width);
+        self.room = (self.frame(), window.viewport_size().width);
+        let (files_width, agent_width) = self.widths(self.room.1);
         let map = self.map.clone().filter(|_| self.map_open);
         let code = self.layout != Layout::Agent && map.is_none();
         let agent = self.layout != Layout::Code && map.is_none();
@@ -1818,12 +1831,15 @@ impl Render for VersoWindow {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    .on_drag_move(cx.listener(|this, event, _, cx| {
+                        this.drag_edge(&[Edge::Files, Edge::Agent], event, cx);
+                    }))
                     .when_some(map, |row, map| {
                         row.child(self.icon_bar(cx))
                             .child(div().flex_1().min_w_0().h_full().child(map))
                     })
                     .when(code, |row| {
-                        let panel = self.sidebar.then(|| self.changes_panel(cx));
+                        let panel = self.sidebar.then(|| self.changes_panel(files_width, cx));
                         let files = div()
                             .track_focus(&self.files_focus)
                             .flex_1()
@@ -1841,6 +1857,9 @@ impl Render for VersoWindow {
                                     .flex()
                                     .flex_col()
                                     .bg(rgb(theme::EDITOR))
+                                    .on_drag_move(cx.listener(|this, event, _, cx| {
+                                        this.drag_edge(&[Edge::Output], event, cx);
+                                    }))
                                     .child(self.tab_strip(cx))
                                     .child(self.main_pane(window, cx))
                                     .children(self.output_panel(window, cx)),
@@ -1851,8 +1870,11 @@ impl Render for VersoWindow {
                         row.child(
                             div()
                                 .track_focus(&self.chats.focus)
-                                .flex_1()
-                                .min_w_0()
+                                .relative()
+                                .map(|chats| match code {
+                                    true => chats.flex_none().w(agent_width),
+                                    false => chats.flex_1().min_w_0(),
+                                })
                                 .h_full()
                                 .flex()
                                 .flex_col()
@@ -1860,9 +1882,8 @@ impl Render for VersoWindow {
                                 .border_l_1()
                                 .border_color(rgb(theme::BORDER))
                                 .child(self.chat_strip(cx))
-                                .child(
-                                    div().flex_1().min_h_0().child(self.chats.current().clone()),
-                                ),
+                                .child(div().flex_1().min_h_0().child(self.chats.current().clone()))
+                                .children(code.then(|| self.edge(Edge::Agent, cx))),
                         )
                     }),
             )
@@ -1959,7 +1980,7 @@ pub(crate) struct TabStrip {
     shown: Option<((usize, usize), Room)>,
 }
 
-pub(crate) type Room = (Layout, bool, Pixels);
+pub(crate) type Room = (Frame, Pixels);
 
 impl TabStrip {
     /// `shown` is the current tab, and how many there are.
