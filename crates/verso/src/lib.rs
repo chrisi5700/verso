@@ -27,6 +27,7 @@ mod math;
 mod model_settings;
 mod palette;
 mod project;
+mod prompts;
 mod purpose;
 mod rendered;
 mod review;
@@ -44,6 +45,7 @@ mod window;
 mod workspaces;
 
 pub use command::Command;
+pub use prompts::set_prompts;
 pub use window::VersoWindow;
 pub use workspaces::Workspaces;
 
@@ -64,6 +66,7 @@ pub fn run(repository: Repository) {
         .with_assets(assets())
         .run(move |cx: &mut App| {
             init(settings::default_path(), cx);
+            set_prompts(cx);
             let bounds = Bounds::centered(None, size(px(1600.), px(1000.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

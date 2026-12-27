@@ -27,7 +27,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cx = HeadlessAppContext::with_platform(text, Arc::new(verso::assets()), || {
         gpui_platform::current_headless_renderer()
     });
-    cx.update(|cx| verso::init(args.get(3).cloned(), cx));
+    cx.update(|cx| {
+        verso::init(args.get(3).cloned(), cx);
+        verso::set_prompts(cx);
+    });
     let window = cx.open_window(size(px(1600.), px(1000.)), |window, cx| {
         cx.new(|cx| VersoWindow::new(repository, window, cx))
     })?;
@@ -64,6 +67,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let image = cx.capture_screenshot(window.into())?;
         image.save(output.join(format!("{name}.png")))?;
     }
+    cx.update_window(window.into(), |_, window, cx| {
+        let detail = format!("This deletes the folder {}.", "/a/long/path".repeat(8));
+        let answers = ["Remove", "Cancel"];
+        // Nobody answers.
+        drop(window.prompt(
+            gpui::PromptLevel::Warning,
+            "Remove the worktree?",
+            Some(&detail),
+            &answers,
+            cx,
+        ));
+        window.draw(cx).clear(cx);
+    })?;
+    let image = cx.capture_screenshot(window.into())?;
+    image.save(output.join("14-question.png"))?;
     Ok(())
 }
 
