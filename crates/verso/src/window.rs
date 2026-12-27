@@ -17,6 +17,7 @@ use crate::palette::{Kind, Palette, PaletteEvent, Sources};
 use crate::project::{Base, ChangedFile, Snapshot, short};
 use crate::review::Progress;
 use crate::reviewed::Reviewed;
+use crate::runs::Runs;
 use crate::search::Search;
 use crate::settings;
 use crate::settings_page::SettingsPage;
@@ -110,6 +111,8 @@ pub(crate) enum WindowEvent {
     Go(PathBuf, EntityId),
     /// Show the chat of a running agent, by its number.
     GoToAgent(u64),
+    /// Show what the reader runs in a worktree.
+    GoToOutput(PathBuf),
     Quit,
 }
 
@@ -157,6 +160,7 @@ pub struct VersoWindow {
     pub(crate) progress: Progress,
     pub(crate) comments: Comments,
     pub(crate) by_purpose: ByPurpose,
+    pub(crate) runs: Runs,
     /// How changes were last shown: as a list or a tree.
     pub(crate) changes_panel: Files,
     sidebar: bool,
@@ -218,6 +222,7 @@ impl VersoWindow {
             progress: Progress::default(),
             comments: Comments::open(comments.as_deref(), &root),
             by_purpose: ByPurpose::open(purposes.as_deref(), &root),
+            runs: Runs::default(),
             servers,
             repository: Arc::new(repository),
             snapshot: None,
@@ -254,6 +259,11 @@ impl VersoWindow {
             wanted: None,
         };
         cx.observe_self(Self::update_menus).detach();
+        cx.on_app_quit(|this, _| {
+            this.stop_all_runs();
+            async {}
+        })
+        .detach();
         settings::observe(cx, window, |this, _, cx| this.use_settings(cx));
         cx.observe_window_appearance(window, |this, _, cx| {
             settings::apply(cx);
@@ -279,6 +289,9 @@ impl VersoWindow {
             self.menu_state.clear();
             self.map_open = false;
             self.focus_code();
+            if let Some(file) = self.file().cloned() {
+                self.prepare_language(&file);
+            }
             cx.notify();
         }
     }
@@ -654,7 +667,12 @@ impl VersoWindow {
             },
             Command::OpenSettingsFile => settings::path(cx).is_some(),
             Command::SortChanges | Command::ProposePurposes => !self.changes().is_empty(),
+            Command::RunAgain => self.last_task().is_some(),
+            Command::RunHere => self.reads_code() && self.can_run_here(),
+            Command::StopRun => self.can_stop_run(),
+            Command::ToggleOutput | Command::SendOutput => self.has_output(),
             Command::OpenFolder
+            | Command::ChooseTask
             | Command::OpenSettings
             | Command::Quit
             | Command::SearchCommands
@@ -695,6 +713,7 @@ impl VersoWindow {
             Command::ChangesAsTree => self.changes_panel == Files::Tree,
             Command::ChangesByPurpose => self.changes_panel == Files::Purpose,
             Command::ShowBranches => self.map_open,
+            Command::ToggleOutput => self.shows_output(),
             Command::OldCodeBelow => self.code().mode() == Mode::Below,
             Command::OldCodeInPlace => self.code().mode() == Mode::InPlace,
             Command::OldCodeUnfolded => self.code().mode() == Mode::Unfolded,
@@ -715,6 +734,8 @@ impl VersoWindow {
                 | Command::Save
                 | Command::SaveAll
                 | Command::StopAgent
+                | Command::StopRun
+                | Command::ChooseTask
                 | Command::OpenSettingsFile
                 | Command::ShowBranches
                 | Command::Commit
@@ -796,6 +817,12 @@ impl VersoWindow {
             Command::CopyFullPath => self.copy_path(true, cx),
             Command::SearchCommands => self.open_palette(Kind::Commands, window, cx),
             Command::GoToFile => self.open_palette(Kind::Files, window, cx),
+            Command::ChooseTask => self.open_palette(Kind::Tasks, window, cx),
+            Command::RunAgain => self.run_again(window, cx),
+            Command::RunHere => self.run_here(window, cx),
+            Command::StopRun => self.stop_run(cx),
+            Command::ToggleOutput => self.show_output(!self.shows_output(), cx),
+            Command::SendOutput => self.send_output(window, cx),
             Command::GoToSymbol => self.open_palette(Kind::Symbols, window, cx),
             Command::SearchFiles
             | Command::GoToDefinition
@@ -1010,6 +1037,7 @@ impl VersoWindow {
                 Group::Selection,
                 Group::View,
                 Group::Git,
+                Group::Run,
                 Group::Agent,
                 Group::Go,
             ]
@@ -1050,6 +1078,7 @@ impl VersoWindow {
             languages,
             root: self.repository.root().to_owned(),
             repository: self.repository.clone(),
+            last_task: self.last_task().cloned(),
             chat: self.agent().read(cx).chat().map(String::from),
             open_chats: self
                 .chats
@@ -1071,6 +1100,7 @@ impl VersoWindow {
             match event {
                 PaletteEvent::Run(command) => this.run(*command, window, cx),
                 PaletteEvent::Open(path) => this.open_path(path, cx),
+                PaletteEvent::Task(task) => this.run_task(task.clone(), window, cx),
                 PaletteEvent::Go(hit) => this.go_to(Some(hit.clone()), cx),
                 PaletteEvent::Chat(chat) => this.open_chat(chat.clone(), window, cx),
                 PaletteEvent::Commit(commit) => {
@@ -1673,13 +1703,17 @@ impl VersoWindow {
                 format!("{branch}, compared with {base}")
             }))
             .child(div().flex_1())
-            .children(crate::builds::status(cx).map(|(session, what)| {
+            .children(self.run_status(cx))
+            .children(crate::builds::status(cx).map(|(step, what)| {
                 div()
                     .id("queue")
                     .cursor_pointer()
                     .child(what)
                     .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(WindowEvent::GoToAgent(session));
+                        cx.emit(match step.session {
+                            verso_agent::READER => WindowEvent::GoToOutput(step.root.clone()),
+                            session => WindowEvent::GoToAgent(session),
+                        });
                     }))
             }))
             .children(self.elsewhere.clone().map(|(path, chat, what)| {
@@ -1770,7 +1804,8 @@ impl Render for VersoWindow {
                                     .flex_col()
                                     .bg(rgb(theme::EDITOR))
                                     .child(self.tab_strip(cx))
-                                    .child(self.main_pane(window, cx)),
+                                    .child(self.main_pane(window, cx))
+                                    .children(self.output_panel(window, cx)),
                             ),
                         )
                     })

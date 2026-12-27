@@ -65,6 +65,7 @@ impl VersoWindow {
         self.show_code();
         self.focus_code();
         cx.notify();
+        self.prepare_language(&file);
         let open = |tab: &FileTab| tab.file.is_same(&file);
         if let Some(index) = self.tabs.iter().position(open) {
             self.current = index;

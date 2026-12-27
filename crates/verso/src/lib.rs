@@ -3,6 +3,7 @@
 mod agent;
 mod branches;
 mod builds;
+mod by_name;
 mod by_purpose;
 mod chats;
 mod choices;
@@ -29,6 +30,7 @@ mod purpose;
 mod rendered;
 mod review;
 mod reviewed;
+mod runs;
 mod search;
 mod settings;
 mod settings_page;

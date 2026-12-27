@@ -18,6 +18,7 @@ verso-html = { path = "crates/verso-html" }
 verso-lang = { path = "crates/verso-lang" }
 verso-model = { path = "crates/verso-model" }
 verso-review = { path = "crates/verso-review" }
+verso-run = { path = "crates/verso-run" }
 verso-syntax = { path = "crates/verso-syntax" }
 verso-worktree = { path = "crates/verso-worktree" }
 tempfile = "3"

@@ -6,6 +6,7 @@ use crate::document::{Change, Derived, Document};
 use crate::html_view::is_html;
 use crate::rendered::{Page, is_markdown};
 use crate::reviewed::Reviewed;
+use crate::runs::run_mark;
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
     Mode, VersoWindow, command_button, command_icon, count, ellipsis, icon, icon_segment, list_row,
@@ -1134,6 +1135,10 @@ fn code_row(
             let line = &document.side(side).lines[line];
             let content = line.visible(&columns.visible);
             let unfolded = side == Side::Before && block.is_some();
+            let mut runs = document.runnables.iter();
+            let runs =
+                runs.find(|r| side == Side::After && document.editable && r.line + 1 == number);
+            let runs = runs.map(|runnable| run_mark(&runnable.what, cx));
             base.when(unfolded && block != Some(current), |row| {
                 row.bg(rgb(theme::OLD_CODE))
             })
@@ -1154,7 +1159,9 @@ fn code_row(
                             .text_color(rgb(theme::LINE_NUMBER))
                             .child(number.to_string()),
                     )
-                    .child(bar(kind).h_full().mr(ui(12.))),
+                    .child(bar(kind).h_full().mr(ui(12.)))
+                    .relative()
+                    .children(runs),
             )
             .child(
                 div()

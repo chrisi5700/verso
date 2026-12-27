@@ -1,5 +1,6 @@
 //! The search panel: text in every file, and places found by a language server.
 
+use crate::by_name::{Meant, Use};
 use crate::command::Command;
 use crate::language::{Languages, Question};
 use crate::project::ChangedFile;
@@ -39,7 +40,7 @@ pub(crate) struct Hit {
     pub path: RepoPath,
     pub outside: bool,
     pub bytes: Range<usize>,
-    line: usize,
+    pub line: usize,
     text: SharedString,
     mark: Range<usize>,
 }
@@ -72,6 +73,8 @@ pub(crate) struct Search {
     rows: Rc<Vec<ResultRow>>,
     hits: usize,
     note: SharedString,
+    /// Whether a language server is still being asked.
+    waiting: bool,
     cancel: Cancel,
     task: Task<()>,
     _events: Subscription,
@@ -91,6 +94,19 @@ pub(crate) fn on_thread<T: Send + 'static>(
 
 /// Finds a pattern in files below `root`, in the order of `paths`.
 fn search(root: &Path, paths: &[RepoPath], pattern: &Regex, cancel: &Cancel) -> Vec<Hit> {
+    each_file(root, paths, cancel, |path, text| {
+        let found = pattern.find_iter(text).map(|found| found.range());
+        hits_in(path, false, text, found)
+    })
+}
+
+/// Finds something in the text of every file, up to [`MAX_HITS`] times.
+pub(crate) fn each_file<T: Send>(
+    root: &Path,
+    paths: &[RepoPath],
+    cancel: &Cancel,
+    find: impl Fn(&RepoPath, &str) -> Vec<T> + Sync,
+) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let next = AtomicUsize::new(0);
     let total = AtomicUsize::new(0);
@@ -112,7 +128,7 @@ fn search(root: &Path, paths: &[RepoPath], pattern: &Regex, cancel: &Cancel) -> 
             let bytes = bytes.filter(|bytes| !bytes.iter().take(8000).any(|&b| b == 0));
             // The same replacement as when the file is opened.
             let text = bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-            let hits = text.map(|text| hits_in(path, false, &text, pattern.find_iter(&text)));
+            let hits = text.map(|text| find(path, &text));
             let hits = hits.unwrap_or_default();
             if !hits.is_empty() {
                 total.fetch_add(hits.len(), Ordering::Relaxed);
@@ -130,18 +146,18 @@ fn search(root: &Path, paths: &[RepoPath], pattern: &Regex, cancel: &Cancel) -> 
     hits.take(MAX_HITS).collect()
 }
 
-fn hits_in<'a>(
+pub(crate) fn hits_in(
     path: &RepoPath,
     outside: bool,
     text: &str,
-    matches: impl Iterator<Item = regex::Match<'a>>,
+    matches: impl Iterator<Item = Range<usize>>,
 ) -> Vec<Hit> {
     let mut hits = Vec::new();
     let (mut line, mut counted) = (0, 0);
     for found in matches.take(MAX_HITS) {
-        line += text[counted..found.start()].matches('\n').count();
-        counted = found.start();
-        hits.push(hit(path, outside, text, found.range(), line));
+        line += text[counted..found.start].matches('\n').count();
+        counted = found.start;
+        hits.push(hit(path, outside, text, found, line));
     }
     hits
 }
@@ -182,6 +198,7 @@ impl VersoWindow {
                 rows: Rc::default(),
                 hits: 0,
                 note: "".into(),
+                waiting: false,
                 cancel: Cancel::new(),
                 task: Task::ready(()),
                 _events: events,
@@ -218,6 +235,7 @@ impl VersoWindow {
         let mut pattern = RegexBuilder::new(&escaped);
         let pattern = pattern.case_insensitive(!search.match_case).build();
         search.cancel.cancel();
+        search.waiting = false;
         search.title = None;
         let Some(pattern) = pattern.ok().filter(|_| !query.is_empty()) else {
             search.task = Task::ready(());
@@ -261,10 +279,10 @@ impl VersoWindow {
         let Some((path, text, at)) = self.symbol_at_caret() else {
             return;
         };
-        let word = {
-            let buffer = verso_edit::Buffer::new(text.clone());
-            text[buffer.word_at(at)].to_owned()
-        };
+        let range = verso_edit::Buffer::new(text.clone()).word_at(at);
+        let word = text[range.clone()].to_owned();
+        // Right after a type's name, rust-analyzer lists only where it is made.
+        let at = range.start;
         let title: SharedString = match question {
             Question::Definition => format!("Definition of {word}"),
             Question::References => format!("References to {word}"),
@@ -281,21 +299,62 @@ impl VersoWindow {
         let quiet = question == Question::Definition;
         if !quiet {
             search.title = Some(title.clone());
-            search.show(Vec::new(), "Asking the language server".into());
+            search.show(Vec::new(), "".into());
         }
         let languages = self.languages.clone();
         let root = self.repository.root().to_owned();
+        // Names answer at once what a server can only say once it is loaded.
+        let files = self.snapshot.as_ref().map(|s| s.full_tree.clone());
+        let files = files.filter(|_| question != Question::Callers && !languages.is_ready(&path));
+        let name = self.file().map(|file| Use {
+            root: root.clone(),
+            path: file.path.clone(),
+            text: text.clone(),
+            word: range,
+        });
+        let stop = cancel.clone();
+        let named = files.zip(name).map(|(files, name)| {
+            on_thread(move || match question {
+                Question::Definition => name.definition(&files, &stop),
+                _ => Meant {
+                    hits: name.references(&files, &stop),
+                    sure: false,
+                },
+            })
+        });
+        if let Some(search) = &mut self.search {
+            search.waiting = !quiet;
+        }
         let answer = on_thread(move || {
             let answer = languages.ask(question, &path, text, at, &cancel)?;
             Ok::<_, String>((places(&root, answer.found), answer.skipped.len()))
         });
         let progress = self.watch_progress(cx);
         let task = cx.spawn(async move |this, cx| {
+            let named = match named {
+                Some(named) => named.await.unwrap_or_default(),
+                None => Meant::default(),
+            };
+            // Set if the names are listed until the server answers.
+            let listed = !named.hits.is_empty();
+            if listed {
+                let sure = named.sure;
+                let shown = this.update(cx, |this, cx| {
+                    this.show_named(named, title.clone(), cx);
+                });
+                if sure || shown.is_err() {
+                    return;
+                }
+            }
+            let quiet = quiet && !listed;
             let answer = answer.await;
             drop(progress);
             // Fails only if the window has closed.
             let _ = this.update(cx, |this, cx| {
                 this.language_note = None;
+                if let Some(search) = &mut this.search {
+                    search.waiting = false;
+                }
                 let answer = answer.unwrap_or_else(|_| Err("The question was dropped.".into()));
                 match answer {
                     Ok((hits, _)) if quiet && hits.len() == 1 => {
@@ -303,6 +362,18 @@ impl VersoWindow {
                     }
                     Ok((hits, _)) if quiet && hits.is_empty() => {
                         this.language_note = Some(format!("No definition of {word} found").into());
+                    }
+                    Ok((hits, _)) if listed && hits.is_empty() => {
+                        if let Some(search) = &mut this.search {
+                            search.note =
+                                "Found by name only. The language server knows none.".into();
+                        }
+                    }
+                    Err(problem) if listed => {
+                        // What was found by name is better than nothing.
+                        if let Some(search) = &mut this.search {
+                            search.note = format!("Found by name only. {problem}").into();
+                        }
                     }
                     Err(problem) if quiet => this.language_note = Some(problem.into()),
                     answer => {
@@ -330,6 +401,42 @@ impl VersoWindow {
         });
         if let Some(search) = &mut self.search {
             search.task = task;
+        }
+    }
+
+    /// Shows what was found by name, or goes there if that must be it.
+    fn show_named(&mut self, named: Meant, title: SharedString, cx: &mut Context<Self>) {
+        self.language_note = None;
+        if named.sure {
+            if let Some(search) = &mut self.search {
+                // The server goes on loading, but nobody waits for its answer.
+                search.cancel.cancel();
+                search.waiting = false;
+            }
+            self.go_to(named.hits.into_iter().next(), cx);
+        } else {
+            if self.panel != Files::Search {
+                self.show_files(Files::Search, cx);
+            }
+            if let Some(search) = &mut self.search {
+                let note = format!("{} by name", count(named.hits.len(), "result"));
+                search.title = Some(title);
+                search.waiting = true;
+                search.show(named.hits, note.into());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Starts the language server for a file the reader looks at.
+    pub(crate) fn prepare_language(&self, file: &ChangedFile) {
+        // Tests must not start one.
+        if cfg!(test) || file.outside || file.commit.is_some() {
+            return;
+        }
+        let languages = self.languages.clone();
+        if let Some(path) = file.path.to_path() {
+            std::thread::spawn(move || languages.prepare(&path));
         }
     }
 
@@ -433,7 +540,7 @@ impl VersoWindow {
         Some((file.path.clone(), file.outside, head))
     }
 
-    fn remember_place(&mut self) {
+    pub(crate) fn remember_place(&mut self) {
         self.places_ahead.clear();
         self.places_behind.extend(self.place());
     }
@@ -493,6 +600,11 @@ impl VersoWindow {
                     .map(|title| ellipsis(title).flex_none().px_3().pb_1()),
             )
             .child(muted(search.note.clone()).px_3().pb_2().whitespace_normal())
+            .children(search.waiting.then(|| {
+                let work = self.language_note.clone();
+                let work = work.unwrap_or("Asking the language server".into());
+                muted(work).px_3().pb_2().whitespace_normal()
+            }))
             .child(list.flex_1().min_h_0());
         Some(results.into_any_element())
     }
@@ -649,7 +761,12 @@ mod tests {
         let long = format!("{}foo{}", "é".repeat(500), "x".repeat(500));
         let text = format!("a\r\n\tfoo(foo);\r\n{long}\nend foo");
         let path = RepoPath::new("a.rs");
-        let hits = hits_in(&path, false, &text, pattern.find_iter(&text));
+        let hits = hits_in(
+            &path,
+            false,
+            &text,
+            pattern.find_iter(&text).map(|found| found.range()),
+        );
         let shown: Vec<_> = hits
             .iter()
             .map(|hit| (hit.line, &hit.text[hit.mark.clone()]))
@@ -710,6 +827,58 @@ mod tests {
         view.update(cx, |view, cx| view.walk_places(false, cx));
         settle(cx);
         view.read_with(cx, |view, _| assert_eq!(here(view).0, "src/b.txt"));
+    }
+
+    #[gpui::test]
+    fn names_are_enough_without_a_language_server(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        let used = "use crate::b::Tree;\nfn f(t: Tree) { find(t) }\nfn find(t: Tree) {}\n";
+        std::fs::write(directory.path().join("src/a.rs"), used).unwrap();
+        std::fs::write(
+            directory.path().join("src/b.rs"),
+            "// A Tree.\npub struct Tree;\n",
+        )
+        .unwrap();
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        cx.executor().allow_parking();
+        let here = |view: &VersoWindow| {
+            let document = view.code().document()?;
+            let head = document.after.buffer.selection().range().start;
+            Some((view.file()?.path.to_string(), head))
+        };
+        // Puts the caret on a word of `a.rs` and asks.
+        let ask = |at: usize, command: Command, cx: &mut gpui::VisualTestContext| {
+            let word = at..at + 1;
+            let hit = hit(&RepoPath::new("src/a.rs"), false, used, word, 0);
+            view.update(cx, |view, cx| view.go_to(Some(hit), cx));
+            settle(cx);
+            view.update_in(cx, |view, window, cx| view.run(command, window, cx));
+        };
+        let wait = |done: &dyn Fn(&VersoWindow) -> bool, cx: &mut gpui::VisualTestContext| {
+            for _ in 0..400 {
+                settle(cx);
+                if view.read_with(cx, |view, _| done(view)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("nothing happened");
+        };
+        let call = used.find("find").unwrap();
+        ask(call, Command::GoToDefinition, cx);
+        let own = ("src/a.rs".to_owned(), used.rfind("find").unwrap());
+        wait(&|view| here(view) == Some(own.clone()), cx);
+        let argument = used.find("t: Tree").unwrap() + 3;
+        ask(argument, Command::GoToDefinition, cx);
+        wait(&|view| here(view) == Some(("src/b.rs".into(), 22)), cx);
+
+        ask(argument, Command::FindReferences, cx);
+        let kept = |view: &VersoWindow| {
+            let search = view.search.as_ref().unwrap();
+            search.hits == 4 && !search.waiting && search.note.contains("by name only")
+        };
+        wait(&kept, cx);
     }
 
     #[test]

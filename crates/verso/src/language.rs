@@ -1,13 +1,14 @@
-//! Language servers, started the first time something is asked of them.
+//! Language servers, started when a file is opened that they know about.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use verso_lang::{Answer, Cancel, Client, Document, Location, Servers, Symbol};
+use verso_lang::{Answer, Cancel, Client, Document, Error, Location, Servers, Symbol};
 
 /// Loading a large project takes minutes, and the reader can cancel.
 const LIMIT: Duration = Duration::from_secs(600);
+const AGAIN: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Question {
@@ -29,7 +30,7 @@ pub struct Languages {
     servers: Servers,
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// What is being waited for, to tell the reader.
-    waiting: Mutex<Option<String>>,
+    asked: Mutex<Option<String>>,
 }
 
 struct Running {
@@ -43,13 +44,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Asks again when a server gives up because files changed meanwhile, which
+/// happens all the time while agents work.
+fn patiently<T>(cancel: &Cancel, ask: impl Fn() -> verso_lang::Result<T>) -> verso_lang::Result<T> {
+    loop {
+        match ask() {
+            Err(Error::Outdated) if !cancel.is_cancelled() => std::thread::sleep(AGAIN),
+            answer => return answer,
+        }
+    }
+}
+
 impl Languages {
     pub fn new(root: PathBuf, servers: Servers) -> Self {
         Self {
             root,
             servers,
             running: Mutex::default(),
-            waiting: Mutex::default(),
+            asked: Mutex::default(),
         }
     }
 
@@ -57,10 +69,35 @@ impl Languages {
         Cancel::after(LIMIT)
     }
 
-    /// What is keeping an answer, if anything.
+    /// Starts the server for a file, so that it has loaded the project by the
+    /// time something is asked.
+    pub fn prepare(&self, path: &Path) {
+        let mut servers = self.servers.for_root(&self.root);
+        if let Some(server) = servers.find(|server| server.language_of(path).is_some()) {
+            // A problem is reported to whoever asks something.
+            let _ = self.start(&server.name);
+        }
+    }
+
+    /// Whether a question about a file would be answered soon.
+    pub fn is_ready(&self, path: &Path) -> bool {
+        // It is held while a server starts.
+        let Ok(running) = self.running.try_lock() else {
+            return false;
+        };
+        let mut servers = running.values().map(|running| &running.client);
+        servers.any(|server| server.knows(path) && server.is_ready())
+    }
+
+    /// What is keeping the answer to the last question.
     pub fn waiting(&self) -> Option<String> {
-        let name = lock(&self.waiting).clone()?;
-        let running = lock(&self.running).get(&name).cloned();
+        let name = lock(&self.asked).clone()?;
+        // This is asked on the thread that draws, which must not wait for a
+        // server to start.
+        let Ok(running) = self.running.try_lock() else {
+            return Some(format!("Starting {name}"));
+        };
+        let running = running.get(&name).cloned();
         let work = running.and_then(|running| running.client.activity().into_iter().next());
         Some(match work {
             Some(work) => match work.percentage {
@@ -71,24 +108,25 @@ impl Languages {
         })
     }
 
-    fn server(&self, name: &str, cancel: &Cancel) -> Result<Arc<Running>, String> {
+    /// Starts a server unless it is running.
+    fn start(&self, name: &str) -> Result<Arc<Running>, String> {
         let config = self.servers.named(name).ok_or("no such language server")?;
-        *lock(&self.waiting) = Some(name.to_owned());
-        let running = {
-            let mut running = lock(&self.running);
-            match running.get(name) {
-                Some(running) => running.clone(),
-                None => {
-                    let client = Client::start(config, &self.root).map_err(|e| e.to_string())?;
-                    let started = Arc::new(Running {
-                        client,
-                        open: Mutex::default(),
-                    });
-                    running.insert(name.to_owned(), started.clone());
-                    started
-                }
-            }
-        };
+        let mut running = lock(&self.running);
+        if let Some(running) = running.get(name) {
+            return Ok(running.clone());
+        }
+        let client = Client::start(config, &self.root).map_err(|e| e.to_string())?;
+        let started = Arc::new(Running {
+            client,
+            open: Mutex::default(),
+        });
+        running.insert(name.to_owned(), started.clone());
+        Ok(started)
+    }
+
+    fn server(&self, name: &str, cancel: &Cancel) -> Result<Arc<Running>, String> {
+        *lock(&self.asked) = Some(name.to_owned());
+        let running = self.start(name)?;
         let ready = running.client.wait_until_ready(cancel);
         if ready.is_err() && !cancel.is_cancelled() {
             // It has stopped. The next question starts it again.
@@ -111,8 +149,10 @@ impl Languages {
         let server = servers
             .find(|server| server.language_of(path).is_some())
             .ok_or("No language server is set up for this file in this project.")?;
-        let answer = self.server(&server.name, cancel).and_then(|running| {
+        self.server(&server.name, cancel).and_then(|running| {
             let mut open = lock(&running.open);
+            // The server reads the others from disk, where agents change them.
+            open.retain(|known, _| known == path);
             match open.get_mut(path) {
                 Some((document, known)) => {
                     if **known != *text {
@@ -132,27 +172,31 @@ impl Languages {
                 skipped: answer.skipped,
             };
             let answer = match question {
-                Question::Definition => document.definition(at, cancel).map(places),
-                Question::References => document.references(at, cancel).map(places),
-                Question::Callers => document.callers(at, cancel).map(|answer| Answer {
-                    found: answer
-                        .found
-                        .into_iter()
-                        .flat_map(|caller| {
-                            let name = caller.function.name;
-                            caller.calls.into_iter().map(move |location| Place {
-                                location,
-                                function: Some(name.clone()),
+                Question::Definition => {
+                    patiently(cancel, || document.definition(at, cancel)).map(places)
+                }
+                Question::References => {
+                    patiently(cancel, || document.references(at, cancel)).map(places)
+                }
+                Question::Callers => {
+                    patiently(cancel, || document.callers(at, cancel)).map(|answer| Answer {
+                        found: answer
+                            .found
+                            .into_iter()
+                            .flat_map(|caller| {
+                                let name = caller.function.name;
+                                caller.calls.into_iter().map(move |location| Place {
+                                    location,
+                                    function: Some(name.clone()),
+                                })
                             })
-                        })
-                        .collect(),
-                    skipped: answer.skipped,
-                }),
+                            .collect(),
+                        skipped: answer.skipped,
+                    })
+                }
             };
             answer.map_err(|error| error.to_string())
-        });
-        *lock(&self.waiting) = None;
-        answer
+        })
     }
 
     /// Finds symbols by name in every language of the project.
@@ -163,7 +207,7 @@ impl Languages {
         for server in self.servers.for_root(&self.root) {
             any = true;
             let answer = self.server(&server.name, cancel).and_then(|running| {
-                let answer = running.client.symbols(name, cancel);
+                let answer = patiently(cancel, || running.client.symbols(name, cancel));
                 answer.map_err(|error| error.to_string())
             });
             match answer {
@@ -171,7 +215,6 @@ impl Languages {
                 Err(error) => problem = Some(error),
             }
         }
-        *lock(&self.waiting) = None;
         match problem {
             _ if !any => Err("No language server is set up for this project.".into()),
             Some(problem) if found.is_empty() => Err(problem),

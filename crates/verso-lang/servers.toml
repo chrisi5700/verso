@@ -11,10 +11,18 @@ root_markers = ["Cargo.toml"]
 [server.languages]
 rust = ["rs"]
 
+[server.initialization_options]
+# This compiles the project again after every save, for problems that Verso
+# does not show.
+checkOnSave = false
+
 [server.initialization_options.cargo]
 # Use a separate target directory, so checks never hold Cargo's lock while the
 # user or an agent is building.
 targetDir = true
+# The server compiles macros and build scripts when it starts, which happens
+# without being asked for and must leave room for other work.
+extraEnv = { CARGO_BUILD_JOBS = "4" }
 
 [server.initialization_options.workspace.symbol.search]
 # The default finds only types.

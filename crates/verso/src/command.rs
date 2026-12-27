@@ -21,6 +21,7 @@ pub enum Group {
     Selection,
     View,
     Git,
+    Run,
     Agent,
     Go,
 }
@@ -125,6 +126,14 @@ commands! {
         Pull "Pull",
         Push "Push",
     }
+    Run {
+        ChooseTask "Run a program, test or command" "mod-shift-r",
+        RunAgain "Run again" "f5",
+        RunHere "Run the test or program at the cursor" "mod-f5",
+        StopRun "Stop what runs" "shift-f5",
+        ToggleOutput "Show or hide the output" "mod-j",
+        SendOutput "Send the output to the agent",
+    }
     Agent {
         WriteToAgent "Write to the agent" "mod-i",
         AddToMessage "Add this code to the message" "mod-shift-i",
@@ -197,6 +206,7 @@ impl Command {
                 | Self::CompareWithLastCommit
                 | Self::ShowNew
                 | Self::Fetch
+                | Self::StopRun
                 | Self::ChooseModel
                 | Self::OpenChat
                 | Self::GoToDefinition

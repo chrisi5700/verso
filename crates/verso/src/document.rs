@@ -13,7 +13,7 @@ use verso_core::{LineIndex, RepoPath};
 use verso_edit::{Buffer, Edited};
 use verso_git::{ChangeKind, Content, FileVersion, Repository};
 use verso_review::{Block, BlockKind, Side, compare, inline_changes, note_edit};
-use verso_syntax::{Language, Syntax};
+use verso_syntax::{Language, Runnable, Syntax};
 
 use crate::theme;
 
@@ -31,6 +31,8 @@ pub struct Document {
     pub after: Text,
     pub blocks: Vec<Block>,
     pub changes: Vec<Change>,
+    /// What can be run in the new version.
+    pub runnables: Vec<Runnable>,
     /// Whether the new version is an ordinary text file in the working tree.
     pub editable: bool,
     language: Option<Language>,
@@ -78,6 +80,7 @@ pub struct Derived {
     before_source: (Arc<String>, Arc<Syntax>),
     blocks: Vec<Block>,
     changes: Vec<Change>,
+    runnables: Vec<Runnable>,
     version: u64,
 }
 
@@ -152,6 +155,7 @@ impl Document {
             after: text(&after, file.after.as_ref()),
             blocks: Vec::new(),
             changes: Vec::new(),
+            runnables: Vec::new(),
             editable: valid && file.after.as_ref().is_some_and(is_plain_file),
             language: language(file.after.as_ref()),
             parsed: true,
@@ -206,6 +210,7 @@ impl Document {
         self.after.lines = derived.after;
         self.blocks = derived.blocks;
         self.changes = derived.changes;
+        self.runnables = derived.runnables;
         true
     }
 
@@ -246,6 +251,11 @@ impl Document {
             })
             .collect();
         self.after.lines.splice(start..start + old, lines);
+        for runnable in &mut self.runnables {
+            if runnable.line >= start + old {
+                runnable.line = runnable.line + new - old;
+            }
+        }
 
         let (index, replaced) = note_edit(&mut self.blocks, start, old, new);
         let lines = self.before.lines.len();
@@ -336,6 +346,7 @@ impl Derived {
             before_source: (before.text.clone(), before.syntax.clone()),
             blocks,
             changes,
+            runnables: after.syntax.runnables.clone(),
             version,
         })
     }

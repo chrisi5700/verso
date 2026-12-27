@@ -208,12 +208,11 @@ impl Client {
     /// after [`ServerConfig::settle_ms`] without any. Before then, answers may
     /// be incomplete.
     pub fn wait_until_ready(&self, cancel: &Cancel) -> Result<()> {
-        let settle = Duration::from_millis(self.shared.config.settle_ms);
         loop {
             if let Some(reason) = &lock(&self.shared.waiting).stopped {
                 return Err(Error::Stopped(reason.clone()));
             }
-            if lock(&self.shared.activity).is_ready(settle) {
+            if self.is_ready() {
                 return Ok(());
             }
             if cancel.is_cancelled() {
@@ -221,6 +220,17 @@ impl Client {
             }
             thread::sleep(POLL);
         }
+    }
+
+    /// Whether the server is for files like this one.
+    pub fn knows(&self, path: &Path) -> bool {
+        self.shared.config.language_of(path).is_some()
+    }
+
+    /// Whether the project appears to be loaded, without waiting.
+    pub fn is_ready(&self) -> bool {
+        let settle = Duration::from_millis(self.shared.config.settle_ms);
+        lock(&self.shared.activity).is_ready(settle)
     }
 
     /// Gives the server a document's text, which then takes precedence over

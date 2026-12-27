@@ -109,8 +109,8 @@ pub fn named(entry: &Entry) -> String {
     format!("{short} in {}", folder.to_string_lossy())
 }
 
-/// What the status bar says, and which agent it is about.
-pub fn status(cx: &App) -> Option<(u64, SharedString)> {
+/// What the status bar says, and which command it is about.
+pub fn status(cx: &App) -> Option<(Step, SharedString)> {
     let entries = queue(cx).entries();
     let first = entries.first()?;
     let waiting = entries.iter().filter(|entry| !entry.runs).count();
@@ -119,7 +119,7 @@ pub fn status(cx: &App) -> Option<(u64, SharedString)> {
         (true, waiting) => format!("Running {}, {waiting} waiting", named(first)),
         (false, _) => format!("{waiting} waiting for another Verso"),
     };
-    Some((first.step.session, text.into()))
+    Some((first.step.clone(), text.into()))
 }
 
 /// Asks the model, if it may see the command. `None` if it cannot tell.
