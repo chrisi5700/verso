@@ -57,6 +57,7 @@ impl VersoWindow {
             .child(div().w(ui(LINES_WIDTH)).child(line_count(file)))
             .child(div().w(ui(GIT_WIDTH)).text_color(rgb(colour)).child(git))
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.remember_place();
                 this.open(target.clone(), cx);
                 this.set_tab(Tab::Code, cx);
             }))

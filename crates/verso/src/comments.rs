@@ -431,6 +431,7 @@ impl VersoWindow {
         };
         self.comments.going = Some(id);
         self.comments.synced = None;
+        self.remember_place();
         self.show_code();
         cx.notify();
         let path = RepoPath::new(comment.path.clone().into_bytes());

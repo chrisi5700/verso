@@ -30,9 +30,9 @@ use futures::StreamExt;
 use futures::future::Either;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EntityId, EventEmitter,
-    FocusHandle, FontWeight, IntoElement, Menu, MenuItem, ParentElement, PathPromptOptions, Pixels,
-    PromptLevel, Render, ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window,
-    deferred, div, prelude::*, px, svg, uniform_list,
+    FocusHandle, FontWeight, IntoElement, Menu, MenuItem, MouseButton, NavigationDirection,
+    ParentElement, PathPromptOptions, Pixels, PromptLevel, Render, ScrollHandle, SharedString,
+    Stateful, Styled, Subscription, Task, Window, deferred, div, prelude::*, px, svg, uniform_list,
 };
 use gpui_base::{TextSelection, TextSelectionLayer};
 use gpui_component::GlobalState;
@@ -103,9 +103,17 @@ pub enum Mode {
     Unfolded,
 }
 
-/// A path, whether it is outside the repository, and the byte the caret was at
-/// unless the file was rendered.
-pub(crate) type Place = (RepoPath, bool, Option<usize>);
+/// Where the reader was.
+#[derive(PartialEq)]
+pub(crate) enum Place {
+    /// A path, whether it is outside the repository, and the byte the caret was
+    /// at unless the file was rendered.
+    File(RepoPath, bool, Option<usize>),
+    /// A chat, and what was visible beside it.
+    Chat(EntityId, Layout),
+    /// Another worktree, which knows itself what it showed.
+    Worktree(PathBuf),
+}
 
 /// What one worktree asks of the window that shows it.
 pub(crate) enum WindowEvent {
@@ -113,6 +121,8 @@ pub(crate) enum WindowEvent {
     Open(Repository),
     /// Show a chat in another worktree that is open already.
     Go(PathBuf, EntityId),
+    /// Go back, or else forward, to a worktree that the reader came from.
+    Walk(PathBuf, bool),
     /// Show the chat of a running agent, by its number.
     GoToAgent(u64),
     /// Show the chat that other agents know by this address.
@@ -1041,6 +1051,7 @@ impl VersoWindow {
     }
 
     fn turn_tab(&mut self, by: usize, cx: &mut Context<Self>) {
+        self.remember_place();
         self.current = (self.current + by) % self.tabs.len();
         self.tab = Tab::Code;
         self.focus_code();
@@ -1144,7 +1155,10 @@ impl VersoWindow {
             }
             match event {
                 PaletteEvent::Run(command) => this.run(*command, window, cx),
-                PaletteEvent::Open(path) => this.open_path(path, cx),
+                PaletteEvent::Open(path) => {
+                    this.remember_place();
+                    this.open_path(path, cx);
+                }
                 PaletteEvent::Task(task) => this.run_task(task.clone(), window, cx),
                 PaletteEvent::Go(hit) => this.go_to(Some(hit.clone()), cx),
                 PaletteEvent::Chat(chat) => this.open_chat(chat.clone(), window, cx),
@@ -1358,6 +1372,7 @@ impl VersoWindow {
             .children(self.is_done(file).then(check_mark))
             .child(line_count(file))
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.remember_place();
                 this.open(target.clone(), cx);
             }));
         self.file_menu(row, file.path.clone(), Some(file), cx)
@@ -1383,7 +1398,10 @@ impl VersoWindow {
                     let (this, old) = (this.clone(), old.clone());
                     let open = PopupMenuItem::new("Open").on_click(move |_, _, cx| {
                         // Fails only if the window has closed.
-                        let _ = this.update(cx, |this, cx| this.open(old.clone(), cx));
+                        let _ = this.update(cx, |this, cx| {
+                            this.remember_place();
+                            this.open(old.clone(), cx);
+                        });
                     });
                     menu.item(open)
                 }
@@ -1398,6 +1416,7 @@ impl VersoWindow {
                 .on_click(move |_, _, cx| {
                     // Fails only if the window has closed.
                     let _ = this.update(cx, |this, cx| {
+                        this.remember_place();
                         this.open_path(&target, cx);
                     });
                 });
@@ -1450,9 +1469,12 @@ impl VersoWindow {
                     .child(ellipsis(name.clone()))
                     .children(done.then(check_mark))
                     .children(change.map(line_count))
-                    .on_click(cx.listener(move |this, _, _, cx| match changed.clone() {
-                        Some(file) => this.open(file, cx),
-                        None => this.open_path(&target, cx),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remember_place();
+                        match changed.clone() {
+                            Some(file) => this.open(file, cx),
+                            None => this.open_path(&target, cx),
+                        }
                     }));
                 self.file_menu(row, path.clone(), change, cx)
             }
@@ -1586,6 +1608,9 @@ impl VersoWindow {
                     }
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.current != index {
+                        this.remember_place();
+                    }
                     this.current = index;
                     this.search_again(cx);
                     this.set_tab(Tab::Code, cx);
@@ -1815,6 +1840,14 @@ impl Render for VersoWindow {
                 this.choose_mode(choose, window, cx);
             }))
             .key_context("Window")
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| this.run(Command::Back, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| this.run(Command::Forward, window, cx)),
+            )
             .on_action(|_: &gpui_component::input::Copy, window, cx| {
                 let text = TextSelection::selected_text(window, cx);
                 if text.trim().is_empty() {

@@ -10,7 +10,7 @@ use crate::builds;
 use crate::map::{MapEvent, MapView};
 use crate::project::Base;
 use crate::settings;
-use crate::window::{VersoWindow, WindowEvent, title, warn};
+use crate::window::{Place, VersoWindow, WindowEvent, title, warn};
 use gpui::{
     App, Context, Entity, EntityId, SharedString, Subscription, SystemNotification, Task, Window,
     prelude::*,
@@ -216,6 +216,7 @@ impl Workspaces {
                 WindowEvent::Report(chat, to, text) => this.report(*chat, to, text, cx),
                 WindowEvent::GoToOutput(root) => this.go(root, What::Output, window, cx),
                 WindowEvent::Go(path, chat) => this.go(path, What::Chat(*chat), window, cx),
+                WindowEvent::Walk(root, back) => this.walk(root, *back, window, cx),
                 WindowEvent::Open(repository) => this.open_folder(repository, window, cx),
                 WindowEvent::Quit => {
                     let quit: Then = Box::new(|_, _, cx| cx.quit());
@@ -350,7 +351,37 @@ impl Workspaces {
         }
     }
 
+    /// Shows a worktree, and remembers there which one the reader came from.
     fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index != self.current {
+            let here = self.open[self.current].root.clone();
+            self.current()
+                .update(cx, |view, _| view.places_ahead.clear());
+            self.open[index].view.update(cx, |view, _| {
+                view.places_ahead.clear();
+                view.places_behind.push(Place::Worktree(here));
+            });
+        }
+        self.put_on_screen(index, window, cx);
+    }
+
+    /// Goes back, or else forward, to a worktree as the reader left it.
+    fn walk(&mut self, root: &Path, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.open.iter().position(|open| open.root == root) else {
+            // It was removed since, so what came before it is next.
+            let view = self.current().clone();
+            view.update(cx, |view, cx| view.walk_places(back, window, cx));
+            return;
+        };
+        let here = Place::Worktree(self.open[self.current].root.clone());
+        self.open[index].view.update(cx, |view, _| match back {
+            true => view.places_ahead.push(here),
+            false => view.places_behind.push(here),
+        });
+        self.put_on_screen(index, window, cx);
+    }
+
+    fn put_on_screen(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let before = self.current;
         self.current = index;
         for (place, open) in self.open.iter_mut().enumerate() {
@@ -375,6 +406,15 @@ impl Workspaces {
     /// Shows a worktree, and something in it.
     fn go(&mut self, path: &Path, what: What, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.open.iter().position(|open| open.root == path) {
+            if index == self.current
+                && let What::Chat(chat) = what
+            {
+                self.current().update(cx, |view, _| {
+                    if view.chats.current().entity_id() != chat {
+                        view.remember_chat();
+                    }
+                });
+            }
             self.show(index, window, cx);
             what.show(self.current(), window, cx);
             return;
@@ -425,7 +465,7 @@ impl Workspaces {
             this.open = vec![Self::workspace(repository, &map, window, cx)];
             this.map = map;
             this._map_events = events;
-            this.show(0, window, cx);
+            this.put_on_screen(0, window, cx);
         });
         self.before_leaving(0, replace, window, cx);
     }
@@ -612,6 +652,60 @@ mod tests {
         assert!(!left.get());
         this.read_with(cx, |this, _| assert_eq!(this.current, 1));
         assert_eq!(unsaved(&this, cx), 1);
+    }
+
+    #[gpui::test]
+    fn the_mouse_goes_back_to_where_the_reader_was(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, NavigationDirection, point, px};
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let second = first.with_file_name("second");
+        let press = |direction, cx: &mut VisualTestContext| {
+            let place = point(px(300.), px(300.));
+            let button = MouseButton::Navigate(direction);
+            cx.simulate_mouse_down(place, button, Modifiers::default());
+            cx.simulate_mouse_up(place, button, Modifiers::default());
+            settle(cx);
+            this.read_with(cx, |this, _| this.current)
+        };
+        let (back, forward) = (NavigationDirection::Back, NavigationDirection::Forward);
+        go(&this, &second, cx);
+        assert_eq!(press(back, cx), 0);
+        assert_eq!(press(back, cx), 0);
+        assert_eq!(press(forward, cx), 1);
+        assert_eq!(press(forward, cx), 1);
+
+        // A notification can also be about another chat in the same worktree.
+        let chats = |cx: &mut VisualTestContext| {
+            this.read_with(cx, |this, cx| {
+                let view = this.current().read(cx);
+                (view.chats.current_index(), view.layout)
+            })
+        };
+        let view = this.read_with(cx, |this, _| this.current().clone());
+        let old = view.read_with(cx, |view, _| view.chats.pane(0).entity_id());
+        view.update_in(cx, |view, window, cx| {
+            view.agent()
+                .clone()
+                .update(cx, |pane, cx| pane.send_text("First".into(), cx));
+            view.run(crate::Command::NewConversation, window, cx);
+            view.set_layout(crate::window::Layout::Code, cx);
+        });
+        settle(cx);
+        let before = chats(cx);
+        this.update_in(cx, |this, window, cx| {
+            this.answer(&tag(old), window, cx);
+        });
+        settle(cx);
+        assert_eq!(chats(cx), (0, crate::window::Layout::Both));
+        assert_eq!(press(back, cx), 1);
+        assert_eq!(chats(cx), before);
+        assert_eq!(press(back, cx), 0);
+
+        // One that is gone is passed over.
+        this.update_in(cx, |this, window, cx| this.forget(&second, window, cx));
+        assert_eq!(press(forward, cx), 0);
     }
 
     #[gpui::test]

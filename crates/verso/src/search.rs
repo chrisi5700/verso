@@ -6,7 +6,8 @@ use crate::language::{Languages, Question};
 use crate::project::ChangedFile;
 use crate::theme::{self, rgb, ui};
 use crate::window::{
-    Files, Place, VersoWindow, count, ellipsis, file_icon, list_row, muted, segment, segments,
+    Files, Layout, Place, Tab, VersoWindow, WindowEvent, count, ellipsis, file_icon, list_row,
+    muted, segment, segments,
 };
 use futures::channel::oneshot;
 use gpui::{
@@ -534,10 +535,11 @@ impl VersoWindow {
     fn place(&self) -> Option<Place> {
         // The files of a commit are gone once another one is shown.
         let file = self.file().filter(|file| file.commit.is_none())?;
-        let document = self.code().document()?;
-        let head = document.after.buffer.selection().head;
-        let head = (!self.code().is_rendered()).then_some(head);
-        Some((file.path.clone(), file.outside, head))
+        // It may still be loading.
+        let document = self.code().document();
+        let document = document.filter(|_| !self.code().is_rendered());
+        let head = document.map(|document| document.after.buffer.selection().head);
+        Some(Place::File(file.path.clone(), file.outside, head))
     }
 
     pub(crate) fn remember_place(&mut self) {
@@ -545,19 +547,70 @@ impl VersoWindow {
         self.places_behind.extend(self.place());
     }
 
-    pub(crate) fn walk_places(&mut self, back: bool, cx: &mut Context<Self>) {
-        let here = self.place();
-        let (from, to) = if back {
-            (&mut self.places_behind, &mut self.places_ahead)
-        } else {
-            (&mut self.places_ahead, &mut self.places_behind)
-        };
-        if let Some((path, outside, at)) = from.pop() {
-            to.extend(here);
-            match at {
-                Some(at) => self.open_at(path, outside, at..at, cx),
-                None => self.show_file(path, outside, cx),
+    /// Remembers the chat on screen before another one is shown.
+    pub(crate) fn remember_chat(&mut self) {
+        let chat = self.chats.current().entity_id();
+        self.places_ahead.clear();
+        self.places_behind.push(Place::Chat(chat, self.layout));
+    }
+
+    pub(crate) fn walk_places(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        loop {
+            let place = match back {
+                true => self.places_behind.pop(),
+                false => self.places_ahead.pop(),
+            };
+            let Some(place) = place else {
+                return;
+            };
+            let here = match &place {
+                Place::File(path, outside, _) => {
+                    let snapshot = self.snapshot.as_ref();
+                    let exists = *outside || snapshot.is_some_and(|s| s.file(path).is_some());
+                    let here = self.place();
+                    let seen =
+                        self.tab == Tab::Code && self.layout != Layout::Agent && !self.map_open;
+                    if !exists || seen && here.as_ref() == Some(&place) {
+                        continue;
+                    }
+                    here
+                }
+                Place::Chat(chat, _) => {
+                    if self.chats.index_of(*chat).is_none() {
+                        // It was closed since.
+                        continue;
+                    }
+                    let shown = self.chats.current().entity_id();
+                    Some(Place::Chat(shown, self.layout))
+                }
+                // The other worktree remembers this one.
+                Place::Worktree(_) => None,
+            };
+            match back {
+                true => self.places_ahead.extend(here),
+                false => self.places_behind.extend(here),
             }
+            match place {
+                Place::File(path, outside, at) => {
+                    self.show_file(path, outside, cx);
+                    // A tab that is still open may be scrolled away from there.
+                    let now = self.place();
+                    let moved = !matches!(now, Some(Place::File(_, _, now)) if now == at);
+                    if let Some(at) = at.filter(|_| moved)
+                        && let Some(tab) = self.tabs.get_mut(self.current)
+                    {
+                        tab.go_to(at..at);
+                    }
+                }
+                Place::Chat(chat, layout) => {
+                    if let Some(index) = self.chats.index_of(chat) {
+                        self.show_chat(index, window, cx);
+                        self.set_layout(layout, cx);
+                    }
+                }
+                Place::Worktree(root) => cx.emit(WindowEvent::Walk(root, back)),
+            }
+            return;
         }
     }
 
@@ -669,8 +722,8 @@ impl VersoWindow {
             Command::GoToDefinition => self.ask_language(Question::Definition, window, cx),
             Command::FindReferences => self.ask_language(Question::References, window, cx),
             Command::FindCallers => self.ask_language(Question::Callers, window, cx),
-            Command::Back => self.walk_places(true, cx),
-            Command::Forward => self.walk_places(false, cx),
+            Command::Back => self.walk_places(true, window, cx),
+            Command::Forward => self.walk_places(false, window, cx),
             _ => {}
         }
     }
@@ -821,12 +874,51 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(here(view), ("src/b.txt".into(), 8..14))
         });
-        view.update(cx, |view, cx| view.walk_places(true, cx));
+        view.update_in(cx, |view, window, cx| view.walk_places(true, window, cx));
         settle(cx);
         view.read_with(cx, |view, _| assert_eq!(here(view), ("a.txt".into(), 0..0)));
-        view.update(cx, |view, cx| view.walk_places(false, cx));
+        view.update_in(cx, |view, window, cx| view.walk_places(false, window, cx));
         settle(cx);
         view.read_with(cx, |view, _| assert_eq!(here(view).0, "src/b.txt"));
+    }
+
+    #[gpui::test]
+    fn files_opened_by_hand_are_places_too(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["b.txt", "c.txt"] {
+            std::fs::write(directory.path().join(name), "text\n").unwrap();
+        }
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        let file = |cx: &mut gpui::VisualTestContext| {
+            settle(cx);
+            view.read_with(cx, |view, _| view.file().unwrap().path.to_string())
+        };
+        let walk = |back, cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |view, window, cx| view.walk_places(back, window, cx));
+            file(cx)
+        };
+        for name in ["b", "c"] {
+            cx.simulate_keystrokes("ctrl-p");
+            cx.simulate_input(name);
+            cx.simulate_keystrokes("enter");
+            assert_eq!(file(cx), format!("{name}.txt"));
+        }
+        // Opening what is shown already is no step.
+        view.update(cx, |view, _| view.remember_place());
+        assert_eq!(walk(true, cx), "b.txt");
+        assert_eq!(walk(true, cx), "a.txt");
+        assert_eq!(walk(false, cx), "b.txt");
+        cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(file(cx), "c.txt");
+        assert_eq!(walk(true, cx), "b.txt");
+
+        // One that is gone is passed over.
+        std::fs::remove_file(directory.path().join("c.txt")).unwrap();
+        crate::code::tests::git(directory.path(), &["commit", "-qam", "gone"]);
+        cx.executor().advance_clock(crate::window::REFRESH);
+        settle(cx);
+        assert_eq!(walk(false, cx), "b.txt");
+        assert_eq!(walk(true, cx), "a.txt");
     }
 
     #[gpui::test]

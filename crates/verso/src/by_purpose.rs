@@ -280,6 +280,7 @@ impl VersoWindow {
         // From the commit on screen, if there is one.
         let file = self.changes().iter().find(|file| file.path == change.path);
         if let Some(file) = file.cloned() {
+            self.remember_place();
             self.open_file_at(file, start..start, cx);
         }
     }

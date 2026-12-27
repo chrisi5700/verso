@@ -121,6 +121,7 @@ impl VersoWindow {
         let after = files[here + 1..].iter().chain(&files[..here]);
         let next = after.into_iter().find(|file| !self.is_done(file)).cloned();
         if let Some(next) = next {
+            self.remember_place();
             self.open(next, cx);
         }
     }
