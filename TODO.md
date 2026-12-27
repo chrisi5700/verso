@@ -115,7 +115,8 @@ Everything below hangs off this, so it comes first.
 - [ ] Codex: look at its hook for the build queue on Windows. Only Linux was
       tried.
 - [ ] Before Verso is given to others: the terms of Anthropic and OpenAI for
-      signing in, and permission for their logos.
+      signing in, and permission for their logos. The one of Codex is shown
+      without its white background, which OpenAI's rules may not allow.
 
 ## 7. Models over the network
 
