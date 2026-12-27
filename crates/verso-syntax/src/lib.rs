@@ -1,9 +1,13 @@
 //! Function ranges and token colours, derived from syntax alone.
 //!
 //! This layer works on old revisions, malformed code and files no language
-//! server has indexed. Supporting another language means adding a grammar and
-//! an entry in [`Language::for_path`].
+//! server has indexed. Rust and C++ are read by hand here, which also finds their
+//! functions. The others are only coloured: supporting another one means adding
+//! its grammar in `queries`.
 
+mod queries;
+
+pub use queries::Grammar;
 use std::ops::Range;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
@@ -19,6 +23,10 @@ pub enum Token {
     Number,
     /// The name of a function or macro, where it is defined or called.
     Function,
+    /// A line that a patch adds.
+    Added,
+    /// A line that a patch removes.
+    Removed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,19 +60,44 @@ impl Syntax {
 pub enum Language {
     Cpp,
     Rust,
+    Other(Grammar),
 }
 
 impl Language {
     /// The grammar for a file, or `None` if it should be shown as plain text.
     pub fn for_path(path: &Path) -> Option<Self> {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        match extension.as_str() {
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        match extension.unwrap_or("").to_ascii_lowercase().as_str() {
             "rs" => Some(Self::Rust),
             // C is close enough to C++ for colours and function ranges.
             "c" | "cc" | "cpp" | "cppm" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp"
             | "ixx" => Some(Self::Cpp),
-            _ => None,
+            _ => Grammar::for_path(path).map(Self::Other),
         }
+    }
+
+    /// The language that a code block or another file calls by this name.
+    fn named(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        let extension = match name.as_str() {
+            "markdown_inline" => return Some(Self::Other(Grammar::MarkdownInline)),
+            "rust" => "rs",
+            "c++" => "cpp",
+            "bash" | "shell" | "console" | "shellsession" => "sh",
+            "c#" | "csharp" => "cs",
+            "docker" => "dockerfile",
+            "golang" => "go",
+            "javascript" | "node" => "js",
+            "kotlin" => "kt",
+            "make" | "makefile" => "mk",
+            "powershell" | "pwsh" => "ps1",
+            "protobuf" => "proto",
+            "python" | "python3" => "py",
+            "ruby" => "rb",
+            "typescript" => "ts",
+            name => name,
+        };
+        Self::for_path(Path::new(&format!("a.{extension}")))
     }
 
     /// Parses `text`. Errors in the source leave gaps rather than failing.
@@ -72,6 +105,7 @@ impl Language {
         let grammar = match self {
             Self::Cpp => tree_sitter_cpp::LANGUAGE,
             Self::Rust => tree_sitter_rust::LANGUAGE,
+            Self::Other(grammar) => return grammar.parse(text),
         };
         let mut parser = Parser::new();
         parser
@@ -120,6 +154,7 @@ impl Language {
         let (function, name) = match self {
             Self::Rust => ("function_item", node.child_by_field_name("name")),
             Self::Cpp => ("function_definition", cpp_name(node)),
+            Self::Other(_) => return None,
         };
         if node.kind() != function {
             return None;

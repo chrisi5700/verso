@@ -11,11 +11,32 @@ workspace = true
 [dependencies]
 gpui = "0.3"
 gpui-base = "1.1"
+# The languages of code in chats. Kotlin and Protocol Buffers are left out: it has
+# other versions of their grammars than verso-syntax, with the same symbols.
 gpui-component = { version = "1.1", features = [
     "tree-sitter-bash",
+    "tree-sitter-cmake",
     "tree-sitter-cpp",
+    "tree-sitter-csharp",
+    "tree-sitter-css",
+    "tree-sitter-diff",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-lua",
+    "tree-sitter-make",
+    "tree-sitter-php",
     "tree-sitter-python",
+    "tree-sitter-ruby",
     "tree-sitter-rust",
+    "tree-sitter-sql",
+    "tree-sitter-swift",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+    "tree-sitter-zig",
 ] }
 gpui-kit-assets = "1.1"
 nucleo-matcher = "0.3"

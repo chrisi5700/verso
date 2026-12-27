@@ -1854,15 +1854,21 @@ pub(crate) fn fold_icon(open: bool) -> gpui::Svg {
 }
 
 pub(crate) fn file_icon(name: &str) -> gpui::Svg {
-    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let extension = match name {
+        "CMakeLists.txt" | "Makefile" | "Dockerfile" | "Containerfile" => "cmake",
+        _ => name.rsplit_once('.').map_or("", |(_, extension)| extension),
+    };
     let (name, color) = match extension.to_ascii_lowercase().as_str() {
         "rs" | "c" | "cc" | "cpp" | "cxx" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java"
-        | "cs" | "swift" | "kt" | "lua" | "rb" | "zig" => ("file-code", theme::ACCENT),
+        | "cs" | "swift" | "kt" | "kts" | "lua" | "rb" | "zig" | "php" | "sql" | "proto"
+        | "mjs" | "cjs" => ("file-code", theme::ACCENT),
         "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp" => ("file-code", theme::KEYWORD),
-        "html" | "css" | "scss" | "xml" | "vue" => ("file-code", theme::REMOVED),
-        "json" | "toml" | "yaml" | "yml" | "ini" | "cmake" => ("file-braces", theme::LITERAL),
+        "html" | "htm" | "css" | "scss" | "xml" | "vue" | "svelte" => ("file-code", theme::REMOVED),
+        "json" | "toml" | "yaml" | "yml" | "ini" | "cmake" | "mk" => {
+            ("file-braces", theme::LITERAL)
+        }
         "md" | "txt" | "rst" => ("file-text", theme::TYPE),
-        "sh" | "bat" | "ps1" | "zsh" | "fish" => ("file-terminal", theme::ADDED),
+        "sh" | "bash" | "bat" | "ps1" | "zsh" | "fish" => ("file-terminal", theme::ADDED),
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" => ("file-image", theme::ADDED),
         "lock" => ("file-lock", theme::LINE_NUMBER),
         _ if name.starts_with('.') => ("file-cog", theme::LINE_NUMBER),

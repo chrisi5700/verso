@@ -159,6 +159,8 @@ pub fn token(token: Token) -> Rgba {
         Token::Comment => COMMENT,
         Token::Number => NUMBER,
         Token::Function => FUNCTION,
+        Token::Added => ADDED,
+        Token::Removed => REMOVED,
     })
 }
 
@@ -247,6 +249,8 @@ pub fn apply(look: &Look, cx: &mut App) {
             "comment_doc": style(COMMENT),
             "number": style(NUMBER),
             "function": style(FUNCTION),
+            "tag": style(KEYWORD),
+            "attribute": style(TYPE),
         });
         if let Ok(syntax) = serde_json::from_value(syntax) {
             let mut highlight = (*theme.highlight_theme).clone();

@@ -51,6 +51,8 @@ Everything below hangs off this, so it comes first.
 - [x] Save, and mark files that have unsaved edits.
 - [x] Handle a file that changes on disk while it has unsaved edits.
 - [x] Update highlighting and change marks while typing.
+- [x] Highlight most languages, also inside each other, such as scripts in pages.
+- [ ] Function ranges for languages other than Rust and C++.
 - [x] Find and replace in the file.
 - [x] Several files open in tabs.
 
