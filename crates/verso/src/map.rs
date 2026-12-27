@@ -825,7 +825,7 @@ impl MapView {
             .suffix(muted("days"));
         let days = div()
             .id("days")
-            .w(ui(96.))
+            .w(ui(124.))
             .flex_none()
             .child(days)
             .tooltip(|window, cx| {
