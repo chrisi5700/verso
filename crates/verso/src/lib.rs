@@ -39,6 +39,7 @@ mod settings;
 mod settings_page;
 mod status;
 mod tabs;
+mod terminal;
 mod theme;
 mod tree;
 mod watch;
@@ -137,4 +138,5 @@ pub fn init(settings: Option<PathBuf>, cx: &mut App) {
     palette::bind_keys(cx);
     choices::bind_keys(cx);
     edit::bind_keys(cx);
+    terminal::bind_keys(cx);
 }

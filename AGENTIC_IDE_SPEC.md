@@ -245,7 +245,8 @@ As a developer, I want what I build, run, test and type to share one place, wher
 - The output panel becomes a terminal. Programs, tests and builds from the Run menu or the gutter run in it, and so does a shell for any other command. Each has a tab, and each worktree keeps its own.
 - Programs can read what is typed, and behave as in any other terminal: colours, progress bars, full-screen programs, resizing and Ctrl+C. The same holds on Linux and Windows.
 - Keep what the output panel does today: links from output to code, counted test results, the first problem, running again, stopping, and sending the output to the agent. Agents get plain text without control characters.
-- The shell is the one of the system and can be changed in settings. It starts in the folder of the worktree.
+- The shell is the one of the system and can be changed in the settings file, with `command` and `arguments` under `[shell]`. It starts in the folder of the worktree.
+- While the terminal has the focus, Ctrl or Alt with a letter goes to the program, except for the shortcuts that hide the terminal and search in it. A program that uses the whole screen also gets the search shortcut and the function keys. Copy and paste with Ctrl+Shift+C and Ctrl+Shift+V.
 - What Verso starts goes through the build queue as before (US12). What is typed into a shell does not take part in it.
 - Selecting, copying, pasting and searching work as in code. Long output drops its oldest lines and never slows down the window.
 - A shell or program that still runs is named before closing its tab or Verso ends it.

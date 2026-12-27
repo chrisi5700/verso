@@ -12,7 +12,7 @@ mod process;
 mod visual_studio;
 
 pub use output::{Place, place};
-pub use process::{Control, run};
+pub use process::run;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -105,6 +105,8 @@ pub enum Kind {
     Build,
     /// Typed by the reader.
     Custom,
+    /// Takes one command after the other.
+    Shell,
 }
 
 /// Something to run, which can take several steps.
@@ -168,6 +170,37 @@ impl Task {
             mode: String::new(),
             kind: Kind::Custom,
             steps: vec![Step::new(shell, [flag, command], folder, heavy)],
+            spot: None,
+            system: None,
+        }
+    }
+}
+
+/// The shell to start if the settings name none.
+fn default_shell() -> String {
+    if cfg!(windows) {
+        return "powershell.exe".into();
+    }
+    let shell = std::env::var("SHELL").ok();
+    let shell = shell.filter(|shell| !shell.is_empty());
+    shell.unwrap_or_else(|| "/bin/sh".into())
+}
+
+impl Task {
+    /// A shell to type commands into. An empty program stands for the one of
+    /// this system.
+    pub fn shell(program: &str, arguments: &[String], folder: &Path) -> Self {
+        let program = match program.is_empty() {
+            true => default_shell(),
+            false => program.to_owned(),
+        };
+        let name = Path::new(&program).file_stem();
+        Self {
+            name: name.map_or("Shell".into(), |name| name.to_string_lossy().into()),
+            detail: String::new(),
+            mode: String::new(),
+            kind: Kind::Shell,
+            steps: vec![Step::new(&program, arguments, folder, false)],
             spot: None,
             system: None,
         }

@@ -705,9 +705,11 @@ impl VersoWindow {
             Command::RunAgain => self.last_task().is_some(),
             Command::RunHere => self.reads_code() && self.can_run_here(),
             Command::StopRun => self.can_stop_run(),
-            Command::ToggleOutput | Command::SendOutput => self.has_output(),
+            Command::SendOutput => self.has_output(),
             Command::OpenFolder
             | Command::ChooseTask
+            | Command::NewTerminal
+            | Command::ToggleOutput
             | Command::OpenSettings
             | Command::Quit
             | Command::SearchCommands
@@ -858,7 +860,8 @@ impl VersoWindow {
             Command::RunAgain => self.run_again(window, cx),
             Command::RunHere => self.run_here(window, cx),
             Command::StopRun => self.stop_run(cx),
-            Command::ToggleOutput => self.show_output(!self.shows_output(), cx),
+            Command::NewTerminal => self.new_shell(window, cx),
+            Command::ToggleOutput => self.toggle_terminal(window, cx),
             Command::SendOutput => self.send_output(window, cx),
             Command::GoToSymbol => self.open_palette(Kind::Symbols, window, cx),
             Command::SearchFiles
@@ -1895,7 +1898,7 @@ impl Render for VersoWindow {
                                     }))
                                     .child(self.tab_strip(cx))
                                     .child(self.main_pane(window, cx))
-                                    .children(self.output_panel(window, cx)),
+                                    .children(self.output_panel(cx)),
                             ),
                         )
                     })

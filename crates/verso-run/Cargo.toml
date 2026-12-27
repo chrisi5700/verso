@@ -13,9 +13,7 @@ regex = "1"
 serde_json = "1"
 toml = "1"
 verso-core.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+verso-terminal.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

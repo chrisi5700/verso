@@ -1,0 +1,241 @@
+//! A terminal. Programs run in it one after the other, and it knows what they
+//! show, but not how that is drawn.
+
+mod colors;
+mod keys;
+mod lines;
+mod program;
+mod screen;
+
+pub use colors::Palette;
+pub use keys::{Button, Held, Mouse, What};
+pub use screen::{Cursor, Row, Shape, Span, Spot, Step, Style, View};
+
+use alacritty_terminal::event::Event;
+use program::Program;
+use screen::Screen;
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// How much a terminal shows at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub columns: u16,
+    pub rows: u16,
+}
+
+/// Can be used from any thread. All clones are the same terminal.
+#[derive(Clone)]
+pub struct Terminal {
+    screen: Arc<Mutex<Screen>>,
+    program: Arc<Mutex<Program>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Terminal {
+    /// For programs that end by themselves or are asked to.
+    pub fn new(palette: Palette) -> Self {
+        Self::with(palette, false)
+    }
+
+    /// For a shell, which only ends when its terminal is gone.
+    pub fn for_shell(palette: Palette) -> Self {
+        Self::with(palette, true)
+    }
+
+    fn with(palette: Palette, shell: bool) -> Self {
+        // Until it is drawn.
+        let size = Size {
+            columns: 120,
+            rows: 30,
+        };
+        Self {
+            screen: Arc::new(Mutex::new(Screen::new(palette, size))),
+            program: Arc::new(Mutex::new(Program::new(size, shell))),
+        }
+    }
+
+    /// Runs a program to its end. Returns whether it succeeded, and does not
+    /// start it once the terminal was stopped. `heard` is called with every
+    /// bit of output, and gets the lines that were completed by it.
+    pub fn run(
+        &self,
+        command: &Command,
+        heard: &mut dyn FnMut(Vec<String>),
+    ) -> Result<bool, String> {
+        program::run(self, command, heard)
+    }
+
+    /// Writes a line of its own, in one of the 16 basic colours.
+    pub fn say(&self, text: &str, color: Option<u8>) {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        let text = match color {
+            Some(color) => format!("\x1b[38;5;{color}m{text}\x1b[0m\r\n"),
+            None => format!("{text}\r\n"),
+        };
+        lock(&self.screen).read(text.as_bytes());
+    }
+
+    /// Shows output, and answers what the program asks the terminal.
+    fn read(&self, bytes: &[u8]) {
+        let events = lock(&self.screen).read(bytes);
+        self.answer(events);
+    }
+
+    fn answer(&self, events: Vec<Event>) {
+        for event in events {
+            match event {
+                Event::PtyWrite(text) => self.write(text),
+                Event::ColorRequest(index, answer) => {
+                    let color = lock(&self.screen).color(index);
+                    self.write(answer(color));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Asks the program to end, and ends it if it does not. Nothing starts
+    /// after this.
+    pub fn stop(&self) {
+        program::stop(&self.program);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        lock(&self.program).is_stopped()
+    }
+
+    /// Whether a program reads what is typed.
+    pub fn is_running(&self) -> bool {
+        lock(&self.program).is_running()
+    }
+
+    /// Whether the shell runs something. Where that is unknown, it might.
+    pub fn is_busy(&self) -> bool {
+        lock(&self.program).is_busy()
+    }
+
+    pub fn resize(&self, size: Size) {
+        let size = Size {
+            columns: size.columns.max(2),
+            rows: size.rows.max(1),
+        };
+        if lock(&self.screen).resize(size) {
+            lock(&self.program).resize(size);
+        }
+    }
+
+    /// Sends something to the program. It is lost if none runs.
+    fn write(&self, bytes: impl Into<Vec<u8>>) {
+        lock(&self.program).write(bytes.into());
+    }
+
+    /// Types text, and shows the end of the output.
+    pub fn type_text(&self, text: &str) {
+        lock(&self.screen).show_end();
+        self.write(text);
+    }
+
+    /// Presses a key that is not text. Returns whether it means anything.
+    pub fn press_key(&self, key: &str, text: Option<&str>, held: Held) -> bool {
+        let mode = lock(&self.screen).mode();
+        let Some(bytes) = keys::encode(key, text, held, mode) else {
+            return false;
+        };
+        lock(&self.screen).show_end();
+        self.write(bytes);
+        true
+    }
+
+    pub fn paste(&self, text: &str) {
+        let mode = lock(&self.screen).mode();
+        lock(&self.screen).show_end();
+        self.write(keys::paste(text, mode));
+    }
+
+    /// Tells the program whether the terminal has the focus, if it asked.
+    pub fn set_focused(&self, on: bool) {
+        if let Some(bytes) = keys::focus(on, lock(&self.screen).mode()) {
+            self.write(bytes);
+        }
+    }
+
+    /// Passes on what the mouse does. Returns whether the program wants it.
+    pub fn use_mouse(&self, mouse: Mouse) -> bool {
+        let mode = lock(&self.screen).mode();
+        if !keys::wants_mouse(mode) {
+            return false;
+        }
+        if let Some(bytes) = keys::mouse(mouse, mode) {
+            self.write(bytes);
+        }
+        true
+    }
+
+    /// Turns the wheel by a number of lines, up if it is positive.
+    pub fn scroll(&self, lines: i32, row: usize, column: usize, held: Held) {
+        let mode = lock(&self.screen).mode();
+        match keys::wheel(lines, row, column, held, mode) {
+            Some(bytes) => self.write(bytes),
+            None => lock(&self.screen).scroll(lines),
+        }
+    }
+
+    /// Shows the output from so many lines before its end on.
+    pub fn scroll_to(&self, offset: usize) {
+        lock(&self.screen).scroll_to(offset);
+    }
+
+    /// Shows the first line with this text. Returns whether there is one.
+    pub fn scroll_to_line(&self, text: &str) -> bool {
+        lock(&self.screen).scroll_to_line(text)
+    }
+
+    pub fn set_palette(&self, palette: Palette) {
+        lock(&self.screen).palette = palette;
+    }
+
+    pub fn view(&self) -> View {
+        lock(&self.screen).view()
+    }
+
+    /// What the program calls the window.
+    pub fn title(&self) -> Option<String> {
+        lock(&self.screen).title.clone()
+    }
+
+    /// Everything that is still known, in lines as they were written.
+    pub fn text(&self) -> Vec<String> {
+        lock(&self.screen).text()
+    }
+
+    /// Starts to select, by words after two clicks and by lines after three.
+    pub fn select(&self, spot: Spot, clicks: usize) {
+        lock(&self.screen).select(spot, clicks);
+    }
+
+    pub fn extend_selection(&self, spot: Spot) {
+        lock(&self.screen).extend_selection(spot);
+    }
+
+    pub fn select_all(&self) {
+        lock(&self.screen).select_all();
+    }
+
+    pub fn deselect(&self) {
+        lock(&self.screen).deselect();
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        lock(&self.screen).selected_text()
+    }
+
+    /// Selects a match. Returns its number, starting at one, and how many
+    /// there are.
+    pub fn find(&self, query: &str, match_case: bool, step: Step) -> Option<(usize, usize)> {
+        lock(&self.screen).find(query, match_case, step)
+    }
+}

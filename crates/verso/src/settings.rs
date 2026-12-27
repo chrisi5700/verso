@@ -96,6 +96,8 @@ pub struct Settings {
     pub servers: String,
     pub claude: Program,
     pub codex: Program,
+    /// For new terminals. Without a command it is the one of the system.
+    pub shell: Program,
     /// The models for text and for quick choices, as OpenRouter names them.
     pub write_model: String,
     pub decide_model: String,
@@ -121,6 +123,7 @@ impl Default for Settings {
             servers: String::new(),
             claude: Program::called("claude"),
             codex: Program::called("codex"),
+            shell: Program::called(""),
             write_model: OpenRouter::WRITES.into(),
             decide_model: OpenRouter::DECIDES.into(),
             send_code: SendCode::From(Vec::new()),
@@ -236,10 +239,11 @@ impl Settings {
                     }
                 }
                 // The first one there was is Claude Code.
-                "agent" | "codex" => {
+                "agent" | "codex" | "shell" => {
                     let (program, last) = match key {
                         "agent" => (&mut settings.claude, last.claude),
-                        _ => (&mut settings.codex, last.codex),
+                        "codex" => (&mut settings.codex, last.codex),
+                        _ => (&mut settings.shell, last.shell),
                     };
                     let table = key;
                     for (key, item) in reader.table(key, item) {

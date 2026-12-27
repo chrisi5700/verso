@@ -3,7 +3,8 @@
 
 use crate::settings::{self, Settings};
 use gpui::{
-    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem, Unbind,
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, NoAction,
+    OperatingSystem, Unbind,
 };
 use gpui_component::kbd::Kbd;
 use std::sync::LazyLock;
@@ -140,7 +141,8 @@ commands! {
         RunAgain "Run again" "f5",
         RunHere "Run the test or program at the cursor" "mod-f5",
         StopRun "Stop what runs" "shift-f5",
-        ToggleOutput "Show or hide the output" "mod-j",
+        NewTerminal "New terminal" "mod-shift-t",
+        ToggleOutput "Show or hide the terminal" "mod-j",
         SendOutput "Send the output to the agent",
     }
     Agent {
@@ -218,6 +220,7 @@ impl Command {
                 | Self::ShowNew
                 | Self::Fetch
                 | Self::StopRun
+                | Self::NewTerminal
                 | Self::ChooseModel
                 | Self::OpenChat
                 | Self::GoToDefinition
@@ -281,6 +284,40 @@ pub fn expand(keys: &str) -> String {
     keys.replace("mod-", modifier)
 }
 
+/// Where a shortcut leaves its key to the program in a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Yields {
+    Never,
+    /// Only to one that uses the whole screen, such as an editor.
+    FullScreen,
+    Always,
+}
+
+/// Shells and editors use most keys with Ctrl or Alt. Those with two of the
+/// modifier keys are left to Verso.
+fn yields(command: Command, keys: &str) -> Yields {
+    let first = keys.split_whitespace().next().unwrap_or_default();
+    let Ok(key) = Keystroke::parse_with_os(first, current_os()) else {
+        return Yields::Never;
+    };
+    let held = key.modifiers;
+    // The way out of the terminal.
+    if command == Command::ToggleOutput || held.platform {
+        return Yields::Never;
+    }
+    let name = key.key.as_str();
+    let letter = matches!(name.as_bytes(), [b'a'..=b'z' | b'[' | b']' | b'\\' | b'/']);
+    match (held.control, held.alt, held.shift) {
+        (true, false, false) | (false, true, false) if letter => match command {
+            Command::Find => Yields::FullScreen,
+            _ => Yields::Always,
+        },
+        // Such as F5.
+        (false, false, _) => Yields::FullScreen,
+        _ => Yields::Never,
+    }
+}
+
 /// The shortcuts put in force last time.
 struct Bound(Vec<(String, Option<&'static str>)>);
 
@@ -302,15 +339,34 @@ pub fn bind(settings: &Settings, cx: &mut App) {
     };
     let mut bindings: Vec<_> = earlier.iter().filter_map(unbind).collect();
     let mut bound = Vec::new();
+    // After the others, as the last one counts.
+    let mut in_terminal = Vec::new();
     for &command in Command::ALL {
         let Some(keys) = settings.shortcut(command) else {
             continue;
         };
         if let Some(binding) = load(&keys, command.context(), Box::new(Run(command))) {
             bindings.push(binding);
-            bound.push((keys, command.context()));
+            bound.push((keys.clone(), command.context()));
+        }
+        if command.context().is_some() {
+            continue;
+        }
+        let yields = yields(command, &keys);
+        for (context, yields) in [
+            ("Terminal", yields == Yields::Always),
+            ("FullScreen", yields != Yields::Never),
+        ] {
+            // Said either way, as another command may have had the key.
+            let action: Box<dyn Action> = match yields {
+                true => Box::new(NoAction {}),
+                false => Box::new(Run(command)),
+            };
+            in_terminal.extend(load(&keys, Some(context), action));
+            bound.push((keys.clone(), Some(context)));
         }
     }
+    bindings.append(&mut in_terminal);
     cx.bind_keys(bindings);
     cx.set_global(Bound(bound));
 }
@@ -319,6 +375,18 @@ pub fn bind(settings: &Settings, cx: &mut App) {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn a_terminal_gets_the_keys_that_shells_use() {
+        let of = |command: Command| yields(command, &expand(command.default_keys().unwrap()));
+        assert_eq!(of(Command::ToggleOutput), Yields::Never);
+        assert_eq!(of(Command::NewTerminal), Yields::Never);
+        assert_eq!(of(Command::RunAgain), Yields::FullScreen);
+        if !cfg!(target_os = "macos") {
+            assert_eq!(of(Command::OpenChat), Yields::Always);
+            assert_eq!(of(Command::Find), Yields::FullScreen);
+        }
+    }
 
     #[test]
     fn names_and_default_shortcuts_are_unique() {

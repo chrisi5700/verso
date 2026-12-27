@@ -109,7 +109,7 @@ impl Workspaces {
             let Some(this) = this.upgrade() else {
                 return true;
             };
-            let free = |open: &Workspace| open.view.read(cx).is_occupied(cx).is_none();
+            let free = |open: &Workspace| open.view.read(cx).can_leave(cx);
             if this.read(cx).open.iter().all(free) {
                 this.read(cx).save(cx);
                 return true;
@@ -484,7 +484,7 @@ impl Workspaces {
         }
     }
 
-    /// Asks about unsaved edits and working agents, one worktree after the
+    /// Asks about unsaved edits, working agents and what runs, one worktree after the
     /// other, and goes on unless the reader wants to stay.
     fn before_leaving(
         &mut self,
@@ -493,7 +493,7 @@ impl Workspaces {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let occupied = |index: &usize| self.open[*index].view.read(cx).is_occupied(cx).is_some();
+        let occupied = |index: &usize| !self.open[*index].view.read(cx).can_leave(cx);
         let Some(index) = (from..self.open.len()).find(occupied) else {
             then(self, window, cx);
             return;

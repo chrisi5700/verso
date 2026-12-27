@@ -479,7 +479,7 @@ impl Palette {
                     TaskKind::Program => "play",
                     TaskKind::Tests => "flask-conical",
                     TaskKind::Build => "hammer",
-                    TaskKind::Custom => "square-terminal",
+                    TaskKind::Custom | TaskKind::Shell => "square-terminal",
                 };
                 let detail = match task.kind {
                     TaskKind::Custom => "run this command".into(),

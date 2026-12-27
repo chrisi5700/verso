@@ -1,0 +1,20 @@
+[package]
+name = "verso-terminal"
+description = "A terminal: programs run in it, and what they show"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
+portable-pty = "0.9"
+regex = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(not(unix))'.dependencies]
+verso-core.workspace = true

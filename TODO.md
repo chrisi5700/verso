@@ -156,8 +156,12 @@ OpenRouter. Everything must also work without a model.
 - [ ] Check that on a real Windows.
 - [ ] Python, and others as they are needed.
 - [ ] Arguments and environment variables for programs.
-- [ ] A real terminal for builds, programs, their input and any command
-      (US18). Comes before the debugger.
+- [x] A real terminal for builds, programs, their input and any command
+      (US18), in `crates/verso-terminal`. New ones start with the + beside the
+      tabs.
+- [ ] Try the terminal on a real Windows: input, output, closing tabs, and
+      whether an idle shell can be told from a busy one. For now closing always
+      asks there.
 - [ ] A debugger through the debug adapter protocol (US19): breakpoints,
       stepping, variables and the call stack, with its state in the gutter.
       - [ ] The file that Cargo and CMake built for a program or test, as

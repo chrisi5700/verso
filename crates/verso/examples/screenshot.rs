@@ -67,6 +67,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let image = cx.capture_screenshot(window.into())?;
         image.save(output.join(format!("{name}.png")))?;
     }
+    window.update(&mut cx, |view, window, cx| {
+        view.run(Command::LayoutCode, window, cx);
+        view.run(Command::NewTerminal, window, cx);
+    })?;
+    // The first drawing gives it its size, and the shell needs a moment.
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+    let image = cx.capture_screenshot(window.into())?;
+    image.save(output.join("15-terminal.png"))?;
     cx.update_window(window.into(), |_, window, cx| {
         let detail = format!("This deletes the folder {}.", "/a/long/path".repeat(8));
         let answers = ["Remove", "Cancel"];

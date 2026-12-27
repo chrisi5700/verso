@@ -396,8 +396,13 @@ impl VersoWindow {
         }
     }
 
-    /// Deals with unsaved edits and a working agent, and then goes on unless
-    /// the reader wants to stay.
+    /// Whether nothing at all would be lost by leaving.
+    pub(crate) fn can_leave(&self, cx: &App) -> bool {
+        self.is_occupied(cx).is_none() && self.running().is_empty()
+    }
+
+    /// Deals with unsaved edits, a working agent and programs that run, and
+    /// then goes on unless the reader wants to stay.
     pub(crate) fn before_leaving(
         &mut self,
         window: &mut Window,
@@ -406,17 +411,31 @@ impl VersoWindow {
     ) {
         let unsaved = self.unsaved();
         self.after_saving(unsaved, window, cx, |this, window, cx| {
-            if !this.chats.are_working(cx) {
-                then(this, window, cx);
-                return;
-            }
-            let answer = window.prompt(
-                PromptLevel::Warning,
-                "Stop the agent?",
-                Some("It is still working. You can go on with the conversation later."),
-                &["Stop it", "Cancel"],
-                cx,
-            );
+            let running = this.running();
+            let (title, detail) = match (this.chats.are_working(cx), &running[..]) {
+                (false, []) => {
+                    then(this, window, cx);
+                    return;
+                }
+                (true, []) => (
+                    "Stop the agent?",
+                    "It is still working. You can go on with the conversation later.".to_owned(),
+                ),
+                (false, names) => (
+                    "Stop what runs in the terminal?",
+                    format!("Still running: {}.", names.join(", ")),
+                ),
+                (true, names) => (
+                    "Stop the agent and the terminal?",
+                    format!(
+                        "The agent is still working. You can go on with the conversation later. \
+                         Also running: {}.",
+                        names.join(", ")
+                    ),
+                ),
+            };
+            let answers = ["Stop", "Cancel"];
+            let answer = window.prompt(PromptLevel::Warning, title, Some(&detail), &answers, cx);
             cx.spawn_in(window, async move |this, cx| {
                 if answer.await == Ok(0) {
                     // Fails only if the window has closed.

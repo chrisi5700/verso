@@ -686,8 +686,8 @@ mod tests {
         let mut run = |task: &Task| {
             let mut steps = task.steps.iter();
             steps.all(|step| {
-                let control = crate::Control::default();
-                let ran = crate::run(step, &control, &mut |line| output.push(line));
+                let terminal = verso_terminal::Terminal::new(Default::default());
+                let ran = crate::run(step, &terminal, &mut |lines| output.extend(lines));
                 ran.unwrap_or(false)
             })
         };
@@ -717,9 +717,9 @@ mod tests {
     fn run(task: &Task) -> (bool, Vec<String>) {
         let mut output = Vec::new();
         let mut steps = task.steps.iter();
-        let control = crate::Control::default();
-        let passed =
-            steps.all(|step| crate::run(step, &control, &mut |line| output.push(line)) == Ok(true));
+        let terminal = verso_terminal::Terminal::new(Default::default());
+        let passed = steps
+            .all(|step| crate::run(step, &terminal, &mut |lines| output.extend(lines)) == Ok(true));
         (passed, output)
     }
 
