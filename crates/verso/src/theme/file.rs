@@ -13,10 +13,16 @@ pub type Palette = [u32; COLORS.len()];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
-    /// The name of its file, without the ending.
+    /// For one from a file, that of the file without the ending.
     pub name: String,
     pub dark: bool,
     pub colors: Palette,
+}
+
+impl Theme {
+    pub fn colour(&self, colour: Color) -> u32 {
+        self.colors[colour.0]
+    }
 }
 
 /// How many files may include each other.
@@ -78,7 +84,7 @@ fn parse(name: &str, parts: &[Value]) -> Option<Theme> {
         if says_light { light } else { dark }
     };
     let editor = listed("editor.background").map_or(default(EDITOR), |(color, _)| color);
-    let dark = luminance(editor) < 0.18;
+    let dark = is_dark(editor);
     let get = |keys: &[&str]| {
         let (color, alpha) = keys.iter().find_map(|key| listed(key))?;
         Some(mix(editor, color, alpha))
@@ -120,83 +126,139 @@ fn parse(name: &str, parts: &[Value]) -> Option<Theme> {
         color.map_or(text, |(color, alpha)| mix(editor, color, alpha))
     };
 
-    let mut colors = COLORS.map(|(_, dark, light)| if says_light { light } else { dark });
-    for (color, value) in [
-        (EDITOR, editor),
-        (TEXT, text),
-        (
-            PANEL,
-            get(&["sideBar.background"]).unwrap_or(mix(editor, text, 0.04)),
+    let basis = Basis {
+        editor,
+        panel: get(&["sideBar.background"]).unwrap_or(mix(editor, text, 0.04)),
+        text,
+        link,
+        accent,
+        added,
+        removed,
+        partial: sign(
+            &["editorWarning.foreground", "terminal.ansiYellow"],
+            default(PARTIAL),
         ),
-        (CHROME, mix(editor, text, 0.09)),
-        (OLD_CODE, mix(editor, removed, 0.06)),
-        (OLD_HEADING, mix(editor, removed, 0.14)),
-        (OLD_TEXT, mix(text, removed, 0.35)),
-        (
-            BORDER,
-            mix(editor, 0x000000, if dark { 0.25 } else { 0.12 }),
-        ),
-        (ROW_LINE, mix(editor, text, 0.12)),
-        (CONTROL_LINE, mix(editor, text, 0.24)),
-        (
-            MUTED,
-            readable(mix(text, editor, 0.3), editor, FOR_TEXT, text),
-        ),
-        (
-            LINE_NUMBER,
-            readable(mix(text, editor, 0.45), editor, FOR_TEXT, text),
-        ),
-        (LINK, link),
-        (SELECTED, mix(editor, accent, 0.3)),
-        (HOVERED, mix(editor, text, 0.13)),
-        (PRESSED, mix(mix(editor, text, 0.16), accent, 0.2)),
-        (CURRENT_CHANGE, mix(editor, accent, 0.1)),
-        (CHANGED_TEXT, mix(editor, accent, 0.35)),
-        (CHANGED_OLD_TEXT, mix(editor, removed, 0.35)),
-        (ADDED, added),
-        (REMOVED, removed),
-        (
-            PARTIAL,
-            sign(
-                &["editorWarning.foreground", "terminal.ansiYellow"],
-                default(PARTIAL),
-            ),
-        ),
-        (ACCENT, accent),
-        (CONFLICT, conflict),
-        (CONFLICT_BACK, mix(editor, conflict, 0.2)),
-        (UNCOMMITTED, mix(editor, removed, 0.4)),
-        (
-            BAR_ADDED,
-            get(&["editorGutter.addedBackground"]).unwrap_or(added),
-        ),
-        (
-            BAR_REMOVED,
-            get(&["editorGutter.deletedBackground"]).unwrap_or(removed),
-        ),
-        (
-            KEYWORD,
+        conflict,
+        code: [
             token(&["keyword.control", "keyword", "storage.type", "storage"]),
-        ),
-        (
-            TYPE,
             token(&["entity.name.type", "support.type", "support.class"]),
-        ),
-        (LITERAL, token(&["string.quoted"])),
-        (COMMENT, token(&["comment.line"])),
-        (NUMBER, token(&["constant.numeric"])),
-        (
-            FUNCTION,
+            token(&["string.quoted"]),
+            token(&["comment.line"]),
+            token(&["constant.numeric"]),
             token(&["entity.name.function", "support.function"]),
-        ),
+        ],
+    };
+    let mut theme = basis.theme(name);
+    for (color, key) in [
+        (BAR_ADDED, "editorGutter.addedBackground"),
+        (BAR_REMOVED, "editorGutter.deletedBackground"),
     ] {
-        colors[color.0] = value;
+        if let Some(value) = get(&[key]) {
+            theme.colors[color.0] = value;
+        }
     }
-    Some(Theme {
-        name: name.to_owned(),
-        dark,
-        colors,
-    })
+    Some(theme)
+}
+
+/// The colours that give a theme its character. The others are mixed from them.
+pub(super) struct Basis {
+    pub editor: u32,
+    pub panel: u32,
+    pub text: u32,
+    pub link: u32,
+    pub accent: u32,
+    pub added: u32,
+    pub removed: u32,
+    pub partial: u32,
+    pub conflict: u32,
+    /// Keywords, types, strings, comments, numbers and functions.
+    pub code: [u32; 6],
+}
+
+/// Has everything but code stand out enough from the background.
+pub(super) fn readable_basis(basis: Basis) -> Basis {
+    let Basis { editor, text, .. } = basis;
+    let far = if is_dark(editor) { 0xffffff } else { 0x000000 };
+    let text = readable(text, editor, FOR_TEXT, far);
+    let sign = |color| readable(color, editor, FOR_SIGNS, text);
+    Basis {
+        text,
+        link: readable(basis.link, editor, FOR_TEXT, text),
+        accent: sign(basis.accent),
+        added: sign(basis.added),
+        removed: sign(basis.removed),
+        partial: sign(basis.partial),
+        conflict: sign(basis.conflict),
+        ..basis
+    }
+}
+
+fn is_dark(editor: u32) -> bool {
+    luminance(editor) < 0.18
+}
+
+impl Basis {
+    pub fn theme(self, name: &str) -> Theme {
+        let Self {
+            editor,
+            panel,
+            text,
+            link,
+            accent,
+            added,
+            removed,
+            partial,
+            conflict,
+            code: [keyword, kind, literal, comment, number, function],
+        } = self;
+        let dark = is_dark(editor);
+        let quiet = |part| readable(mix(text, editor, part), editor, FOR_TEXT, text);
+        let edge = mix(editor, 0x000000, if dark { 0.25 } else { 0.12 });
+        let mut colors = COLORS.map(|(_, own, light)| if dark { own } else { light });
+        for (color, value) in [
+            (EDITOR, editor),
+            (TEXT, text),
+            (PANEL, panel),
+            (CHROME, mix(editor, text, 0.09)),
+            (OLD_CODE, mix(editor, removed, 0.06)),
+            (OLD_HEADING, mix(editor, removed, 0.14)),
+            (OLD_TEXT, mix(text, removed, 0.35)),
+            (BORDER, edge),
+            (ROW_LINE, mix(editor, text, 0.12)),
+            (CONTROL_LINE, mix(editor, text, 0.24)),
+            (MUTED, quiet(0.3)),
+            (LINE_NUMBER, quiet(0.45)),
+            (LINK, link),
+            (SELECTED, mix(editor, accent, 0.3)),
+            (HOVERED, mix(editor, text, 0.13)),
+            (PRESSED, mix(mix(editor, text, 0.16), accent, 0.2)),
+            (CURRENT_CHANGE, mix(editor, accent, 0.1)),
+            (CHANGED_TEXT, mix(editor, accent, 0.35)),
+            (CHANGED_OLD_TEXT, mix(editor, removed, 0.35)),
+            (ADDED, added),
+            (REMOVED, removed),
+            (PARTIAL, partial),
+            (ACCENT, accent),
+            (CONFLICT, conflict),
+            (CONFLICT_BACK, mix(editor, conflict, 0.2)),
+            (UNCOMMITTED, mix(editor, removed, 0.4)),
+            (BAR_ADDED, added),
+            (BAR_REMOVED, removed),
+            (KEYWORD, keyword),
+            (TYPE, kind),
+            (LITERAL, literal),
+            (COMMENT, comment),
+            (NUMBER, number),
+            (FUNCTION, function),
+        ] {
+            colors[color.0] = value;
+        }
+        Theme {
+            name: name.to_owned(),
+            dark,
+            colors,
+        }
+    }
 }
 
 /// The colour for a kind of code. The most exact rule wins, and of several the

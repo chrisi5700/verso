@@ -1,6 +1,7 @@
 //! Colours, fonts and sizes. They come from the settings and are read while
 //! drawing and by background threads, so they are kept outside the app state.
 
+pub mod built_in;
 pub mod file;
 
 use file::Palette;
@@ -168,7 +169,7 @@ pub fn token(token: Token) -> Rgba {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub dark: bool,
-    /// The colours of a theme from a file.
+    /// The colours of a theme other than Verso's own.
     pub theme: Option<Palette>,
     /// Colours that replace those of the theme, by position in [`COLORS`].
     pub colors: Vec<(usize, u32)>,

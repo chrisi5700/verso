@@ -35,6 +35,7 @@ Everything below hangs off this, so it comes first.
 - [x] Font family and size, for code and for the interface.
 - [x] Themes. Dark, light and system, and any colour can be
       replaced in the file.
+- [x] Well-known themes built in, such as Gruvbox and Catppuccin.
 - [x] Themes made for Visual Studio Code, from `themes` beside the settings.
 - [ ] Themes made for Zed, and Base16 ones.
 - [x] Where old code appears: below, in place or unfolded. Replaces the

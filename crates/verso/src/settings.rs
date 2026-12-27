@@ -20,8 +20,8 @@ pub enum ThemeChoice {
     Dark,
     Light,
     System,
-    /// A file in the folder of themes, by its name.
-    File(String),
+    /// One that is built in or from a file, by its name.
+    Named(String),
 }
 
 /// The projects whose code may be sent to models. The agent is not meant.
@@ -357,17 +357,16 @@ impl Reader {
         if let Some((_, theme)) = THEMES.into_iter().find(|(known, _)| *known == text) {
             return theme;
         }
-        if themes.iter().any(|theme| theme.name == text) {
-            return ThemeChoice::File(text.to_owned());
+        if theme_named(themes, text).is_some() {
+            return ThemeChoice::Named(text.to_owned());
         }
-        let own = THEMES.iter().map(|(name, _)| *name);
-        let names: Vec<_> = own.chain(themes.iter().map(|t| &*t.name)).collect();
-        self.problem(name, &format!("should be one of {}", names.join(", ")));
+        self.problem(
+            name,
+            "should be dark, light, system or a theme listed on this page",
+        );
         // The file it was in may be gone.
         match last {
-            ThemeChoice::File(last) if !themes.iter().any(|theme| theme.name == last) => {
-                ThemeChoice::Dark
-            }
+            ThemeChoice::Named(last) if theme_named(themes, &last).is_none() => ThemeChoice::Dark,
             last => last,
         }
     }
@@ -468,6 +467,12 @@ pub fn problems(cx: &App) -> &[String] {
 
 pub fn path(cx: &App) -> Option<PathBuf> {
     cx.global::<Store>().path.clone()
+}
+
+/// Finds a theme among those `from_files` or, failing that, the built-in ones.
+fn theme_named<'a>(from_files: &'a [Theme], name: &str) -> Option<&'a Theme> {
+    let mut all = from_files.iter().chain(theme::built_in::all());
+    all.find(|theme| theme.name == name)
 }
 
 /// The themes that are not built in.
@@ -615,11 +620,11 @@ fn use_document(cx: &mut App) {
 pub fn apply(cx: &mut App) {
     let settings = get(cx).clone();
     let theme = match &settings.theme {
-        ThemeChoice::File(name) => themes(cx).iter().find(|theme| theme.name == *name),
+        ThemeChoice::Named(name) => theme_named(themes(cx), name),
         _ => None,
     };
     let dark = match settings.theme {
-        ThemeChoice::File(_) => theme.is_none_or(|theme| theme.dark),
+        ThemeChoice::Named(_) => theme.is_none_or(|theme| theme.dark),
         ThemeChoice::Dark => true,
         ThemeChoice::Light => false,
         ThemeChoice::System => matches!(
@@ -748,9 +753,21 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             init(Some(path.clone()), cx);
-            assert_eq!(get(cx).theme, ThemeChoice::File("Night".into()));
+            assert_eq!(get(cx).theme, ThemeChoice::Named("Night".into()));
             assert_eq!(theme::rgb(theme::EDITOR), gpui::rgb(0x010203));
             assert!(matches!(problems(cx), [one] if one.contains("broken.json")));
+
+            // Built-in ones need no file, and one may take the place of theirs.
+            set(None, "theme", Some("Gruvbox Dark".into()), cx);
+            assert_eq!(theme::rgb(theme::EDITOR), gpui::rgb(0x282828));
+            let own = folder.join("Gruvbox Dark.json");
+            std::fs::write(&own, theme).unwrap();
+            reload(cx);
+            assert_eq!(theme::rgb(theme::EDITOR), gpui::rgb(0x010203));
+            std::fs::remove_file(own).unwrap();
+            reload(cx);
+            assert_eq!(theme::rgb(theme::EDITOR), gpui::rgb(0x282828));
+            set(None, "theme", Some("Night".into()), cx);
 
             // It goes away while it is in use.
             std::fs::remove_file(folder.join("Night.json")).unwrap();

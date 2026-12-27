@@ -17,6 +17,8 @@ pub struct SettingsPage {
     /// The command whose next shortcut is being listened for.
     recording: Option<(Command, Subscription)>,
     fonts: Vec<String>,
+    /// Whether all built-in themes are listed, or only the one in use.
+    all_themes: bool,
     pub(crate) models: Entity<ModelSettings>,
     _inputs: [Subscription; 2],
 }
@@ -48,6 +50,7 @@ impl SettingsPage {
             recording: None,
             models: cx.new(|cx| ModelSettings::new(root, window, cx)),
             fonts: cx.text_system().all_font_names(),
+            all_themes: false,
             _inputs: [ui_events, code_events],
         }
     }
@@ -90,27 +93,52 @@ impl SettingsPage {
         segments().children(buttons).into_any_element()
     }
 
-    /// The built-in themes and those from files, and where files belong.
+    /// The themes, drawn in their own colours, and where files belong.
     fn themes(&self, current: &ThemeChoice, cx: &mut Context<Self>) -> AnyElement {
-        let button = |label: String, name: String, on: bool| {
-            segment(label, on).on_click(move |_, _, cx| {
+        let choose = |name: String| {
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
                 settings::set(None, "theme", Some(name.clone().into()), cx);
-            })
+            }
         };
         let own = THEMES.iter().map(|(name, theme)| {
             let mut label = (*name).to_owned();
             label[..1].make_ascii_uppercase();
-            button(label, (*name).to_owned(), theme == current)
+            segment(label, theme == current).on_click(choose((*name).to_owned()))
         });
-        let files = settings::themes(cx).iter().map(|theme| {
-            let on = matches!(current, ThemeChoice::File(name) if *name == theme.name);
-            let button = button(theme.name.clone(), theme.name.clone(), on);
-            button
-                .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(theme::CONTROL_LINE))
+        let files = settings::themes(cx);
+        let built_in = theme::built_in::all().iter();
+        // A file takes the place of a built-in theme of the same name.
+        let built_in = built_in.filter(|own| files.iter().all(|theme| theme.name != own.name));
+        let is_current = |theme: &theme::file::Theme| matches!(current, ThemeChoice::Named(name) if *name == theme.name);
+        let built_in = built_in.filter(|theme| self.all_themes || is_current(theme));
+        let (dark, light): (Vec<_>, Vec<_>) = built_in.partition(|theme| theme.dark);
+        let groups = [
+            ("From files", files.iter().collect()),
+            ("Dark", dark),
+            ("Light", light),
+        ];
+        let groups = groups.into_iter().filter(|(_, themes)| !themes.is_empty());
+        let groups = groups.map(|(title, themes)| {
+            let cards = themes.into_iter().map(|theme| {
+                theme_card(theme, is_current(theme)).on_click(choose(theme.name.clone()))
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(muted(title).text_size(ui(12.)))
+                .child(div().flex().flex_wrap().gap_2().children(cards))
         });
-        let files: Vec<_> = files.collect();
+        let groups: Vec<_> = groups.collect();
+        let label = if self.all_themes {
+            "Fewer themes"
+        } else {
+            "More themes"
+        };
+        let more = segment(label, self.all_themes).on_click(cx.listener(|page, _, _, cx| {
+            page.all_themes = !page.all_themes;
+            cx.notify();
+        }));
         let folder = settings::themes_folder(cx).map(|folder| {
             let note = "Visual Studio Code themes (.json) are read from";
             muted(format!("{note} {}", folder.display())).text_size(ui(12.))
@@ -121,15 +149,15 @@ impl SettingsPage {
             .py_2()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .gap_2()
                     .child(segments().children(own))
-                    .children(files),
+                    .child(segments().child(more)),
             )
+            .children(groups)
             .children(folder)
             .into_any_element()
     }
@@ -285,6 +313,44 @@ impl Render for SettingsPage {
             .child(heading("Shortcuts"))
             .children(shortcuts)
     }
+}
+
+/// The name of a theme on its background, with some of its colours.
+fn theme_card(theme: &theme::file::Theme, on: bool) -> gpui::Stateful<gpui::Div> {
+    let colour = |colour: theme::Color| gpui::rgb(theme.colour(colour));
+    let code = [
+        theme::KEYWORD,
+        theme::FUNCTION,
+        theme::TYPE,
+        theme::LITERAL,
+        theme::NUMBER,
+    ];
+    let dots = code.map(|token| div().size(ui(8.)).rounded_full().bg(colour(token)));
+    let edge = if on {
+        theme::ACCENT
+    } else {
+        theme::CONTROL_LINE
+    };
+    div()
+        .id(SharedString::from(format!("theme-{}", theme.name)))
+        .w(ui(196.))
+        .px(ui(10.))
+        .py(ui(7.))
+        .flex()
+        .flex_col()
+        .gap(ui(6.))
+        .rounded(px(6.))
+        .border_2()
+        .border_color(rgb(edge))
+        .bg(colour(theme::EDITOR))
+        .text_color(colour(theme::TEXT))
+        .text_size(ui(12.))
+        .cursor_pointer()
+        .when(!on, |card| {
+            card.hover(|style| style.border_color(rgb(theme::MUTED)))
+        })
+        .child(SharedString::from(theme.name.clone()))
+        .child(div().flex().gap(ui(5.)).children(dots))
 }
 
 #[cfg(test)]
