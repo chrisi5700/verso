@@ -4,12 +4,12 @@
 use crate::agent::{AgentPane, action_button};
 use crate::command::Command;
 use crate::theme::{self, rgb, ui};
-use crate::window::{ellipsis, icon, list_row, muted, segment, segments};
+use crate::window::{ellipsis, icon, list_row, muted};
 use gpui::{
     App, Context, KeyBinding, ScrollHandle, SharedString, Window, actions, div, prelude::*, px,
 };
-use gpui_component::{input::InputEvent, tooltip::Tooltip};
-use verso_agent::{Agent, Event, Offer, Pick, Skill};
+use gpui_component::input::InputEvent;
+use verso_agent::{Event, Offer, Pick, Skill};
 
 const ROW_HEIGHT: f32 = 26.;
 const MAX_HEIGHT: f32 = 380.;
@@ -464,25 +464,8 @@ impl AgentPane {
         )
     }
 
-    /// Who a new chat is with.
-    fn agent_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let buttons = Agent::ALL.map(|agent| {
-            segment(agent.name(), agent == self.talk.agent)
-                .px(ui(7.))
-                .gap(ui(5.))
-                .tooltip(move |window, cx| {
-                    let about = format!("Talk to {} in this chat", agent.name());
-                    Tooltip::new(about).build(window, cx)
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.switch_to(agent, window, cx);
-                }))
-        });
-        segments().children(buttons)
-    }
-
     /// The buttons that say what is in force and open the lists.
-    pub(crate) fn choice_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn choice_buttons(&self) -> impl IntoElement + use<> {
         let talk = &self.talk;
         let offer = self.choices.offer.as_ref();
         let model = offer.and_then(|offer| offer.model(&talk.model));
@@ -508,7 +491,6 @@ impl AgentPane {
             .min_w_0()
             .overflow_hidden()
             .gap_1()
-            .children(self.can_switch().then(|| self.agent_switch(cx)))
             .child(button(model, Panel::Model, Command::ChooseModel))
             // A side chat only reads, whatever is chosen.
             .children(talk.side.is_none().then(|| {
@@ -524,7 +506,7 @@ mod tests {
     use super::*;
     use crate::code::tests::{open, settle};
     use gpui::{TestAppContext, VisualTestContext};
-    use verso_agent::{Mode, Model};
+    use verso_agent::{Agent, Mode, Model};
 
     fn offer() -> Offer {
         let model = |id: &str, older: bool| Model {
@@ -588,7 +570,7 @@ mod tests {
             agent.apply(vec![Event::Offer(offer())], cx);
             agent.pick(Pick::Model, "big".into(), cx);
             agent.pick(Pick::Mode, "plan".into(), cx);
-            agent.switch_to_next(window, cx);
+            agent.switch_to(Agent::Codex, window, cx);
             assert_eq!(agent.talk.agent, Agent::Codex);
             // The other one has other models, but may do as much.
             assert_eq!(agent.choices.offer, None);
@@ -601,9 +583,14 @@ mod tests {
         });
         // The next one is with the same.
         view.update_in(cx, |view, window, cx| {
-            view.new_chat(window, cx);
+            view.new_chat(None, window, cx);
             let talk = &view.agent().read(cx).talk;
             assert!(talk.is_blank() && talk.agent == Agent::Codex);
+            // One that is empty is handed over instead of adding another.
+            let chats = view.chats.len();
+            view.run(Command::NewClaudeChat, window, cx);
+            assert_eq!(view.agent().read(cx).talk.agent, Agent::Claude);
+            assert_eq!(view.chats.len(), chats);
         });
     }
 

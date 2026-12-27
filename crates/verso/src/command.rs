@@ -149,7 +149,6 @@ commands! {
         CommentOnCode "Comment on this code" "alt-c",
         SendComments "Send comments to the agent",
         StopAgent "Stop the agent" "mod-.",
-        SwitchAgent "Switch between Claude and Codex",
         ChooseModel "Choose the model and effort" "alt-p",
         ChoosePermissions "Choose what the agent may do",
         NextPermissions "Switch to the next permissions" "shift-tab",
@@ -157,6 +156,8 @@ commands! {
         OpenChat "Go on with an earlier chat" "mod-r",
         ForkChat "Ask on the side in a fork of this chat" "alt-i",
         NewConversation "Start a new conversation",
+        NewClaudeChat "Start a conversation with Claude",
+        NewCodexChat "Start a conversation with Codex",
     }
     Go {
         GoToFile "Go to file" "mod-p",

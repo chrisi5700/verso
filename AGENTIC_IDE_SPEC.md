@@ -99,7 +99,7 @@ As a developer, I want the agent, code and running work accessible together.
 
 - Proposed layout uses a menu bar, an icon sidebar that switches between files, search and Git changes, a collapsible pane for the chosen one, central editor, dockable agent conversation and bottom drawer for processes, terminal, diagnostics and artifacts. Restore layout and per-task navigation history across sessions. Switching agents preserves unsent drafts, selection and scroll position.
 - Stream the main conversation. Allow interruption and a separate queue of follow-up messages that can be reordered, edited or removed until dispatched. Send the next message when the current turn finishes. Pause after interruption or error.
-- Claude Code and Codex can both be the agent of a chat, each run as the program that the user installed and signed in to. A new chat has a switch between them. Chat, models, permissions, skills, side chats, earlier chats, pictures and the build queue work the same with both.
+- Claude Code and Codex can both be the agent of a chat, each run as the program that the user installed and signed in to. The button for a new chat opens a menu of the agents. Chat, models, permissions, skills, side chats, earlier chats, pictures and the build queue work the same with both.
 - Support scratch buffers for pseudocode, direct attachments and per-agent usage/cost statistics where available. Mark estimates and missing data explicitly.
 
 **Acceptance.** Monitor a running command and queue a follow-up without losing the main reply. Return to the same code and draft after switching tasks.

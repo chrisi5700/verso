@@ -511,13 +511,6 @@ impl AgentPane {
         self.is_empty() && self.talk.side.is_none()
     }
 
-    pub(crate) fn switch_to_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let all = Agent::ALL;
-        let current = all.iter().position(|agent| *agent == self.talk.agent);
-        let next = all[(current.unwrap_or(0) + 1) % all.len()];
-        self.switch_to(next, window, cx);
-    }
-
     pub(crate) fn switch_to(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_switch() && agent != self.talk.agent {
             self.reports = Task::ready(());
@@ -1444,7 +1437,7 @@ impl Render for AgentPane {
                     .items_center()
                     .gap_2()
                     .text_size(ui(12.))
-                    .child(div().flex_1().min_w_0().child(self.choice_buttons(cx)))
+                    .child(div().flex_1().min_w_0().child(self.choice_buttons()))
                     .children(stop)
                     .child(send),
             );

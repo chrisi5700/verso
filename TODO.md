@@ -108,8 +108,8 @@ Everything below hangs off this, so it comes first.
 - [x] Agents start each other, also in other worktrees, and send each other
       messages (US17).
 - [ ] Let an agent make a new worktree for the one it starts.
-- [x] Codex as a second agent, with its own colour. A new chat has a switch,
-      and either can start the other.
+- [x] Codex as a second agent, with its own colour. The + beside the
+      chats offers both, and either can start the other.
 - [ ] Codex: chats begun in a terminal cannot write to other agents, as it only
       takes tools when a chat begins.
 - [ ] Codex: look at its hook for the build queue on Windows. Only Linux was

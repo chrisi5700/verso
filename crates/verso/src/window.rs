@@ -43,7 +43,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use verso_agent::Call;
+use verso_agent::{Agent, Call};
 use verso_core::RepoPath;
 use verso_git::Repository;
 use verso_run::Choice;
@@ -652,7 +652,6 @@ impl VersoWindow {
             Command::Back => !self.places_behind.is_empty(),
             Command::StopAgent => self.agent().read(cx).is_working(),
             Command::ForkChat => self.agent().read(cx).chat().is_some(),
-            Command::SwitchAgent => self.agent().read(cx).can_switch(),
             // A side chat only reads, whatever is chosen.
             Command::ChoosePermissions | Command::NextPermissions => {
                 self.agent().read(cx).talk.side.is_none()
@@ -711,6 +710,8 @@ impl VersoWindow {
             | Command::UseSkill
             | Command::OpenChat
             | Command::NewConversation
+            | Command::NewClaudeChat
+            | Command::NewCodexChat
             | Command::LayoutCode
             | Command::LayoutBoth
             | Command::LayoutAgent => true,
@@ -857,15 +858,11 @@ impl VersoWindow {
             Command::CommentOnCode => self.comment_on_code(window, cx),
             Command::SendComments => self.send_comments(None, window, cx),
             Command::StopAgent => self.agent().clone().update(cx, AgentPane::stop),
-            Command::NewConversation => self.new_chat(window, cx),
+            Command::NewConversation => self.new_chat(None, window, cx),
+            Command::NewClaudeChat => self.new_chat(Some(Agent::Claude), window, cx),
+            Command::NewCodexChat => self.new_chat(Some(Agent::Codex), window, cx),
             Command::ForkChat => self.fork_chat(self.chats.current_index(), window, cx),
             Command::OpenChat => self.open_palette(Kind::Chats, window, cx),
-            Command::SwitchAgent => {
-                self.show_agent(cx);
-                self.agent()
-                    .clone()
-                    .update(cx, |agent, cx| agent.switch_to_next(window, cx));
-            }
             Command::ChooseModel
             | Command::ChoosePermissions
             | Command::NextPermissions

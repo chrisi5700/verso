@@ -9,13 +9,14 @@ use crate::search::repo_path;
 use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::window::{
-    Layout, TabStrip, VersoWindow, WindowEvent, close_button, command_icon, tab, warn,
+    Layout, TabStrip, VersoWindow, WindowEvent, close_button, command_icon, icon, tab, warn,
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, EntityId, FocusHandle, MouseButton,
     PromptLevel, Subscription, Task, Window, div, img, prelude::*, svg,
 };
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -456,8 +457,14 @@ impl VersoWindow {
         self.show_chat(index, window, cx);
     }
 
-    /// Shows an empty chat, which is a new one if there is none.
-    pub(crate) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows an empty chat, which is a new one if there is none. It is with the
+    /// same agent as the current one unless another is given.
+    pub(crate) fn new_chat(
+        &mut self,
+        agent: Option<Agent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let empty = self.chats.panes(cx).position(AgentPane::is_empty);
         let index = empty.unwrap_or_else(|| {
             let talk = self.agent().read(cx).talk.with_same_choices();
@@ -465,6 +472,34 @@ impl VersoWindow {
             self.chats.len() - 1
         });
         self.show_chat(index, window, cx);
+        if let Some(agent) = agent {
+            let pane = self.chats.pane(index).clone();
+            pane.update(cx, |pane, cx| pane.switch_to(agent, window, cx));
+        }
+    }
+
+    /// Offers the agents that a new chat can be with.
+    fn new_chat_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.weak_entity();
+        Button::new("new-chat")
+            .ghost()
+            .h(ui(24.))
+            .px(ui(8.))
+            .child(icon("plus", 16., theme::MUTED))
+            .tooltip(Command::NewConversation.name())
+            .dropdown_menu(move |menu, _, _| {
+                Agent::ALL.into_iter().fold(menu, |menu, agent| {
+                    let view = view.clone();
+                    let item = PopupMenuItem::element(move |_, _| {
+                        let row = div().flex().items_center().gap(ui(8.));
+                        row.child(agent_mark(agent, 14.)).child(agent.name())
+                    });
+                    menu.item(item.on_click(move |_, window, cx| {
+                        // Fails only if the window has closed.
+                        let _ = view.update(cx, |this, cx| this.new_chat(Some(agent), window, cx));
+                    }))
+                })
+            })
     }
 
     /// Opens a side chat that knows what has been said in this one.
@@ -699,7 +734,7 @@ impl VersoWindow {
                     .flex()
                     .items_center()
                     .px_1()
-                    .child(command_icon("plus", Command::NewConversation, false, cx))
+                    .child(self.new_chat_button(cx))
                     .child(command_icon("list-clock", Command::OpenChat, false, cx)),
             )
     }
