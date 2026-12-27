@@ -154,11 +154,15 @@ OpenRouter. Everything must also work without a model.
 - [x] Set up Microsoft's compiler as its command prompt does, for presets that
       use Ninja.
 - [ ] Check that on a real Windows.
-- [ ] A debugger: breakpoints, stepping, variables and the call stack. The
-      debug adapter protocol is to debuggers what LSP is to language servers.
 - [ ] Python, and others as they are needed.
 - [ ] Arguments and environment variables for programs.
-- [ ] Input for programs, and a real terminal.
+- [ ] A real terminal for builds, programs, their input and any command
+      (US18). Comes before the debugger.
+- [ ] A debugger through the debug adapter protocol (US19): breakpoints,
+      stepping, variables and the call stack, with its state in the gutter.
+      - [ ] The file that Cargo and CMake built for a program or test, as
+            `cargo run`, `cargo test` and `ctest` hide it.
+      - [ ] Definitions of debuggers, and which of them are installed.
 
 ## 8. Branches, worktrees and pull requests (US16)
 

@@ -10,7 +10,7 @@ Help a developer who reads the code understand and steer a change from the first
 
 **Scope decisions.** Keep Git responsible for version history, rollback and selective staging. Keep operating instructions in skills and AGENTS.md. Respect the user's existing agent mode, including automatic execution. Exclude automatic restorable snapshots, selective implementation acceptance, edit collision warnings, scoped permission management, decision logs, semantic breakpoints, compiler error deduplication and automatic base-branch test comparisons. Never offer a zoom level that extracts changed statements from their surrounding code.
 
-The sixteen stories below define behavior. Milestone order, layout, internal types and provider choices are implementation proposals. Examples describe review fixtures derived from the developer's account. They are not measurements or claims about a checked-out repository.
+The nineteen stories below define behavior. Milestone order, layout, internal types and provider choices are implementation proposals. Examples describe review fixtures derived from the developer's account. They are not measurements or claims about a checked-out repository.
 
 ## 2. First implementation pass
 
@@ -238,6 +238,82 @@ As a developer, I want the agent I work with to hand something to another one, s
 
 **Acceptance.** While the first agent goes on, one that it started in another worktree makes a commit, and its report appears in the first chat without the user doing anything.
 
+### US18 · Run everything in one terminal
+
+As a developer, I want what I build, run, test and type to share one place, where I can read the output and answer the program.
+
+- The output panel becomes a terminal. Programs, tests and builds from the Run menu or the gutter run in it, and so does a shell for any other command. Each has a tab, and each worktree keeps its own.
+- Programs can read what is typed, and behave as in any other terminal: colours, progress bars, full-screen programs, resizing and Ctrl+C. The same holds on Linux and Windows.
+- Keep what the output panel does today: links from output to code, counted test results, the first problem, running again, stopping, and sending the output to the agent. Agents get plain text without control characters.
+- The shell is the one of the system and can be changed in settings. It starts in the folder of the worktree.
+- What Verso starts goes through the build queue as before (US12). What is typed into a shell does not take part in it.
+- Selecting, copying, pasting and searching work as in code. Long output drops its oldest lines and never slows down the window.
+- A shell or program that still runs is named before closing its tab or Verso ends it.
+
+**Acceptance.** Run a program from the gutter that asks for a name, type one and see its answer. A failing test still links to its line and is counted. A full-screen program works in the shell and leaves the terminal usable when it ends. All of it works on Linux and Windows.
+
+### US19 · Debug a program or test
+
+As a developer, I want to stop my program where I choose, look at its state and step through it, with whichever debugger fits my language and system.
+
+Starting
+
+- Everything that can be run can be debugged: programs, tests, and the test or program at a line. Verso finds and builds it in the same way for both. The debugger needs the program itself instead of `cargo run`, `cargo test` or `ctest`, so each build system also says which file it built, with its arguments, folder and environment.
+- Attach to a running process from a list that can be searched.
+- Restart, pause, stop and detach. Stopping ends a program that Verso started and leaves one it attached to running. Several sessions can run at once.
+- The program runs in the terminal of US18 and can read input there, if the debugger supports that.
+- Say so if the chosen mode has no debug information, such as Release.
+
+Mouse and gutter
+
+- Everything can be done with the mouse. Shortcuts exist as for any command.
+- Clicking beside a line sets or removes a breakpoint, and a right click offers its options. The mark that runs a test or program also offers to debug it.
+- The gutter shows the state: breakpoints, whether the debugger accepted them, the line where the program stopped, and whether what the mark started is building, running or paused. Unfolding old code from the gutter keeps working.
+- Buttons to step and continue are visible while a session is open.
+
+Breakpoints and exceptions
+
+- Breakpoints exist without a session, move with edits and are kept for each worktree. They belong to the current code and not to old code in a comparison.
+- They can have a condition, a hit count, or a message to log instead of stopping. Others stop at a function by its name, or when a variable changes.
+- One list shows all of them, to go to, disable, mute or remove. One that was not accepted says why.
+- The debugger supplies the kinds of exceptions to stop at. When it stops at one, show its type and message at the line. A definition can name functions to stop at instead, such as `rust_panic`.
+
+Stepping and looking around
+
+- Step over, into and out, continue, and run to a line. Where supported, choose the call to step into, set the next line, restart a frame and step back.
+- Show threads, the call stack, variables and watches. Load large values only when they are opened.
+- Show values beside the code and on hover, highlight those that changed and allow editing them.
+- A console evaluates expressions and takes the debugger's own commands.
+- Show disassembly and memory, also for code without source.
+
+Any debugger
+
+- Verso speaks the debug adapter protocol. No code refers to a debugger or language by name.
+- Verso ships definitions of debuggers, never the debuggers. It looks for them on this computer, offers those that are installed and says what is missing for the others. Definitions in the settings file add to these or replace them, so each system can use different tools. If several fit, the reader chooses one for the project.
+- A definition holds the command or the port to connect to, the languages, and what to send for launching and attaching, with places to fill in. The names below are a proposal:
+
+```toml
+[[debugger]]
+name = "lldb"
+command = "lldb-dap"
+languages = ["rust", "cpp", "c"]
+
+[debugger.launch]
+program = "${program}"
+args = "${args}"
+cwd = "${folder}"
+
+[debugger.attach]
+pid = "${pid}"
+```
+
+- The protocol leaves finding programs, breakpoints without a session, the gutter and all views to Verso. What a debugger cannot do is hidden or says why.
+- If a debugger fails or does not answer, say so and make its log available. Breakpoints and the editor are unaffected.
+
+Remote debugging and letting agents use the debugger are not part of this story.
+
+**Acceptance.** In a Rust, a C++ and a Python project, with nothing different but the definition: debug a test from the gutter, stop at a breakpoint, open a variable, step into a function and stop at an exception or panic. The gutter shows each state on the way. Changing from LLDB to GDB takes no change to the code of Verso. With no debugger installed, running still works and debugging says what is missing.
+
 ## 4. Review loop and additional features
 
 ### Review checkpoints and feedback
@@ -328,6 +404,7 @@ Treat Jev as a candidate for bounded classification and ranking. Keep the model 
 1. **Review loop.** Ship the end-to-end pass in section 2 with US01–02 basics, US05 file and symbol search, US06–07, US13–15, review checkpoints and batched feedback. Use one workspace and one provider.
 2. **Understanding and execution.** Add side chats (US04), changes by purpose (US01), US03, US08–09 and US12. Validate old-revision navigation, logical ordering, hidden subprocess handling and resource controls.
 3. **Parallel work.** Add US16, then US10–11, stacked PR support and counterfactual review. Require working queue coverage for managed parallel build tests.
-4. **Refinement.** Complete semantic zoom, artifact browsing, build estimates, benchmark integration and additional providers.
+4. **Terminal and debugger.** Add US18 first, as the debugger runs programs in it. Then US19 in this order: launching, line breakpoints, exceptions, stepping, stack and variables; then conditions, watches, values in the code and editing them; then attaching, several sessions, function and data breakpoints and Python; then disassembly, memory and stepping back. Try LLDB with programs of Microsoft's compiler early.
+5. **Refinement.** Complete semantic zoom, artifact browsing, build estimates, benchmark integration and additional providers.
 
 Test the unresolved UI choices on the same fixtures. Compare time to identify the two core mesh changes, time to recognize the mass scope expansion, navigation steps, missed behavior changes and interruptions to reading. Try inline answers, a side pane and direct jumps. Choose defaults from observed review quality and time. Keep font size fixed throughout the layout comparison.
