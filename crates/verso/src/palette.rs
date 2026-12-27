@@ -27,7 +27,7 @@ use verso_agent::{Chat, Load, workload};
 use verso_core::RepoPath;
 use verso_git::{Commit, Repository};
 use verso_lang::{Cancel, Symbol, SymbolKind};
-use verso_run::{Kind as TaskKind, Task};
+use verso_run::{Chosen, Kind as TaskKind, Task};
 
 /// Text starting with this searches commands instead of files.
 const COMMAND_PREFIX: char = '>';
@@ -71,6 +71,8 @@ pub struct Sources {
     pub repository: Arc<Repository>,
     /// What was run last.
     pub last_task: Option<Task>,
+    /// The mode of each project.
+    pub modes: Chosen,
     /// The chat that is shown already.
     pub chat: Option<String>,
     /// The chats that have a tab.
@@ -359,9 +361,9 @@ impl Palette {
             cx.notify();
         }
         let (root, last) = (self.sources.root.clone(), self.sources.last_task.clone());
-        let tasks = self.tasks.clone();
+        let (tasks, modes) = (self.tasks.clone(), self.sources.modes.clone());
         let search = cx.background_executor().spawn(async move {
-            let tasks = tasks.unwrap_or_else(|| Arc::new(verso_run::tasks(&root)));
+            let tasks = tasks.unwrap_or_else(|| Arc::new(verso_run::tasks(&root, &modes)));
             let mut found = find_tasks(&tasks.0, last.as_ref(), &query);
             if !query.is_empty() {
                 let heavy = workload(&query).load == Load::Heavy;
@@ -466,8 +468,8 @@ impl Palette {
                     TaskKind::Custom => "square-terminal",
                 };
                 let detail = match task.kind {
-                    TaskKind::Custom => "run this command",
-                    _ => &task.detail,
+                    TaskKind::Custom => "run this command".into(),
+                    _ => task.about(),
                 };
                 row.child(
                     svg()
@@ -477,7 +479,7 @@ impl Palette {
                         .text_color(rgb(theme::LINE_NUMBER)),
                 )
                 .child(ellipsis(task.name.clone()))
-                .child(muted(detail.to_owned()))
+                .child(muted(detail))
             }
             Found::Symbol { name, hit } => row
                 .child(div().flex_none().child(name.clone()))
@@ -575,7 +577,7 @@ fn find_tasks(tasks: &[Task], last: Option<&Task>, query: &str) -> Vec<Task> {
         .into_iter()
         .chain(others)
         .filter_map(|task| {
-            let text = format!("{} {}", task.name, task.detail);
+            let text = format!("{} {}", task.name, task.about());
             Some((Reverse(score(&pattern, &text, &mut matcher)?), task))
         })
         .collect();

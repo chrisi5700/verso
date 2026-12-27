@@ -4,7 +4,8 @@
 //! everything that waits there.
 
 use crate::builds;
-use crate::command::Command;
+use crate::command::{ChooseMode, Command};
+use crate::reviewed::Fingerprint;
 use crate::search::repo_path;
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{VersoWindow, command_icon, ellipsis, segments, warn};
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use verso_agent::{Queue, READER, Step};
-use verso_run::{Control, Kind, Spot, Task, What};
+use verso_run::{Choice, Chosen, Control, Kind, Spot, Task, What};
 use verso_syntax::Runs as Found;
 
 /// The least time between drawing new output.
@@ -39,15 +40,71 @@ pub(crate) struct Runs {
     current: usize,
     /// Whether the panel is visible.
     open: bool,
-    last: Option<Task>,
+    /// With the modes it was made for.
+    last: Option<(Task, Chosen)>,
     last_id: u64,
     /// Finds out how to run a place in the code.
     finding: Option<Job<()>>,
+    /// The modes there are, for the menu.
+    choices: Vec<Choice>,
+    /// What the reader chose of them, and where that is kept.
+    chosen: Chosen,
+    kept: Option<PathBuf>,
+    /// Whether the choice of the main worktree may still be taken over.
+    fresh: bool,
+    reading: Option<Job<()>>,
+}
+
+/// Where the modes of a worktree are kept.
+fn modes_file(directory: &Path, root: &Path) -> PathBuf {
+    let name = Fingerprint::new([root.as_os_str().as_encoded_bytes()]);
+    directory.join(format!("{name}.json"))
+}
+
+fn read_modes(file: &Path) -> Option<Chosen> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+impl Runs {
+    pub(crate) fn open(directory: Option<&Path>, root: &Path) -> Self {
+        let kept = directory.map(|directory| modes_file(directory, root));
+        let chosen = kept.as_deref().and_then(read_modes);
+        Self {
+            fresh: chosen.is_none(),
+            chosen: chosen.unwrap_or_default(),
+            kept,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn choices(&self) -> &[Choice] {
+        &self.choices
+    }
+
+    pub(crate) fn chosen(&self) -> &Chosen {
+        &self.chosen
+    }
+
+    fn save_modes(&self) -> std::io::Result<()> {
+        let Some(path) = &self.kept else {
+            return Ok(());
+        };
+        if let Some(directory) = path.parent() {
+            std::fs::create_dir_all(directory)?;
+        }
+        let temporary = path.with_extension("new");
+        std::fs::write(&temporary, serde_json::to_vec(&self.chosen)?)?;
+        std::fs::rename(temporary, path)
+    }
 }
 
 struct Run {
     id: u64,
     task: Task,
+    /// The modes it was made for.
+    chosen: Chosen,
+    /// Whether it only prepares a mode, and is nothing to run again.
+    aside: bool,
     control: Control,
     queue: Queue,
     log: Arc<Mutex<Log>>,
@@ -334,7 +391,7 @@ fn work(
 
 impl VersoWindow {
     pub(crate) fn last_task(&self) -> Option<&Task> {
-        self.runs.last.as_ref()
+        self.runs.last.as_ref().map(|(task, _)| task)
     }
 
     fn current_run(&self) -> Option<&Run> {
@@ -381,21 +438,104 @@ impl VersoWindow {
     }
 
     pub(crate) fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.current_run().filter(|_| self.runs.open);
-        let task = shown.map(|run| run.task.clone()).or(self.runs.last.clone());
-        if let Some(task) = task {
+        let shown = self.current_run();
+        let shown = shown.filter(|run| self.runs.open && !run.aside);
+        let shown = shown.map(|run| (run.task.clone(), run.chosen.clone()));
+        let Some((task, chosen)) = shown.or(self.runs.last.clone()) else {
+            return;
+        };
+        if chosen == self.runs.chosen {
             self.run_task(task, window, cx);
+            return;
         }
+        let (root, chosen) = (self.root(), self.runs.chosen.clone());
+        let found = move || verso_run::again(&root, &task, &chosen);
+        self.run_when_found(found, window, cx);
+    }
+
+    fn root(&self) -> PathBuf {
+        self.repository.root().to_owned()
+    }
+
+    /// Reads again which modes there are.
+    pub(crate) fn follow_modes(&mut self, cx: &mut Context<Self>) {
+        let (root, repository) = (self.root(), self.repository.clone());
+        let mut chosen = self.runs.chosen.clone();
+        let kept = self.runs.kept.clone().filter(|_| self.runs.fresh);
+        let read = cx.background_executor().spawn(async move {
+            // A new worktree starts with the choice of the main one.
+            if let Some(directory) = kept.as_deref().and_then(Path::parent) {
+                let trees = repository.worktrees().unwrap_or_default();
+                let main = trees.first().map(|main| modes_file(directory, &main.path));
+                chosen = main.and_then(|main| read_modes(&main)).unwrap_or(chosen);
+            }
+            (verso_run::choices(&root, &chosen), chosen)
+        });
+        self.runs.reading = Some(cx.spawn(async move |this, cx| {
+            let (choices, chosen) = read.await;
+            // Fails only if the window has closed.
+            let _ = this.update(cx, |this, cx| {
+                this.runs.fresh = false;
+                this.runs.chosen = chosen;
+                if this.runs.choices != choices {
+                    this.runs.choices = choices;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Everything is built in this mode from now on.
+    pub(crate) fn choose_mode(
+        &mut self,
+        choose: &ChooseMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ChooseMode { project, mode } = choose.clone();
+        self.runs.fresh = false;
+        self.runs.chosen.insert(project.clone(), mode.clone());
+        let mut choices = self.runs.choices.iter_mut();
+        if let Some(choice) = choices.find(|choice| choice.project == project) {
+            choice.current = Some(mode);
+        }
+        if let Err(error) = self.runs.save_modes() {
+            let problem = error.to_string();
+            warn("The choice could not be saved", &problem, window, cx);
+        }
+        self.follow_modes(cx);
+        let (root, chosen) = (self.root(), self.runs.chosen.clone());
+        let prepare = cx
+            .background_executor()
+            .spawn(async move { verso_run::prepare(&root, &project, &chosen) });
+        self.runs.finding = Some(cx.spawn_in(window, async move |this, cx| {
+            let Some(task) = prepare.await else {
+                return;
+            };
+            // Fails only if the window has closed.
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.map_open = false;
+                this.start(task, true, window, cx);
+            });
+        }));
+        cx.notify();
     }
 
     /// Runs something. The same thing that still runs is stopped, and other
     /// output is dropped unless it is still coming.
     pub(crate) fn run_task(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
+        self.start(task, false, window, cx);
+    }
+
+    fn start(&mut self, task: Task, aside: bool, window: &mut Window, cx: &mut Context<Self>) {
         let unsaved = self.unsaved();
         if !unsaved.is_empty() && !self.save(&unsaved, window, cx) {
             return;
         }
-        self.runs.last = Some(task.clone());
+        let chosen = self.runs.chosen.clone();
+        if !aside {
+            self.runs.last = Some((task.clone(), chosen.clone()));
+        }
         self.runs
             .all
             .retain(|run| !run.task.is(&task) && !run.is_over());
@@ -431,6 +571,8 @@ impl VersoWindow {
         self.runs.all.push(Run {
             id,
             task,
+            chosen,
+            aside,
             control,
             queue,
             log,
@@ -444,6 +586,15 @@ impl VersoWindow {
 
     /// Keeps the end of the output in sight, or what went wrong once it ended.
     fn note_output(&mut self, id: u64, cx: &mut Context<Self>) {
+        // It may have configured another mode.
+        if self
+            .runs
+            .all
+            .iter()
+            .any(|run| run.id == id && run.is_over())
+        {
+            self.follow_modes(cx);
+        }
         if let Some(run) = self.runs.all.iter().find(|run| run.id == id) {
             let log = lock(&run.log);
             let failed = log.state == State::Ended(false);
@@ -497,9 +648,18 @@ impl VersoWindow {
                 Found::Tests(name) => What::Tests(name),
             },
         };
-        let task = cx
-            .background_executor()
-            .spawn(async move { verso_run::task_at(&root, &spot) });
+        let chosen = self.runs.chosen.clone();
+        let found = move || verso_run::task_at(&root, &spot, &chosen);
+        self.run_when_found(found, window, cx);
+    }
+
+    fn run_when_found(
+        &mut self,
+        find: impl FnOnce() -> Result<Task, String> + Send + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_executor().spawn(async move { find() });
         self.runs.finding = Some(cx.spawn_in(window, async move |this, cx| {
             let task = task.await;
             // Fails only if the window has closed.
@@ -596,9 +756,10 @@ impl VersoWindow {
         let several = self.runs.all.len() > 1;
         let names = self.runs.all.iter().enumerate().map(|(index, run)| {
             let on = index == self.runs.current;
-            let name = match run.task.detail.is_empty() {
+            let about = run.task.about();
+            let name = match about.is_empty() {
                 true => run.task.name.clone(),
-                false => format!("{} ({})", run.task.name, run.task.detail),
+                false => format!("{} ({about})", run.task.name),
             };
             div()
                 .id(("run", index))
@@ -857,7 +1018,7 @@ mod tests {
 
         let line = view.read_with(cx, |view, _| {
             let log = lock(&view.current_run().unwrap().log);
-            assert_eq!(log.summary(&view.runs.last.clone().unwrap()), "Failed");
+            assert_eq!(log.summary(view.last_task().unwrap()), "Failed");
             assert_eq!(log.problem, Some(1));
             log.lines[1].clone()
         });
@@ -912,8 +1073,39 @@ mod tests {
             let place = places.next_back().unwrap();
             assert_eq!((place.2, place.3), (5, 16));
         });
-        let (found, problems) = tasks(&view.read_with(cx, |v, _| v.repository.root().to_owned()));
+        // The menu offers the modes, and F5 follows the one that is chosen.
+        let choice = view.read_with(cx, |view, _| view.runs.choices[0].clone());
+        assert_eq!(choice.current.as_deref(), Some("dev"));
+        cx.dispatch_action(ChooseMode {
+            project: choice.project,
+            mode: "release".into(),
+        });
+        settle(cx);
+        cx.simulate_keystrokes("f5");
+        wait(&view, cx, |view| {
+            let run = view.current_run().unwrap();
+            run.task.mode == "Release" && run.is_over()
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.runs.choices[0].current.as_deref(), Some("release"));
+            let log = lock(&view.current_run().unwrap().log);
+            assert_eq!((log.passed, log.failed), (0, 1));
+        });
+        let (found, problems) = tasks(&view.read_with(cx, |v, _| v.root()), &Chosen::new());
         assert!(problems.is_empty() && found.iter().any(|task| task.name == "All tests"));
+    }
+
+    #[test]
+    fn chosen_modes_are_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Path::new("/project");
+        let mut runs = Runs::open(Some(directory.path()), root);
+        assert!(runs.fresh);
+        runs.chosen.insert("Cargo".into(), "release".into());
+        runs.save_modes().unwrap();
+        let again = Runs::open(Some(directory.path()), root);
+        assert!(!again.fresh && again.chosen == runs.chosen);
+        assert!(Runs::open(Some(directory.path()), Path::new("/other")).fresh);
     }
 
     #[test]

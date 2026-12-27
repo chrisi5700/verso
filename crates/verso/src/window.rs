@@ -5,7 +5,7 @@ use crate::by_purpose::ByPurpose;
 use crate::chats::Chats;
 use crate::choices::Panel;
 use crate::code::{CodePane, Pane, check_mark};
-use crate::command::{Command, Group, Run};
+use crate::command::{ChooseMode, Command, Group, Run};
 use crate::comments::{Comments, selected_lines};
 use crate::commit::Shown;
 use crate::find::Find;
@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use verso_core::RepoPath;
 use verso_git::Repository;
+use verso_run::Choice;
 
 /// How often the repository is checked for changes made elsewhere.
 pub(crate) const REFRESH: Duration = Duration::from_secs(2);
@@ -166,7 +167,7 @@ pub struct VersoWindow {
     sidebar: bool,
     menu_bar: Entity<AppMenuBar>,
     /// Which commands can run and which are on, as the menus show them.
-    menu_state: Vec<(bool, bool)>,
+    menu_state: (Vec<(bool, bool)>, Vec<Choice>),
     palette: Option<(Entity<Palette>, Subscription)>,
     settings: Option<Entity<SettingsPage>>,
     /// The settings that decide the colours in the open document.
@@ -205,6 +206,7 @@ impl VersoWindow {
         let kept = reviews.map(|directory| directory.join("verso"));
         let reviews = kept.as_ref().map(|directory| directory.join("reviewed"));
         let comments = kept.as_ref().map(|directory| directory.join("comments"));
+        let modes = kept.as_ref().map(|directory| directory.join("modes"));
         let purposes = kept.map(|directory| directory.join("purposes"));
         let chats = Chats::open(&root, window, cx);
         let mut this = Self {
@@ -222,7 +224,7 @@ impl VersoWindow {
             progress: Progress::default(),
             comments: Comments::open(comments.as_deref(), &root),
             by_purpose: ByPurpose::open(purposes.as_deref(), &root),
-            runs: Runs::default(),
+            runs: Runs::open(modes.as_deref(), &root),
             servers,
             repository: Arc::new(repository),
             snapshot: None,
@@ -241,7 +243,7 @@ impl VersoWindow {
             changes_panel: Files::List,
             sidebar: true,
             menu_bar: AppMenuBar::new(cx),
-            menu_state: Vec::new(),
+            menu_state: Default::default(),
             palette: None,
             settings: None,
             colors: theme::current(),
@@ -286,7 +288,8 @@ impl VersoWindow {
         if active {
             self.reviewed.read_again();
             // The menus still show what the other one could do.
-            self.menu_state.clear();
+            self.menu_state = Default::default();
+            self.follow_modes(cx);
             self.map_open = false;
             self.focus_code();
             if let Some(file) = self.file().cloned() {
@@ -482,6 +485,7 @@ impl VersoWindow {
         self.arrange();
         self.follow_changes(cx);
         self.follow_progress(cx);
+        self.follow_modes(cx);
         self.update_tabs(moved, cx);
         if moved {
             self.follow_commit(cx);
@@ -1026,7 +1030,7 @@ impl VersoWindow {
         let state = Command::ALL
             .iter()
             .map(|&c| (self.can_run(c, cx), self.is_on(c)));
-        let state: Vec<_> = state.collect();
+        let state = (state.collect::<Vec<_>>(), self.runs.choices().to_vec());
         if state == self.menu_state {
             return;
         }
@@ -1042,7 +1046,7 @@ impl VersoWindow {
                 Group::Go,
             ]
             .map(|group| {
-                let commands = Command::ALL.iter().zip(&state);
+                let commands = Command::ALL.iter().zip(&state.0);
                 let items = commands.filter(|(command, _)| command.group() == group);
                 let items = items.flat_map(|(&command, &(available, on))| {
                     let item = MenuItem::action(command.name(), Run(command))
@@ -1051,7 +1055,21 @@ impl VersoWindow {
                     let divider = command.starts_section().then(MenuItem::separator);
                     divider.into_iter().chain([item])
                 });
-                Menu::new(format!("{group:?}")).items(items)
+                let modes = state.1.iter().filter(|_| group == Group::Run);
+                let modes = modes.enumerate().flat_map(|(index, choice)| {
+                    let modes = choice.modes.iter().map(|mode| {
+                        let choose = ChooseMode {
+                            project: choice.project.clone(),
+                            mode: mode.id.clone(),
+                        };
+                        MenuItem::action(mode.name.clone(), choose)
+                            .checked(choice.current.as_ref() == Some(&mode.id))
+                    });
+                    let menu = Menu::new(choice.title.clone()).items(modes);
+                    let divider = (index == 0).then(MenuItem::separator);
+                    divider.into_iter().chain([MenuItem::submenu(menu)])
+                });
+                Menu::new(format!("{group:?}")).items(items.chain(modes))
             })
         };
         cx.set_menus(menus());
@@ -1079,6 +1097,7 @@ impl VersoWindow {
             root: self.repository.root().to_owned(),
             repository: self.repository.clone(),
             last_task: self.last_task().cloned(),
+            modes: self.runs.chosen().clone(),
             chat: self.agent().read(cx).chat().map(String::from),
             open_chats: self
                 .chats
@@ -1762,6 +1781,9 @@ impl Render for VersoWindow {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, Run(command): &Run, window, cx| {
                 this.run(*command, window, cx);
+            }))
+            .on_action(cx.listener(|this, choose: &ChooseMode, window, cx| {
+                this.choose_mode(choose, window, cx);
             }))
             .key_context("Window")
             .on_action(|_: &gpui_component::input::Copy, window, cx| {

@@ -1,7 +1,7 @@
 //! Starts programs, reads what they write, and stops them together with
 //! everything they started.
 
-use crate::Step;
+use crate::{Step, visual_studio};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -85,7 +85,7 @@ fn end(child: &mut Child, _: bool) {
 
 /// Takes out what Cargo tells the programs it runs, as Verso may be one of
 /// them. It would build others anew.
-pub(crate) fn clean(command: &mut Command) {
+fn clean(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let text = name.to_string_lossy();
         if ["CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_BIN_"]
@@ -97,18 +97,25 @@ pub(crate) fn clean(command: &mut Command) {
     }
 }
 
+/// Everything but where the output goes. This can take seconds.
+pub(crate) fn set_up(command: &mut Command, step: &Step) {
+    command.args(&step.arguments).current_dir(&step.folder);
+    if let Some(target) = &step.visual_studio {
+        command.envs(visual_studio::environment(target));
+    }
+    clean(command);
+}
+
 /// Runs one step to its end. Returns whether it succeeded.
 pub fn run(step: &Step, control: &Control, line: &mut dyn FnMut(String)) -> Result<bool, String> {
     let failed = |error: std::io::Error| format!("Could not start {}: {error}", step.program);
     let (output, input) = std::io::pipe().map_err(failed)?;
     let mut command = background_command(&step.program);
+    set_up(&mut command, step);
     command
-        .args(&step.arguments)
-        .current_dir(&step.folder)
         .stdin(Stdio::null())
         .stdout(input.try_clone().map_err(failed)?)
         .stderr(input);
-    clean(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

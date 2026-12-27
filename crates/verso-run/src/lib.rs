@@ -7,11 +7,14 @@
 mod cargo;
 mod cmake;
 mod output;
+mod presets;
 mod process;
+mod visual_studio;
 
 pub use output::{Place, place};
 pub use process::{Control, run};
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use verso_core::background_command;
@@ -27,14 +30,54 @@ pub trait System: Sync {
     /// The file that marks the folder of a project.
     fn marker(&self) -> &'static str;
 
+    fn name(&self) -> &'static str;
+
+    /// The ways in which the project can be built, such as Debug and Release.
+    /// `mode` is the one that was chosen, if any.
+    fn modes(&self, folder: &Path, mode: Option<&str>) -> Result<Modes, String>;
+
     /// Everything there is to run in the project in `folder`.
-    fn tasks(&self, folder: &Path) -> Result<Vec<Task>, String>;
+    fn tasks(&self, folder: &Path, mode: Option<&str>) -> Result<Vec<Task>, String>;
 
     /// Runs what one place in the code of a project is about.
-    fn task_at(&self, folder: &Path, spot: &Spot) -> Result<Task, String>;
+    fn task_at(&self, folder: &Path, spot: &Spot, mode: Option<&str>) -> Result<Task, String>;
+
+    /// What has to run once before a mode can be used, if anything.
+    fn prepare(&self, _folder: &Path, _mode: &str) -> Option<Task> {
+        None
+    }
 
     /// Reads the result of one test from a line of output.
     fn outcome(&self, line: &str) -> Option<Outcome>;
+}
+
+/// The chosen mode of each project, by [`Choice::project`].
+pub type Chosen = BTreeMap<String, String>;
+
+/// One way to build a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mode {
+    /// Stays the same between runs of Verso.
+    pub id: String,
+    pub name: String,
+}
+
+pub struct Modes {
+    /// What this build system calls them.
+    pub word: &'static str,
+    pub all: Vec<Mode>,
+    /// The one in use. Without a choice it can be unknown.
+    pub current: Option<String>,
+}
+
+/// The modes of one project, for the reader to choose from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub project: String,
+    /// Such as "Preset".
+    pub title: String,
+    pub modes: Vec<Mode>,
+    pub current: Option<String>,
 }
 
 /// A place in the code that can be run.
@@ -70,8 +113,12 @@ pub struct Task {
     pub name: String,
     /// Tells it from others with the same name.
     pub detail: String,
+    /// The mode it is built in, unless that goes without saying.
+    pub mode: String,
     pub kind: Kind,
     pub steps: Vec<Step>,
+    /// The place in the code it was made for.
+    pub spot: Option<Spot>,
     /// Reads the output.
     pub system: Option<&'static dyn System>,
 }
@@ -85,6 +132,9 @@ pub struct Step {
     /// Whether it keeps the whole computer busy, as builds and tests do. A
     /// program that was built may run for hours and does not.
     pub heavy: bool,
+    /// The target that Visual Studio's compiler has to be set up for, such as
+    /// `x64`. It means nothing outside Windows.
+    pub visual_studio: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +149,13 @@ impl Task {
         self.steps == other.steps
     }
 
+    /// What tells it from others, in words.
+    pub fn about(&self) -> String {
+        let parts = [&self.detail[..], &self.mode];
+        let parts = parts.into_iter().filter(|part| !part.is_empty());
+        parts.collect::<Vec<_>>().join(", ")
+    }
+
     /// A command for the shell of this system.
     pub fn custom(command: &str, folder: &Path, heavy: bool) -> Self {
         let (shell, flag) = match cfg!(windows) {
@@ -108,8 +165,10 @@ impl Task {
         Self {
             name: command.to_owned(),
             detail: String::new(),
+            mode: String::new(),
             kind: Kind::Custom,
             steps: vec![Step::new(shell, [flag, command], folder, heavy)],
+            spot: None,
             system: None,
         }
     }
@@ -118,7 +177,13 @@ impl Task {
 impl fmt::Debug for Task {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let steps: Vec<_> = self.steps.iter().map(Step::to_string).collect();
-        write!(f, "{} ({}): {}", self.name, self.detail, steps.join(" && "))
+        write!(
+            f,
+            "{} ({}): {}",
+            self.name,
+            self.about(),
+            steps.join(" && ")
+        )
     }
 }
 
@@ -134,6 +199,7 @@ impl Step {
             arguments: arguments.into_iter().map(Into::into).collect(),
             folder: folder.to_owned(),
             heavy,
+            visual_studio: None,
         }
     }
 }
@@ -184,11 +250,83 @@ fn projects(root: &Path) -> Vec<(&'static dyn System, PathBuf)> {
     found
 }
 
+/// The name under which the mode of a project is kept.
+fn key(root: &Path, system: &dyn System, folder: &Path) -> String {
+    let below = folder.strip_prefix(root).unwrap_or(folder);
+    match below.as_os_str().is_empty() {
+        true => system.name().to_owned(),
+        false => format!("{} ({})", below.display(), system.name()),
+    }
+}
+
+fn mode<'a>(
+    root: &Path,
+    system: &dyn System,
+    folder: &Path,
+    chosen: &'a Chosen,
+) -> Option<&'a str> {
+    chosen.get(&key(root, system, folder)).map(|mode| &mode[..])
+}
+
+/// The modes that the projects can be built in.
+pub fn choices(root: &Path, chosen: &Chosen) -> Vec<Choice> {
+    let projects = projects(root);
+    let several = projects.len() > 1;
+    let choices = projects.into_iter().filter_map(|(system, folder)| {
+        // What is wrong is told where its tasks are listed.
+        let modes = system.modes(&folder, mode(root, system, &folder, chosen));
+        let Modes { word, all, current } = modes.ok()?;
+        let project = key(root, system, &folder);
+        Some(Choice {
+            title: match several {
+                true => format!("{word}: {project}"),
+                false => word.to_owned(),
+            },
+            project,
+            modes: all,
+            current,
+        })
+    });
+    choices.filter(|choice| !choice.modes.is_empty()).collect()
+}
+
+/// What has to run once before the chosen mode of a project can be used.
+pub fn prepare(root: &Path, project: &str, chosen: &Chosen) -> Option<Task> {
+    let mut projects = projects(root).into_iter();
+    let (system, folder) =
+        projects.find(|(system, folder)| key(root, *system, folder) == project)?;
+    system.prepare(&folder, chosen.get(project)?)
+}
+
+/// The same thing to run in the modes that are chosen now.
+pub fn again(root: &Path, task: &Task, chosen: &Chosen) -> Result<Task, String> {
+    if task.system.is_none() {
+        return Ok(task.clone());
+    }
+    if let Some(spot) = &task.spot {
+        return task_at(root, spot, chosen);
+    }
+    let folder = |task: &Task| task.steps.first().map(|step| step.folder.clone());
+    let (tasks, problems) = tasks(root, chosen);
+    let same = tasks.into_iter().filter(|other| {
+        other.name == task.name && other.kind == task.kind && folder(other) == folder(task)
+    });
+    // The details can name the mode, such as a preset for tests.
+    let same = same.max_by_key(|other| other.detail == task.detail);
+    same.ok_or_else(|| match &problems[..] {
+        [] => format!(
+            "\"{}\" does not exist in this mode, or the mode is not configured yet.",
+            task.name
+        ),
+        problems => problems.join("\n"),
+    })
+}
+
 /// Everything there is to run, and what kept some of it from being found.
-pub fn tasks(root: &Path) -> (Vec<Task>, Vec<String>) {
+pub fn tasks(root: &Path, chosen: &Chosen) -> (Vec<Task>, Vec<String>) {
     let (mut tasks, mut problems) = (Vec::new(), Vec::new());
     for (system, folder) in projects(root) {
-        match system.tasks(&folder) {
+        match system.tasks(&folder, mode(root, system, &folder, chosen)) {
             Ok(found) => tasks.extend(found),
             Err(problem) => problems.push(problem),
         }
@@ -197,7 +335,7 @@ pub fn tasks(root: &Path) -> (Vec<Task>, Vec<String>) {
 }
 
 /// Finds out how to run a place in the code.
-pub fn task_at(root: &Path, spot: &Spot) -> Result<Task, String> {
+pub fn task_at(root: &Path, spot: &Spot, chosen: &Chosen) -> Result<Task, String> {
     let rust = spot.path.extension().is_some_and(|e| e == "rs");
     let marker = if rust { "Cargo.toml" } else { "CMakeLists.txt" };
     let mut projects = projects(root).into_iter();
@@ -205,14 +343,26 @@ pub fn task_at(root: &Path, spot: &Spot) -> Result<Task, String> {
         .find(|(system, folder)| system.marker() == marker && spot.path.starts_with(folder));
     let (system, folder) =
         project.ok_or_else(|| format!("There is no {marker} at the top of this project."))?;
-    system.task_at(&folder, spot)
+    let mut task = system.task_at(&folder, spot, mode(root, system, &folder, chosen))?;
+    task.spot = Some(spot.clone());
+    Ok(task)
 }
 
 /// Runs a program that answers a question, and returns what it says.
 fn ask(program: &str, arguments: &[&str], folder: &Path) -> Result<Vec<u8>, String> {
+    ask_step(&Step::new(
+        program,
+        arguments.iter().copied(),
+        folder,
+        false,
+    ))
+}
+
+fn ask_step(step: &Step) -> Result<Vec<u8>, String> {
+    let program = &step.program;
     let mut command = background_command(program);
-    process::clean(&mut command);
-    let output = command.args(arguments).current_dir(folder).output();
+    process::set_up(&mut command, step);
+    let output = command.output();
     let output = output.map_err(|error| format!("Could not start {program}: {error}"))?;
     if output.status.success() {
         return Ok(output.stdout);

@@ -13,6 +13,15 @@ use std::sync::LazyLock;
 #[action(namespace = verso, no_json)]
 pub struct Run(pub Command);
 
+/// Builds a project in another mode from now on. The project decides which
+/// ones there are, so these are no commands.
+#[derive(Clone, Debug, PartialEq, Eq, Action)]
+#[action(namespace = verso, no_json)]
+pub struct ChooseMode {
+    pub project: String,
+    pub mode: String,
+}
+
 /// The menu a command is found in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {

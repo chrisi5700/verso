@@ -137,6 +137,13 @@ OpenRouter. Everything must also work without a model.
 - [x] Run programs, tests and builds from a list, or any command.
 - [x] Run a test, a module of tests or a program from its line.
 - [x] Output with links to the code, and sending it to the agent.
+- [x] Presets of CMake, and modes such as Debug and Release (Run > Preset or
+      Mode). Each worktree keeps its own.
+- [x] Set up Microsoft's compiler as its command prompt does, for presets that
+      use Ninja.
+- [ ] Check that on a real Windows.
+- [ ] A debugger: breakpoints, stepping, variables and the call stack. The
+      debug adapter protocol is to debuggers what LSP is to language servers.
 - [ ] Python, and others as they are needed.
 - [ ] Arguments and environment variables for programs.
 - [ ] Input for programs, and a real terminal.

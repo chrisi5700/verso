@@ -2,19 +2,51 @@
 //! file API, and the tests from CTest, whatever framework they are written
 //! with.
 
-use crate::{Kind, Outcome, Spot, Step, System, Task, What, ask, read_json};
+use crate::presets::{self, Presets};
+use crate::{
+    Kind, Mode, Modes, Outcome, Spot, Step, System, Task, What, ask_step, read_json, visual_studio,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::SystemTime;
 
 pub struct CMake;
 
-/// A folder that CMake builds in.
-struct Build {
+/// One mode: a preset, or a type of build such as Debug.
+struct Setup {
+    /// Stays the same between runs of Verso.
+    id: String,
+    name: String,
     folder: PathBuf,
+    /// When the folder was last configured, if ever.
+    used: Option<SystemTime>,
+    configuration: Wanted,
+    /// The target of Visual Studio's compiler, if it is needed.
+    visual_studio: Option<String>,
+    /// The presets it uses, if the project has any.
+    preset: Option<Preset>,
+}
+
+/// Which of the configurations in a build folder belong to a mode.
+enum Wanted {
+    All,
+    One(String),
+}
+
+struct Preset {
+    configure: String,
+    build: Option<presets::Use>,
+    tests: Vec<presets::Use>,
+}
+
+/// What CMake builds in a folder.
+struct Build {
     /// Debug or Release, for example. Some generators have several at once.
     configurations: Vec<Configuration>,
+    /// Whether the folder has more of them than the mode uses.
+    several: bool,
 }
 
 struct Configuration {
@@ -30,8 +62,62 @@ struct Target {
     sources: Vec<PathBuf>,
 }
 
-/// Finds the folder that was used last among the usual places.
-fn build_folder(project: &Path) -> Option<PathBuf> {
+/// What is known about a build folder from its cache.
+struct Cache {
+    folder: PathBuf,
+    changed: SystemTime,
+    text: String,
+}
+
+impl Cache {
+    fn read(folder: &Path) -> Option<Self> {
+        let path = folder.join("CMakeCache.txt");
+        Some(Self {
+            folder: folder.to_owned(),
+            text: fs::read_to_string(&path).ok()?,
+            changed: fs::metadata(path).and_then(|data| data.modified()).ok()?,
+        })
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        let mut lines = self.text.lines();
+        let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
+        let value = value.split_once('=')?.1.trim();
+        (!value.is_empty()).then_some(value)
+    }
+
+    /// The types it can build. Most generators have one for each folder.
+    fn types(&self) -> Vec<String> {
+        let generator = self.get("CMAKE_GENERATOR").unwrap_or_default();
+        let several = ["Visual Studio", "Xcode", "Ninja Multi-Config"];
+        if several.iter().any(|name| generator.starts_with(name)) {
+            let types = self.get("CMAKE_CONFIGURATION_TYPES");
+            let types = types.unwrap_or("Debug;Release;MinSizeRel;RelWithDebInfo");
+            return types.split(';').map(str::to_owned).collect();
+        }
+        vec![self.get("CMAKE_BUILD_TYPE").unwrap_or_default().to_owned()]
+    }
+
+    fn visual_studio(&self) -> Option<String> {
+        visual_studio(
+            self.get("CMAKE_GENERATOR"),
+            self.get("CMAKE_CXX_COMPILER"),
+            None,
+        )
+    }
+}
+
+fn visual_studio(
+    generator: Option<&str>,
+    compiler: Option<&str>,
+    architecture: Option<&str>,
+) -> Option<String> {
+    let arm = cfg!(target_arch = "aarch64");
+    visual_studio::target(generator, compiler, architecture, arm)
+}
+
+/// The build folders in the usual places.
+fn build_folders(project: &Path) -> Vec<Cache> {
     let below = |folder: &Path| {
         let entries = fs::read_dir(folder).into_iter().flatten().flatten();
         let folders = entries.map(|entry| entry.path());
@@ -53,22 +139,155 @@ fn build_folder(project: &Path) -> Option<PathBuf> {
         .filter(is_build)
         .flat_map(|f| below(f))
         .collect();
-    let source = project.canonicalize().ok()?;
-    let used = |folder: &PathBuf| -> Option<SystemTime> {
-        let cache = folder.join("CMakeCache.txt");
-        let text = fs::read_to_string(&cache).ok()?;
-        let mut lines = text.lines();
-        let home = lines.find_map(|line| line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))?;
-        // Not one of a library that is built along.
-        let same = Path::new(home)
-            .canonicalize()
-            .is_ok_and(|home| home == source);
-        let changed = fs::metadata(cache).and_then(|data| data.modified()).ok()?;
-        same.then_some(changed)
+    let Ok(source) = project.canonicalize() else {
+        return Vec::new();
     };
     let all = near.into_iter().chain(deeper).chain(deepest);
-    let used = all.filter_map(|folder| Some((used(&folder)?, folder)));
-    used.max().map(|(_, folder)| folder)
+    let caches = all.filter_map(|folder| {
+        let cache = Cache::read(&folder)?;
+        // Not one of a library that is built along.
+        let home = Path::new(cache.get("CMAKE_HOME_DIRECTORY")?);
+        let same = home.canonicalize().is_ok_and(|home| home == source);
+        same.then_some(cache)
+    });
+    let mut caches: Vec<_> = caches.collect();
+    caches.sort_by_key(|cache| std::cmp::Reverse(cache.changed));
+    caches
+}
+
+/// The modes of a project without presets.
+fn types(project: &Path) -> Vec<Setup> {
+    let caches = build_folders(project);
+    let mut names = ["Debug", "Release", "RelWithDebInfo", "MinSizeRel"]
+        .map(str::to_owned)
+        .to_vec();
+    for name in caches.iter().flat_map(Cache::types) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let setups = names.into_iter().map(|name| {
+        let cache = caches.iter().find(|cache| cache.types().contains(&name));
+        // The first one gets the usual folder.
+        let folder = match caches.is_empty() {
+            true => project.join("build"),
+            false => project.join("build").join(name.to_lowercase()),
+        };
+        Setup {
+            id: name.clone(),
+            folder: cache.map_or(folder, |cache| cache.folder.clone()),
+            used: cache.map(|cache| cache.changed),
+            visual_studio: cache.and_then(Cache::visual_studio),
+            preset: None,
+            configuration: Wanted::One(name.clone()),
+            name: match name.is_empty() {
+                true => "No build type".into(),
+                false => name,
+            },
+        }
+    });
+    setups.collect()
+}
+
+/// The modes of a project with presets. The reader chooses how to build, and
+/// the rest follows from it.
+fn from_presets(project: &Path) -> Result<Vec<Setup>, String> {
+    let Presets {
+        configure,
+        build,
+        test,
+    } = presets::read(project)?;
+    let setup = |configure: &presets::Configure, build: Option<&presets::Use>| {
+        let cache = Cache::read(&configure.folder);
+        let architecture = configure.architecture.as_deref();
+        let cached = |name| cache.as_ref().and_then(|cache| cache.get(name));
+        let configuration = build.and_then(|build| build.configuration.clone());
+        let fits = |test: &&presets::Use| {
+            let both = test.configuration.as_ref().zip(configuration.as_ref());
+            let differ = both.is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b));
+            test.configure == configure.name && !differ
+        };
+        let mut tests: Vec<_> = test.iter().filter(fits).cloned().collect();
+        // A single test is less likely to be left out by the first one.
+        tests.sort_by_key(|test| test.filter);
+        let (kind, name, title) = match build {
+            Some(build) => ("build", &build.name, &build.title),
+            None => ("configure", &configure.name, &configure.title),
+        };
+        Setup {
+            id: format!("{kind}:{name}"),
+            name: title.clone(),
+            folder: configure.folder.clone(),
+            used: cache.as_ref().map(|cache| cache.changed),
+            configuration: match build {
+                Some(_) => Wanted::One(configuration.unwrap_or_default()),
+                None => Wanted::All,
+            },
+            visual_studio: visual_studio(
+                cached("CMAKE_GENERATOR").or(configure.generator.as_deref()),
+                cached("CMAKE_CXX_COMPILER").or(configure.compiler.as_deref()),
+                architecture,
+            ),
+            preset: Some(Preset {
+                configure: configure.name.clone(),
+                build: build.cloned(),
+                tests,
+            }),
+        }
+    };
+    let mut setups = Vec::new();
+    for configure in &configure {
+        let own = build
+            .iter()
+            .filter(|build| build.configure == configure.name);
+        let before = setups.len();
+        setups.extend(own.map(|build| setup(configure, Some(build))));
+        if setups.len() == before {
+            setups.push(setup(configure, None));
+        }
+    }
+    // Names that are shown twice say nothing.
+    let titles: Vec<_> = setups.iter().map(|setup| setup.name.clone()).collect();
+    for setup in &mut setups {
+        if titles.iter().filter(|title| **title == setup.name).count() > 1 {
+            setup.name = setup.id.split_once(':').map_or("", |id| id.1).to_owned();
+        }
+    }
+    Ok(setups)
+}
+
+fn setups(project: &Path) -> Result<Vec<Setup>, String> {
+    match presets::exist(project) {
+        true => from_presets(project),
+        false => Ok(types(project)),
+    }
+}
+
+/// The mode that was chosen, or else the one that was configured last.
+fn current<'a>(setups: &'a [Setup], mode: Option<&str>) -> Option<&'a Setup> {
+    let chosen = setups.iter().find(|setup| Some(&setup.id[..]) == mode);
+    let used = setups.iter().filter(|setup| setup.used.is_some());
+    // The first one of those that share a folder.
+    chosen.or_else(|| used.rev().max_by_key(|setup| setup.used))
+}
+
+/// A step that finds CMake, and the compiler where that takes more.
+pub fn step(
+    program: &str,
+    arguments: Vec<String>,
+    project: &Path,
+    visual_studio: Option<String>,
+) -> Step {
+    static FOUND: LazyLock<bool> = LazyLock::new(|| {
+        let paths = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&paths).any(|path| path.join("cmake.exe").is_file())
+    });
+    // Visual Studio brings one along that only its command prompt finds.
+    let hidden = cfg!(windows) && !*FOUND;
+    Step {
+        visual_studio: visual_studio.or(hidden.then(|| "x64".into())),
+        ..Step::new(program, arguments, project, true)
+    }
 }
 
 /// The latest answer of the file API.
@@ -88,10 +307,12 @@ fn read(path: &Path) -> Result<Value, String> {
 }
 
 impl Build {
-    fn read(project: &Path) -> Result<Option<Self>, String> {
-        let Some(folder) = build_folder(project) else {
+    /// Reads what there is to build, or nothing before it was configured.
+    fn read(setup: &Setup, project: &Path) -> Result<Option<Self>, String> {
+        if setup.used.is_none() {
             return Ok(None);
-        };
+        }
+        let folder = &setup.folder;
         const CLIENT: &str = "client-verso";
         let query = folder.join(".cmake/api/v1/query").join(CLIENT);
         let kind = "codemodel-v2";
@@ -99,7 +320,7 @@ impl Build {
             let file = &index["reply"][CLIENT][kind]["jsonFile"];
             file.as_str().map(str::to_owned)
         };
-        let known = index(&folder).and_then(|index| answered(&read(&index).ok()?));
+        let known = index(folder).and_then(|index| answered(&read(&index).ok()?));
         let model = match known {
             Some(model) => model,
             None => {
@@ -108,8 +329,8 @@ impl Build {
                 asked
                     .and_then(|()| fs::write(query.join(kind), ""))
                     .map_err(|error| format!("{}: {error}", query.display()))?;
-                ask("cmake", &["."], &folder)?;
-                let index = index(&folder).ok_or("CMake did not say what it builds.")?;
+                ask_step(&setup.configure(project))?;
+                let index = index(folder).ok_or("CMake did not say what it builds.")?;
                 answered(&read(&index)?).ok_or("CMake did not say what it builds.")?
             }
         };
@@ -118,8 +339,15 @@ impl Build {
         let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         let source = PathBuf::from(text(&model["paths"]["source"]));
+        let mut found = list(&model["configurations"]);
+        let several = found.len() > 1;
+        if let Wanted::One(wanted) = &setup.configuration {
+            let is = |found: &Value| text(&found["name"]).eq_ignore_ascii_case(wanted);
+            let index = found.iter().position(is).unwrap_or(0);
+            found = found.into_iter().skip(index).take(1).collect();
+        }
         let mut configurations = Vec::new();
-        for configuration in list(&model["configurations"]) {
+        for configuration in found {
             let mut targets = Vec::new();
             for target in list(&configuration["targets"]) {
                 let target = read(&replies.join(text(&target["jsonFile"])))?;
@@ -139,56 +367,137 @@ impl Build {
             });
         }
         Ok(Some(Self {
-            folder,
             configurations,
+            several,
         }))
     }
 
+    /// What a task is called after, besides its name.
+    fn mode(&self, setup: &Setup, configuration: &str) -> String {
+        match self.configurations.len() {
+            0 | 1 => setup.name.clone(),
+            _ => format!("{}, {configuration}", setup.name),
+        }
+    }
+
     /// Builds one target, or everything.
-    fn build(&self, configuration: &str, target: Option<&str>, project: &Path) -> Step {
-        let mut arguments = vec!["--build".into(), self.shown(project)];
-        if !configuration.is_empty() {
+    fn build(
+        &self,
+        setup: &Setup,
+        configuration: &str,
+        target: Option<&str>,
+        project: &Path,
+    ) -> Step {
+        let preset = setup.preset.as_ref().and_then(|p| p.build.as_ref());
+        let mut arguments = vec!["--build".into()];
+        match preset {
+            Some(preset) => arguments.extend(["--preset".into(), preset.name.clone()]),
+            None => arguments.push(setup.shown(project)),
+        }
+        let known = preset.is_some_and(|p| !self.several || p.configuration.is_some());
+        if !configuration.is_empty() && !known {
             arguments.extend(["--config".into(), configuration.to_owned()]);
         }
         if let Some(target) = target {
             arguments.extend(["--target".into(), target.to_owned()]);
         }
-        // Without a number, Make would start everything at once.
-        let jobs = std::thread::available_parallelism().map_or(4, |jobs| jobs.get());
-        arguments.extend(["--parallel".into(), jobs.to_string()]);
-        Step::new("cmake", arguments, project, true)
+        if !preset.is_some_and(|preset| preset.jobs) {
+            // Without a number, Make would start everything at once.
+            let jobs = std::thread::available_parallelism().map_or(4, |jobs| jobs.get());
+            arguments.extend(["--parallel".into(), jobs.to_string()]);
+        }
+        setup.step("cmake", arguments, project)
     }
 
-    fn test(&self, configuration: &str, only: Option<String>, project: &Path) -> Step {
-        let mut arguments = vec!["--test-dir".into(), self.shown(project)];
-        if !configuration.is_empty() {
+    fn program(
+        &self,
+        setup: &Setup,
+        configuration: &str,
+        target: &Target,
+        project: &Path,
+    ) -> Option<Task> {
+        let program = target.program.as_ref()?.display().to_string();
+        let run = Step {
+            heavy: false,
+            ..setup.step(&program, Vec::new(), project)
+        };
+        Some(Task {
+            name: format!("Run {}", target.name),
+            detail: String::new(),
+            mode: self.mode(setup, configuration),
+            kind: Kind::Program,
+            steps: vec![
+                self.build(setup, configuration, Some(&target.name), project),
+                run,
+            ],
+            spot: None,
+            system: Some(&CMake),
+        })
+    }
+}
+
+impl Setup {
+    fn step(&self, program: &str, arguments: Vec<String>, project: &Path) -> Step {
+        step(program, arguments, project, self.visual_studio.clone())
+    }
+
+    fn configure(&self, project: &Path) -> Step {
+        let mut arguments;
+        if let Some(preset) = &self.preset {
+            arguments = vec!["--preset".into(), preset.configure.clone()];
+        } else {
+            arguments = ["-S", ".", "-B"].map(str::to_owned).to_vec();
+            arguments.push(self.shown(project));
+            if self.used.is_none() {
+                // Most generators would leave out what a debugger needs.
+                arguments.push(format!("-DCMAKE_BUILD_TYPE={}", self.id));
+            }
+        }
+        self.step("cmake", arguments, project)
+    }
+
+    fn configure_task(&self, project: &Path) -> Task {
+        Task {
+            name: "Configure".into(),
+            detail: "cmake".into(),
+            mode: self.name.clone(),
+            kind: Kind::Build,
+            steps: vec![self.configure(project)],
+            spot: None,
+            system: Some(&CMake),
+        }
+    }
+
+    /// Runs tests as a preset says, or those in the build folder.
+    fn test(
+        &self,
+        preset: Option<&presets::Use>,
+        configuration: &str,
+        only: Option<String>,
+        project: &Path,
+    ) -> Step {
+        let mut arguments = match preset {
+            Some(preset) => vec!["--preset".into(), preset.name.clone()],
+            None => vec!["--test-dir".into(), self.shown(project)],
+        };
+        let known = preset.is_some_and(|preset| preset.configuration.is_some());
+        if !configuration.is_empty() && !known {
             arguments.extend(["-C".into(), configuration.to_owned()]);
         }
         arguments.push("--output-on-failure".into());
         if let Some(only) = only {
             arguments.extend(["-R".into(), only, "--no-tests=error".into()]);
         }
-        Step::new("ctest", arguments, project, true)
+        self.step("ctest", arguments, project)
+    }
+
+    fn tests(&self) -> &[presets::Use] {
+        self.preset.as_ref().map_or(&[], |preset| &preset.tests)
     }
 
     fn shown(&self, project: &Path) -> String {
         let short = self.folder.strip_prefix(project).unwrap_or(&self.folder);
         short.display().to_string()
-    }
-
-    fn program(&self, configuration: &str, target: &Target, project: &Path) -> Option<Task> {
-        let program = target.program.as_ref()?.display().to_string();
-        let none: [&str; 0] = [];
-        Some(Task {
-            name: format!("Run {}", target.name),
-            detail: configuration.to_owned(),
-            kind: Kind::Program,
-            steps: vec![
-                self.build(configuration, Some(&target.name), project),
-                Step::new(&program, none, project, false),
-            ],
-            system: Some(&CMake),
-        })
     }
 }
 
@@ -205,53 +514,89 @@ fn escape(name: &str) -> String {
 }
 
 const NOT_CONFIGURED: &str =
-    "This project has no build folder yet. Choose \"Configure\" in the list of what to run.";
+    "This is not configured yet. Choose \"Configure\" in the list of what to run.";
 
 impl System for CMake {
     fn marker(&self) -> &'static str {
         "CMakeLists.txt"
     }
 
-    fn tasks(&self, folder: &Path) -> Result<Vec<Task>, String> {
-        let task = |name: &str, detail: &str, kind, steps| Task {
-            name: name.to_owned(),
-            detail: detail.to_owned(),
-            kind,
-            steps,
-            system: Some(&CMake),
+    fn name(&self) -> &'static str {
+        "CMake"
+    }
+
+    fn modes(&self, folder: &Path, chosen: Option<&str>) -> Result<Modes, String> {
+        let setups = setups(folder)?;
+        let mode = |setup: &Setup| Mode {
+            id: setup.id.clone(),
+            name: setup.name.clone(),
         };
-        let configure = |name: &str, new: bool| {
-            let mut arguments = vec!["-S", ".", "-B", name];
-            if new {
-                // Most generators would leave out what a debugger needs.
-                arguments.push("-DCMAKE_BUILD_TYPE=Debug");
-            }
-            let step = Step::new("cmake", arguments, folder, true);
-            task("Configure", "cmake", Kind::Build, vec![step])
+        Ok(Modes {
+            word: match presets::exist(folder) {
+                true => "Preset",
+                false => "Mode",
+            },
+            current: current(&setups, chosen).map(|setup| setup.id.clone()),
+            all: setups.iter().map(mode).collect(),
+        })
+    }
+
+    fn prepare(&self, folder: &Path, mode: &str) -> Option<Task> {
+        let setups = setups(folder).ok()?;
+        let setup = setups.iter().find(|setup| setup.id == mode)?;
+        setup.used.is_none().then(|| setup.configure_task(folder))
+    }
+
+    fn tasks(&self, folder: &Path, mode: Option<&str>) -> Result<Vec<Task>, String> {
+        let setups = setups(folder)?;
+        let Some(setup) = current(&setups, mode) else {
+            // Configuring one of them chooses it.
+            let most = match presets::exist(folder) {
+                true => setups.len(),
+                false => 1,
+            };
+            let setups = setups.iter().take(most);
+            return Ok(setups.map(|setup| setup.configure_task(folder)).collect());
         };
-        let Some(build) = Build::read(folder)? else {
-            return Ok(vec![configure("build", true)]);
+        let configure = setup.configure_task(folder);
+        let Some(build) = Build::read(setup, folder)? else {
+            return Ok(vec![configure]);
         };
         let mut tasks = Vec::new();
         for Configuration { name, targets } in &build.configurations {
+            let task = |title: &str, detail: &str, kind, steps| Task {
+                name: title.to_owned(),
+                detail: detail.to_owned(),
+                mode: build.mode(setup, name),
+                kind,
+                steps,
+                spot: None,
+                system: Some(&CMake),
+            };
             let programs = targets.iter();
-            tasks.extend(programs.filter_map(|target| build.program(name, target, folder)));
-            let everything = build.build(name, None, folder);
-            let steps = vec![everything.clone(), build.test(name, None, folder)];
-            tasks.push(task("All tests", name, Kind::Tests, steps));
-            tasks.push(task(
-                "Build everything",
-                name,
-                Kind::Build,
-                vec![everything],
-            ));
+            tasks.extend(programs.filter_map(|target| build.program(setup, name, target, folder)));
+            let everything = build.build(setup, name, None, folder);
+            let tests = |preset: Option<&presets::Use>| {
+                let detail = preset.map_or("", |preset| &preset.title);
+                let test = setup.test(preset, name, None, folder);
+                let steps = vec![everything.clone(), test];
+                task("All tests", detail, Kind::Tests, steps)
+            };
+            match setup.tests() {
+                [] => tasks.push(tests(None)),
+                presets => tasks.extend(presets.iter().map(|preset| tests(Some(preset)))),
+            }
+            let steps = vec![everything.clone()];
+            tasks.push(task("Build everything", "", Kind::Build, steps));
         }
-        tasks.push(configure(&build.shown(folder), false));
+        tasks.push(configure);
         Ok(tasks)
     }
 
-    fn task_at(&self, folder: &Path, spot: &Spot) -> Result<Task, String> {
-        let build = Build::read(folder)?.ok_or(NOT_CONFIGURED)?;
+    fn task_at(&self, folder: &Path, spot: &Spot, mode: Option<&str>) -> Result<Task, String> {
+        let setups = setups(folder)?;
+        let setup = current(&setups, mode).ok_or(NOT_CONFIGURED)?;
+        let build = Build::read(setup, folder)?.ok_or(NOT_CONFIGURED)?;
         let configuration = build.configurations.first().ok_or(NOT_CONFIGURED)?;
         let path = spot.path.canonicalize().unwrap_or(spot.path.clone());
         let same = |source: &PathBuf| {
@@ -262,7 +607,7 @@ impl System for CMake {
         let name = match &spot.what {
             What::Main => {
                 let target = target.ok_or("No target of CMake contains this file.")?;
-                let program = build.program(&configuration.name, target, folder);
+                let program = build.program(setup, &configuration.name, target, folder);
                 return program.ok_or("CMake does not build a program from this file.".into());
             }
             What::Test(name) | What::Tests(name) => name,
@@ -270,14 +615,17 @@ impl System for CMake {
         // Tests with parameters have something before and after the name.
         let only = format!("(^|/){}($|/)", escape(name));
         let target = target.map(|target| &target.name[..]);
+        let preset = setup.tests().first();
         Ok(Task {
             name: name.clone(),
             detail: target.unwrap_or_default().to_owned(),
+            mode: build.mode(setup, &configuration.name),
             kind: Kind::Tests,
             steps: vec![
-                build.build(&configuration.name, target, folder),
-                build.test(&configuration.name, Some(only), folder),
+                build.build(setup, &configuration.name, target, folder),
+                setup.test(preset, &configuration.name, Some(only), folder),
             ],
+            spot: None,
             system: Some(&CMake),
         })
     }
@@ -302,6 +650,7 @@ impl System for CMake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Chosen;
 
     #[test]
     fn results_are_read() {
@@ -331,7 +680,7 @@ mod tests {
         let checks = "int main(int count, char**) { return count - 1; }";
         fs::write(root.join("checks.cpp"), checks).unwrap();
         let names = |tasks: &[Task]| tasks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
-        let tasks = CMake.tasks(&root).unwrap();
+        let tasks = CMake.tasks(&root, None).unwrap();
         assert_eq!(names(&tasks), ["Configure"]);
         let mut output = Vec::new();
         let mut run = |task: &Task| {
@@ -346,7 +695,7 @@ mod tests {
             eprintln!("CMake does not work here");
             return;
         }
-        let tasks = CMake.tasks(&root).unwrap();
+        let tasks = CMake.tasks(&root, None).unwrap();
         let found = names(&tasks);
         for name in ["Run app", "Run checks", "All tests", "Build everything"] {
             assert!(found.iter().any(|found| found == name), "{found:?}");
@@ -355,7 +704,7 @@ mod tests {
         assert!(run(app));
         let at = |path: &str, what| {
             let path = root.join(path);
-            crate::task_at(&root, &Spot { path, what }).unwrap()
+            crate::task_at(&root, &Spot { path, what }, &Chosen::new()).unwrap()
         };
         assert!(run(&at("app.cpp", What::Main)));
         assert!(run(&at("checks.cpp", What::Test("Good.One".into()))));
@@ -364,5 +713,125 @@ mod tests {
         let read = output.iter().filter_map(|line| CMake.outcome(line));
         let read: Vec<_> = read.map(|outcome| (outcome.name, outcome.passed)).collect();
         assert_eq!(read, [("Good.One".into(), true), ("Bad.One".into(), false)]);
+    }
+    fn run(task: &Task) -> (bool, Vec<String>) {
+        let mut output = Vec::new();
+        let mut steps = task.steps.iter();
+        let control = crate::Control::default();
+        let passed =
+            steps.all(|step| crate::run(step, &control, &mut |line| output.push(line)) == Ok(true));
+        (passed, output)
+    }
+
+    const PROJECT: &str = "cmake_minimum_required(VERSION 3.20)\nproject(small CXX)\n\
+                           enable_testing()\nadd_executable(app app.cpp)\n\
+                           add_test(NAME One COMMAND app)\n";
+
+    /// Skipped where CMake or a compiler is missing.
+    #[test]
+    fn a_type_that_is_chosen_gets_its_own_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::write(root.join("CMakeLists.txt"), PROJECT).unwrap();
+        fs::write(root.join("app.cpp"), "int main() { return 0; }").unwrap();
+        let choice = |chosen: &Chosen| crate::choices(&root, chosen).remove(0);
+        let first = choice(&Chosen::new());
+        assert_eq!((&first.title[..], &first.current), ("Mode", &None));
+        if !run(&crate::tasks(&root, &Chosen::new()).0[0]).0 {
+            eprintln!("CMake does not work here");
+            return;
+        }
+        assert_eq!(choice(&Chosen::new()).current.as_deref(), Some("Debug"));
+        let app = crate::tasks(&root, &Chosen::new()).0.remove(0);
+        assert_eq!(app.about(), "Debug");
+
+        let chosen = Chosen::from([(first.project.clone(), "Release".into())]);
+        if let Some(configure) = crate::prepare(&root, &first.project, &chosen) {
+            assert!(crate::again(&root, &app, &chosen).is_err());
+            assert!(run(&configure).0);
+            assert!(root.join("build/release/CMakeCache.txt").is_file());
+        }
+        assert!(crate::prepare(&root, &first.project, &chosen).is_none());
+        let app = crate::again(&root, &app, &chosen).unwrap();
+        assert_eq!(app.about(), "Release");
+        assert!(run(&app).0);
+        // Going back finds the first folder again.
+        let chosen = Chosen::from([(first.project, "Debug".into())]);
+        assert!(crate::prepare(&root, "CMake", &chosen).is_none());
+        let shown = format!("{:?}", crate::again(&root, &app, &chosen).unwrap());
+        assert!(
+            shown.contains("cmake --build build --config Debug"),
+            "{shown}"
+        );
+    }
+
+    /// Skipped where CMake or a compiler is missing.
+    #[test]
+    fn presets_are_used_for_everything() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::write(root.join("CMakeLists.txt"), PROJECT).unwrap();
+        fs::write(root.join("app.cpp"), "int main() { return 0; }").unwrap();
+        let presets = r#"{ "version": 4, "include": ["more/base.json"],
+            "configurePresets": [
+              { "name": "debug", "displayName": "For debugging", "inherits": "base" },
+              { "name": "plain", "inherits": "base" },
+              { "name": "elsewhere", "inherits": "base",
+                "condition": { "type": "const", "value": false } }],
+            "buildPresets": [
+              { "name": "one", "configurePreset": "debug", "jobs": 2 },
+              { "name": "two", "configurePreset": "debug" },
+              { "name": "none", "configurePreset": "elsewhere" }],
+            "testPresets": [
+              { "name": "few", "configurePreset": "debug",
+                "filter": { "exclude": { "name": "One" } } },
+              { "name": "all", "configurePreset": "debug" }] }"#;
+        fs::write(root.join("CMakePresets.json"), presets).unwrap();
+        fs::create_dir(root.join("more")).unwrap();
+        let base = r#"{ "version": 4, "configurePresets": [
+              { "name": "base", "hidden": true, "binaryDir": "${fileDir}/made/${presetName}",
+                "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } }] }"#;
+        fs::write(root.join("more/base.json"), base).unwrap();
+        let none = Chosen::new();
+        let (tasks, problems) = crate::tasks(&root, &none);
+        if !problems.is_empty() {
+            eprintln!("CMake does not work here: {problems:?}");
+            return;
+        }
+        let choice = crate::choices(&root, &none).remove(0);
+        assert_eq!((&choice.title[..], &choice.current), ("Preset", &None));
+        let ids: Vec<_> = choice.modes.iter().map(|mode| &mode.id[..]).collect();
+        assert_eq!(ids, ["build:one", "build:two", "configure:plain"]);
+        // Before one is configured, all of them can be.
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[2].steps[0].to_string(), "cmake --preset plain");
+
+        let chosen = Chosen::from([(choice.project.clone(), "build:one".into())]);
+        let configure = crate::prepare(&root, &choice.project, &chosen).unwrap();
+        if !run(&configure).0 {
+            eprintln!("CMake does not work here");
+            return;
+        }
+        let (tasks, problems) = crate::tasks(&root, &chosen);
+        assert!(problems.is_empty(), "{problems:?}");
+        let shown: Vec<_> = tasks.iter().map(|task| format!("{task:?}")).collect();
+        assert!(
+            shown[0].starts_with("Run app (one): cmake --build --preset one --target app && "),
+            "{shown:?}"
+        );
+        assert!(run(&tasks[0]).0);
+        // The one that leaves nothing out comes first.
+        assert!(shown[1].contains("ctest --preset all"), "{shown:?}");
+        assert!(shown[2].contains("ctest --preset few"), "{shown:?}");
+        let spot = Spot {
+            path: root.join("app.cpp"),
+            what: What::Test("One".into()),
+        };
+        let test = crate::task_at(&root, &spot, &chosen).unwrap();
+        let (passed, output) = run(&test);
+        assert!(passed, "{output:?}");
+        // Without a choice, the one that was configured last is used.
+        let choice = crate::choices(&root, &none).remove(0);
+        assert_eq!(choice.current.as_deref(), Some("build:one"));
     }
 }

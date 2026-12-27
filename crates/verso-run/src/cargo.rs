@@ -1,6 +1,6 @@
 //! Rust projects.
 
-use crate::{Kind, Outcome, Spot, Step, System, Task, What, ask, read_json};
+use crate::{Kind, Mode, Modes, Outcome, Spot, Step, System, Task, What, ask, read_json};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -84,13 +84,68 @@ fn words(words: &[&str]) -> Vec<String> {
     words.iter().map(|word| (*word).to_owned()).collect()
 }
 
-fn program(folder: &Path, package: &Package, target: &Target, release: bool) -> Task {
+/// Cargo has nothing like it, so it is made on the command line.
+const WITH_DEBUG: &str = "release-with-debug";
+
+fn modes(folder: &Path) -> Vec<Mode> {
+    let manifest = std::fs::read_to_string(folder.join("Cargo.toml")).unwrap_or_default();
+    // Cargo itself says what is wrong with it.
+    let manifest: toml::Table = toml::from_str(&manifest).unwrap_or_default();
+    let profiles = manifest.get("profile").and_then(|p| p.as_table());
+    let profile = |name: &str| profiles?.get(name);
+    let mode = |id: &str, name: &str| Mode {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    };
+    let mut modes = vec![mode("dev", "Debug"), mode("release", "Release")];
+    let has_debug = profile("release").is_some_and(|p| p.get("debug").is_some());
+    if !has_debug && profile(WITH_DEBUG).is_none() {
+        modes.push(mode(WITH_DEBUG, "Release with debug info"));
+    }
+    let own = profiles.into_iter().flat_map(|profiles| profiles.keys());
+    let own = own.filter(|name| !["dev", "release", "test", "bench"].contains(&&name[..]));
+    modes.extend(own.map(|name| mode(name, name)));
+    modes
+}
+
+/// How a mode is asked for, and what to call it unless it is the usual one.
+struct Profile {
+    options: Vec<String>,
+    name: String,
+}
+
+impl Profile {
+    fn new(folder: &Path, mode: Option<&str>) -> Self {
+        let modes = modes(folder).into_iter();
+        let mode = modes.skip(1).find(|known| Some(&known.id[..]) == mode);
+        let Some(Mode { id, name }) = mode else {
+            return Self {
+                options: Vec::new(),
+                name: String::new(),
+            };
+        };
+        let options = match &id[..] {
+            "release" => words(&["--release"]),
+            // Its own name differs from the shown one only if it is ours.
+            WITH_DEBUG if name != id => vec![
+                "--config".into(),
+                format!("profile.{id}.inherits='release'"),
+                "--config".into(),
+                format!("profile.{id}.debug=true"),
+                "--profile".into(),
+                id,
+            ],
+            _ => vec!["--profile".into(), id],
+        };
+        Self { options, name }
+    }
+}
+
+fn program(folder: &Path, package: &Package, target: &Target, profile: &Profile) -> Task {
     let step = |action: &str, heavy| {
         let mut arguments = vec![action.to_owned()];
         arguments.extend(target.select(&package.name));
-        if release {
-            arguments.push("--release".into());
-        }
+        arguments.extend(profile.options.iter().cloned());
         cargo(folder, heavy, arguments)
     };
     let mut detail = Vec::new();
@@ -99,15 +154,14 @@ fn program(folder: &Path, package: &Package, target: &Target, release: bool) -> 
     } else if target.name != package.name {
         detail.push(package.name.clone());
     }
-    if release {
-        detail.push("release".into());
-    }
     Task {
         name: format!("Run {}", target.name),
         detail: detail.join(", "),
+        mode: profile.name.clone(),
         kind: Kind::Program,
         // Built first, so that others need not wait until the program ends.
         steps: vec![step("build", true), step("run", false)],
+        spot: None,
         system: Some(&Cargo),
     }
 }
@@ -134,42 +188,59 @@ impl System for Cargo {
         "Cargo.toml"
     }
 
-    fn tasks(&self, folder: &Path) -> Result<Vec<Task>, String> {
+    fn name(&self) -> &'static str {
+        "Cargo"
+    }
+
+    fn modes(&self, folder: &Path, mode: Option<&str>) -> Result<Modes, String> {
+        let all = modes(folder);
+        let current = all.iter().find(|known| Some(&known.id[..]) == mode);
+        Ok(Modes {
+            word: "Mode",
+            current: current.or(all.first()).map(|mode| mode.id.clone()),
+            all,
+        })
+    }
+
+    fn tasks(&self, folder: &Path, mode: Option<&str>) -> Result<Vec<Task>, String> {
         let packages = packages(folder)?;
-        let task = |name: String, kind, arguments: Vec<String>| Task {
-            name,
-            detail: "cargo".into(),
-            kind,
-            steps: vec![cargo(folder, true, arguments)],
-            system: Some(&Cargo),
+        let profile = Profile::new(folder, mode);
+        let task = |name: String, kind, arguments: &[&str]| {
+            let mut arguments = words(arguments);
+            arguments.extend(profile.options.iter().cloned());
+            Task {
+                name,
+                detail: "cargo".into(),
+                mode: profile.name.clone(),
+                kind,
+                steps: vec![cargo(folder, true, arguments)],
+                spot: None,
+                system: Some(&Cargo),
+            }
         };
         let mut tasks = Vec::new();
-        for release in [false, true] {
-            for option in ["--bin", "--example"] {
-                for package in &packages {
-                    let targets = package.targets.iter();
-                    let targets = targets.filter(|target| target.option == option);
-                    tasks.extend(targets.map(|target| program(folder, package, target, release)));
-                }
+        for option in ["--bin", "--example"] {
+            for package in &packages {
+                let targets = package.targets.iter();
+                let targets = targets.filter(|target| target.option == option);
+                tasks.extend(targets.map(|target| program(folder, package, target, &profile)));
             }
-            if release {
-                break;
-            }
-            let all = ["test", "--workspace"];
-            tasks.push(task("All tests".into(), Kind::Tests, words(&all)));
-            if packages.len() > 1 {
-                for Package { name, .. } in &packages {
-                    let arguments = words(&["test", "-p", name]);
-                    tasks.push(task(format!("Tests of {name}"), Kind::Tests, arguments));
-                }
-            }
-            let all = ["build", "--workspace"];
-            tasks.push(task("Build everything".into(), Kind::Build, words(&all)));
         }
+        let all = ["test", "--workspace"];
+        tasks.push(task("All tests".into(), Kind::Tests, &all));
+        if packages.len() > 1 {
+            for Package { name, .. } in &packages {
+                let arguments = ["test", "-p", name];
+                tasks.push(task(format!("Tests of {name}"), Kind::Tests, &arguments));
+            }
+        }
+        let all = ["build", "--workspace"];
+        tasks.push(task("Build everything".into(), Kind::Build, &all));
         Ok(tasks)
     }
 
-    fn task_at(&self, folder: &Path, spot: &Spot) -> Result<Task, String> {
+    fn task_at(&self, folder: &Path, spot: &Spot, mode: Option<&str>) -> Result<Task, String> {
+        let profile = Profile::new(folder, mode);
         // Cargo names files without links in their path.
         let path = spot.path.canonicalize().unwrap_or(spot.path.clone());
         let packages = packages(folder)?;
@@ -187,7 +258,7 @@ impl System for Cargo {
         let target = target.ok_or("Nothing that Cargo builds contains this file.")?;
         let (name, exact) = match &spot.what {
             What::Main if target.is_program() => {
-                return Ok(program(folder, package, target, false));
+                return Ok(program(folder, package, target, &profile));
             }
             What::Main => return Err("Cargo does not build a program from this file.".into()),
             What::Test(name) => (name, true),
@@ -201,6 +272,7 @@ impl System for Cargo {
         }
         let mut arguments = vec!["test".to_owned()];
         arguments.extend(target.select(&package.name));
+        arguments.extend(profile.options);
         arguments.extend(["--".into(), full]);
         if exact {
             arguments.push("--exact".into());
@@ -208,8 +280,10 @@ impl System for Cargo {
         Ok(Task {
             name: name.clone(),
             detail: package.name.clone(),
+            mode: profile.name,
             kind: Kind::Tests,
             steps: vec![cargo(folder, true, arguments)],
+            spot: None,
             system: Some(&Cargo),
         })
     }
@@ -229,6 +303,7 @@ impl System for Cargo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Chosen;
     use std::fs;
 
     #[test]
@@ -255,7 +330,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, text).unwrap();
         }
-        let tasks = Cargo.tasks(&root).unwrap();
+        let tasks = Cargo.tasks(&root, None).unwrap();
         let shown: Vec<_> = tasks.iter().map(|task| format!("{task:?}")).collect();
         assert_eq!(
             shown[..3],
@@ -268,13 +343,12 @@ mod tests {
         );
         assert!(shown.contains(&"All tests (cargo): cargo test --workspace".into()));
         assert!(shown.contains(&"Tests of two (cargo): cargo test -p two".into()));
-        assert!(shown.last().unwrap().ends_with("--example show --release"));
         // Others need not wait for a program that runs.
         assert_eq!(tasks[0].steps.iter().filter(|step| step.heavy).count(), 1);
 
         let at = |path: &str, what: What| {
             let path = root.join(path);
-            let task = crate::task_at(&root, &Spot { path, what });
+            let task = crate::task_at(&root, &Spot { path, what }, &Chosen::new());
             task.map(|task| task.steps.last().unwrap().to_string())
         };
         let test = |path| at(path, What::Test("tests::works".into())).unwrap();
@@ -299,6 +373,58 @@ mod tests {
         let main = at("one/examples/show.rs", What::Main);
         assert_eq!(main.unwrap(), "cargo run -p one --example show");
         assert!(at("two/src/part.rs", What::Main).is_err());
+    }
+
+    #[test]
+    fn everything_follows_the_chosen_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let manifest = "[package]\nname = \"one\"\n[profile.small]\ninherits = \"release\"\n";
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        let choices = crate::choices(&root, &Chosen::new());
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].title, "Mode");
+        assert_eq!(choices[0].current.as_deref(), Some("dev"));
+        let ids: Vec<_> = choices[0].modes.iter().map(|mode| &mode.id[..]).collect();
+        assert_eq!(ids, ["dev", "release", WITH_DEBUG, "small"]);
+
+        let last = |mode: &str| {
+            let chosen = Chosen::from([(choices[0].project.clone(), mode.to_owned())]);
+            let run = crate::tasks(&root, &Chosen::new()).0.remove(0);
+            let run = crate::again(&root, &run, &chosen).unwrap();
+            let spot = Spot {
+                path: root.join("src/main.rs"),
+                what: What::Test("a".into()),
+            };
+            let test = crate::task_at(&root, &spot, &chosen).unwrap();
+            assert_eq!(run.mode, test.mode);
+            (
+                run.mode,
+                run.steps[1].to_string(),
+                test.steps[0].to_string(),
+            )
+        };
+        let own = "--profile small";
+        assert_eq!(
+            last("small"),
+            (
+                "small".into(),
+                format!("cargo run -p one --bin one {own}"),
+                format!("cargo test -p one --bin one {own} -- a --exact"),
+            )
+        );
+        assert!(last("release").1.ends_with(" --release"));
+        assert!(last("dev").1.ends_with("--bin one"));
+        // One that is gone means the usual one.
+        assert!(last("gone").1.ends_with("--bin one"));
+        // Cargo accepts the one that is made on the command line.
+        let Profile { options, .. } = Profile::new(&root, Some(WITH_DEBUG));
+        let mut arguments = words(&["build", "--offline"]);
+        arguments.extend(options);
+        crate::ask_step(&cargo(&root, true, arguments)).unwrap();
+        assert!(root.join("target").join(WITH_DEBUG).is_dir());
     }
 
     #[test]
