@@ -34,8 +34,9 @@ const MAX_BATCH: usize = 512;
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// Items above and below the visible ones that are kept laid out.
 const OVERDRAW: f32 = 600.;
-/// Lines longer than this are hard to follow, however wide the window is.
-const COLUMN: f32 = 860.;
+/// Lines of an answer longer than this are hard to follow, however wide the
+/// window is. Everything else takes the room there is.
+const LONGEST_LINE: f32 = 1100.;
 const LINE: f32 = 22.;
 /// The icon of a step and the space after it. What belongs to the step lines
 /// up with its name.
@@ -681,7 +682,7 @@ impl AgentPane {
                         let _ = pane.update(cx, |_, cx| cx.emit(AgentEvent::Open(path)));
                     });
                 });
-                row.child(text).into_any_element()
+                row.max_w(ui(LONGEST_LINE)).child(text).into_any_element()
             }
             Item::Tool(tool) => self.tool(index, tool, window, cx),
             Item::Note(text) => row
@@ -699,7 +700,7 @@ impl AgentPane {
                 )
                 .into_any_element(),
         };
-        column(item)
+        inset(item)
             .pt(ui(space_above(above, &self.talk.items()[index])))
             .into_any_element()
     }
@@ -1066,14 +1067,10 @@ pub(crate) fn framed(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::
         .border_color(rgb(theme::CONTROL_LINE))
 }
 
-/// Keeps a row to a width that is good to read, in the middle of the pane.
-fn column(row: impl IntoElement) -> gpui::Div {
-    div()
-        .w_full()
-        .px_4()
-        .flex()
-        .justify_center()
-        .child(div().w_full().min_w_0().max_w(ui(COLUMN)).child(row))
+/// The space beside everything in the pane. It begins where the icon of the
+/// first tab does.
+fn inset(row: impl IntoElement) -> gpui::Div {
+    div().w_full().px(ui(12.)).child(row)
 }
 
 /// The space above an item. What belongs together is close together, and every
@@ -1216,7 +1213,7 @@ impl Render for AgentPane {
                     .children(stop)
                     .child(send),
             );
-        let message = column(message)
+        let message = inset(message)
             .py_3()
             .border_t_1()
             .border_color(rgb(theme::BORDER));

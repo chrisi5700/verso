@@ -50,9 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("8-status", Command::ShowGitStatus),
         ("9-settings", Command::OpenSettings),
         ("10-map", Command::ShowBranches),
-        ("11-go-to-file", Command::GoToFile),
-        ("12-commands", Command::SearchCommands),
-        ("13-agent", Command::LayoutBoth),
+        ("11-agent", Command::LayoutBoth),
+        ("12-go-to-file", Command::GoToFile),
+        ("13-commands", Command::SearchCommands),
     ];
     for (name, command) in steps {
         window.update(&mut cx, |view, window, cx| view.run(command, window, cx))?;
