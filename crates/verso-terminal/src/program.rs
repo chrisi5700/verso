@@ -4,10 +4,11 @@
 use crate::lines::Lines;
 use crate::{Size, Terminal, lock};
 use alacritty_terminal::term::TermMode;
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
 use std::io::{ErrorKind, Read, Write};
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::{RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,6 +38,8 @@ pub struct Program {
     stopped: bool,
     /// Set while it runs.
     id: Option<u32>,
+    /// Whether a program that something else started uses it.
+    lent: bool,
     terminal: Option<Box<dyn MasterPty + Send>>,
     input: Option<Sender<Vec<u8>>>,
 }
@@ -56,9 +59,26 @@ impl Program {
             shell,
             stopped: false,
             id: None,
+            lent: false,
             terminal: None,
             input: None,
         }
+    }
+
+    /// Passes on what is typed from now on.
+    fn connect(&mut self, terminal: Box<dyn MasterPty + Send>, mut input: Box<dyn Write + Send>) {
+        self.terminal = Some(terminal);
+        let (sender, typed) = channel::<Vec<u8>>();
+        self.input = Some(sender);
+        // A program that does not read what is typed must not block anything.
+        thread::spawn(move || {
+            for bytes in typed {
+                let written = input.write_all(&bytes);
+                if written.and_then(|()| input.flush()).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -66,7 +86,7 @@ impl Program {
     }
 
     pub fn is_running(&self) -> bool {
-        self.id.is_some()
+        self.id.is_some() || self.lent
     }
 
     pub fn is_busy(&self) -> bool {
@@ -256,24 +276,10 @@ pub fn run(
         };
         let started: Result<_, Box<dyn std::error::Error + Send + Sync>> = start();
         let started = started.map_err(|error| failed(&error.to_string()));
-        let (mut child, output, mut input, master) = started?;
+        let (mut child, output, input, master) = started?;
         id = child.process_id();
         state.id = id;
-        state.terminal = Some(master);
-        let (sender, typed) = channel::<Vec<u8>>();
-        state.input = Some(sender);
-        // A program that does not read what is typed must not block anything.
-        thread::spawn(move || {
-            for bytes in typed {
-                if input
-                    .write_all(&bytes)
-                    .and_then(|()| input.flush())
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        state.connect(master, input);
         let ended = news.clone();
         thread::spawn(move || read(output, news));
         let program = terminal.program.clone();
@@ -288,7 +294,72 @@ pub fn run(
             let _ = ended.send(News::Ended(good));
         });
     }
+    Ok(show(terminal, &told, id, heard))
+}
 
+/// A terminal that a program started by something else can use, such as one in
+/// a debugger. It is taken back when this is dropped.
+pub struct Lent {
+    /// The file that is the terminal.
+    pub path: PathBuf,
+    terminal: Terminal,
+    /// Keeps it open between programs.
+    end: Option<Box<dyn SlavePty + Send>>,
+    news: SyncSender<News>,
+    showing: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        self.end = None;
+        // Fails if it was closed already.
+        let _ = self.news.send(News::Ended(true));
+        if let Some(showing) = self.showing.take() {
+            let _ = showing.join();
+        }
+        lock(&self.terminal.program).lent = false;
+    }
+}
+
+/// `None` where terminals are not files, as on Windows.
+pub fn lend(
+    terminal: &Terminal,
+    mut heard: impl FnMut(Vec<String>) + Send + 'static,
+) -> Option<Lent> {
+    let mut state = lock(&terminal.program);
+    let pair = native_pty_system().openpty(pty_size(state.size)).ok()?;
+    #[cfg(unix)]
+    let path = pair.master.tty_name();
+    #[cfg(not(unix))]
+    let path: Option<PathBuf> = None;
+    let path = path?;
+    let output = pair.master.try_clone_reader().ok()?;
+    let input = pair.master.take_writer().ok()?;
+    state.connect(pair.master, input);
+    state.lent = true;
+    let (news, told) = sync_channel(4);
+    let sender = news.clone();
+    thread::spawn(move || read(output, sender));
+    let shown = terminal.clone();
+    let showing = thread::spawn(move || {
+        show(&shown, &told, None, &mut heard);
+    });
+    Some(Lent {
+        path,
+        terminal: terminal.clone(),
+        end: Some(pair.slave),
+        news,
+        showing: Some(showing),
+    })
+}
+
+/// Shows output until the program has ended. Returns whether it succeeded.
+fn show(
+    terminal: &Terminal,
+    told: &Receiver<News>,
+    id: Option<u32>,
+    heard: &mut dyn FnMut(Vec<String>),
+) -> bool {
     let mut lines = Lines::default();
     let mut good = None;
     let mut closed = false;
@@ -344,7 +415,7 @@ pub fn run(
     lock(&terminal.program).input = None;
     lock(&terminal.screen).tidy();
     heard(lines.rest().into_iter().collect());
-    Ok(good.unwrap_or(false))
+    good.unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -454,6 +525,32 @@ mod tests {
         assert_eq!(terminal.run(&left, &mut |_| {}), Ok(true));
         assert!(started.elapsed() < Duration::from_secs(4));
         assert_eq!(terminal.text(), ["done"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn it_can_be_lent() {
+        let terminal = terminal(false);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let lines = heard.clone();
+        let lent = terminal
+            .lend(move |complete| lock(&lines).extend(complete))
+            .unwrap();
+        assert!(terminal.is_running());
+        let open = |write: bool| {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(!write).write(write).open(&lent.path).unwrap()
+        };
+        let mut other = Command::new("sh");
+        other.args(["-c", "read name; echo hi $name"]);
+        other.stdin(open(false)).stdout(open(true));
+        terminal.type_text("Ann\n");
+        assert!(other.status().unwrap().success());
+        drop(other);
+        drop(lent);
+        assert!(!terminal.is_running());
+        assert_eq!(terminal.text(), ["Ann", "hi Ann"]);
+        assert_eq!(*lock(&heard), ["Ann", "hi Ann"]);
     }
 
     #[cfg(unix)]

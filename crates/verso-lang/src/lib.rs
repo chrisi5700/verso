@@ -11,7 +11,6 @@ mod client;
 mod config;
 mod query;
 mod text;
-mod transport;
 mod uri;
 
 pub use cancel::Cancel;

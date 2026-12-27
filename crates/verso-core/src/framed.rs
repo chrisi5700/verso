@@ -1,3 +1,6 @@
+//! Messages in JSON with their length before them, as language servers and
+//! debug adapters send them.
+
 use serde_json::Value;
 use std::io::{self, BufRead, Read, Write};
 
@@ -5,7 +8,7 @@ use std::io::{self, BufRead, Read, Write};
 const MAX_MESSAGE: u64 = 1 << 30;
 
 /// Reads one message, or `None` at a clean end of the stream.
-pub(crate) fn read(input: &mut impl BufRead) -> io::Result<Option<Value>> {
+pub fn read(input: &mut impl BufRead) -> io::Result<Option<Value>> {
     let mut length = None;
     let mut line = String::new();
     loop {
@@ -36,7 +39,7 @@ pub(crate) fn read(input: &mut impl BufRead) -> io::Result<Option<Value>> {
     serde_json::from_slice(&body).map(Some).map_err(invalid)
 }
 
-pub(crate) fn write(output: &mut impl Write, message: &Value) -> io::Result<()> {
+pub fn write(output: &mut impl Write, message: &Value) -> io::Result<()> {
     let body = serde_json::to_vec(message)?;
     write!(output, "Content-Length: {}\r\n\r\n", body.len())?;
     output.write_all(&body)?;

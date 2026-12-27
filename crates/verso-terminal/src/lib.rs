@@ -9,6 +9,7 @@ mod screen;
 
 pub use colors::Palette;
 pub use keys::{Button, Held, Mouse, What};
+pub use program::Lent;
 pub use screen::{Cursor, Row, Shape, Span, Spot, Step, Style, View};
 
 use alacritty_terminal::event::Event;
@@ -67,6 +68,18 @@ impl Terminal {
         heard: &mut dyn FnMut(Vec<String>),
     ) -> Result<bool, String> {
         program::run(self, command, heard)
+    }
+
+    /// Lets a program use it that something else starts, such as a debugger.
+    /// `None` where that is not possible.
+    pub fn lend(&self, heard: impl FnMut(Vec<String>) + Send + 'static) -> Option<Lent> {
+        program::lend(self, heard)
+    }
+
+    /// Shows output that arrived in another way than through the terminal.
+    pub fn show(&self, output: &str) {
+        let ends = output.replace("\r\n", "\n").replace('\n', "\r\n");
+        self.read(ends.as_bytes());
     }
 
     /// Writes a line of its own, in one of the 16 basic colours.

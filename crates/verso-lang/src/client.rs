@@ -1,5 +1,5 @@
 use crate::text::{Encoding, Text};
-use crate::{Cancel, Error, Result, ServerConfig, transport, uri};
+use crate::{Cancel, Error, Result, ServerConfig, uri};
 use lsp_types::notification::{self, Notification};
 use lsp_types::request::{self, Request};
 use lsp_types::{
@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use verso_core::background_command;
+use verso_core::{background_command, framed};
 
 const START_LIMIT: Duration = Duration::from_secs(60);
 const STOP_LIMIT: Duration = Duration::from_secs(3);
@@ -147,7 +147,7 @@ impl Client {
         // and callers must not block on a full pipe.
         thread::spawn(move || {
             for message in messages {
-                if transport::write(&mut input, &message).is_err() {
+                if framed::write(&mut input, &message).is_err() {
                     break;
                 }
             }
@@ -426,7 +426,7 @@ impl Shared {
 
     fn read_messages(&self, mut output: impl BufRead) {
         let problem = loop {
-            match transport::read(&mut output) {
+            match framed::read(&mut output) {
                 Ok(Some(message)) => self.receive(message),
                 Ok(None) => break None,
                 Err(error) => break Some(error.to_string()),

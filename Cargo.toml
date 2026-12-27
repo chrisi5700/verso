@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 verso-agent = { path = "crates/verso-agent" }
 verso-core = { path = "crates/verso-core" }
+verso-debug = { path = "crates/verso-debug" }
 verso-edit = { path = "crates/verso-edit" }
 verso-git = { path = "crates/verso-git" }
 verso-github = { path = "crates/verso-github" }

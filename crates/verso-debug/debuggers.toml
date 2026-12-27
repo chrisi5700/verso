@@ -1,0 +1,172 @@
+# Debuggers Verso knows about without any user configuration. It ships none of
+# them, but uses those that are installed.
+#
+# Nothing in the code refers to a debugger by name. Supporting another one means
+# adding an entry here or, as [[debugger]], in the user's own settings. The
+# first one that is installed is used for a language unless another is chosen.
+#
+# These can be used in commands and requests. What is unknown leaves out the
+# entry that asks for it.
+#   ${program} ${args} ${folder} ${environment}  what to debug
+#   ${pid}                                       the process to attach to
+#   ${project}                                   the folder of the project
+#   ${terminal}                                  the file of a terminal for the
+#                                                program, not on Windows
+#   ${port}                                      a free port, for `connect`
+# and what a command under `values` prints.
+
+[[debugger]]
+name = "LLDB for Rust"
+command = ["lldb-dap", "lldb-vscode"]
+languages = ["rust"]
+install = "It is part of LLVM, often in a package named lldb."
+
+[debugger.values]
+sysroot = ["rustc", "--print", "sysroot"]
+
+[debugger.launch]
+program = "${program}"
+args = "${args}"
+cwd = "${folder}"
+env = "${environment}"
+console = "integratedTerminal"
+initCommands = [
+    # Looking up what system libraries were made from takes many seconds.
+    "settings set symbols.enable-external-lookup false",
+    "command script import \"${sysroot}/lib/rustlib/etc/lldb_lookup.py\"",
+]
+
+[debugger.attach]
+pid = "${pid}"
+initCommands = [
+    "settings set symbols.enable-external-lookup false",
+    "command script import \"${sysroot}/lib/rustlib/etc/lldb_lookup.py\"",
+]
+
+[[debugger.exceptions]]
+name = "Rust panics"
+functions = ["rust_panic", "__rustc::rust_panic"]
+# What the program says about it is in the line after this.
+said = "panicked at"
+
+[[debugger]]
+name = "LLDB"
+command = ["lldb-dap", "lldb-vscode"]
+languages = ["cpp", "c"]
+install = "It is part of LLVM, often in a package named lldb."
+
+[debugger.launch]
+program = "${program}"
+args = "${args}"
+cwd = "${folder}"
+env = "${environment}"
+console = "integratedTerminal"
+initCommands = ["settings set symbols.enable-external-lookup false"]
+
+[debugger.attach]
+pid = "${pid}"
+initCommands = ["settings set symbols.enable-external-lookup false"]
+
+[[debugger]]
+name = "GDB for Rust"
+command = "rust-gdb"
+args = ["-q", "-i", "dap", "--init-eval-command=set inferior-tty ${terminal}"]
+# Older ones do not speak the protocol.
+check = ["gdb", "--batch", "-ex", "python import gdb.dap"]
+languages = ["rust"]
+install = "It needs GDB 14 or later and comes with Rust, but not on Windows."
+
+[debugger.launch]
+program = "${program}"
+args = "${args}"
+cwd = "${folder}"
+env = "${environment}"
+
+[debugger.attach]
+pid = "${pid}"
+
+[[debugger.exceptions]]
+name = "Rust panics"
+functions = ["rust_panic", "__rustc::rust_panic"]
+said = "panicked at"
+
+[[debugger]]
+name = "GDB"
+command = "gdb"
+args = ["-q", "-i", "dap", "--init-eval-command=set inferior-tty ${terminal}"]
+check = ["gdb", "--batch", "-ex", "python import gdb.dap"]
+languages = ["cpp", "c"]
+install = "It has to be version 14 or later."
+
+[debugger.launch]
+program = "${program}"
+args = "${args}"
+cwd = "${folder}"
+env = "${environment}"
+
+[debugger.attach]
+pid = "${pid}"
+
+[[debugger]]
+name = "CodeLLDB"
+command = "codelldb"
+args = ["--port", "${port}"]
+connect = "127.0.0.1:${port}"
+languages = ["rust", "cpp", "c"]
+install = "It is at https://github.com/vadimcn/codelldb."
+
+[debugger.launch]
+program = "${program}"
+args = "${args}"
+cwd = "${folder}"
+env = "${environment}"
+terminal = "integrated"
+sourceLanguages = ["rust", "cpp"]
+
+[debugger.attach]
+pid = "${pid}"
+
+[[debugger]]
+name = "debugpy"
+command = [
+    "${project}/.venv/bin/python",
+    "${project}/.venv/Scripts/python.exe",
+    "python3",
+    "python",
+]
+args = ["-m", "debugpy.adapter"]
+check = ["${command}", "-c", "import debugpy"]
+languages = ["python"]
+install = "Install the package debugpy for the Python of the project."
+
+[debugger.launch]
+python = "${command}"
+program = "${program}"
+args = "${args}"
+cwd = "${folder}"
+env = "${environment}"
+console = "integratedTerminal"
+justMyCode = true
+
+[debugger.attach]
+processId = "${pid}"
+justMyCode = true
+
+[[debugger]]
+name = "Delve"
+command = "dlv"
+args = ["dap", "--listen=127.0.0.1:${port}"]
+connect = "127.0.0.1:${port}"
+languages = ["go"]
+install = "It is at https://github.com/go-delve/delve."
+
+[debugger.launch]
+mode = "exec"
+program = "${program}"
+args = "${args}"
+cwd = "${folder}"
+env = "${environment}"
+
+[debugger.attach]
+mode = "local"
+processId = "${pid}"

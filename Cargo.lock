@@ -8752,6 +8752,20 @@ dependencies = [
 [[package]]
 name = "verso-core"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "verso-debug"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+ "verso-core",
+]
 
 [[package]]
 name = "verso-edit"

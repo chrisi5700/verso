@@ -12,13 +12,13 @@ struct FakeServer {
 impl FakeServer {
     /// Returns the next message, which must use `method`.
     fn expect(&mut self, method: &str) -> Value {
-        let message = transport::read(&mut self.input).unwrap().unwrap();
+        let message = framed::read(&mut self.input).unwrap().unwrap();
         assert_eq!(message["method"], method, "{message}");
         message
     }
 
     fn send(&mut self, message: Value) {
-        transport::write(&mut self.output, &message).unwrap();
+        framed::write(&mut self.output, &message).unwrap();
     }
 
     fn reply(&mut self, request: &Value, result: Value) {
@@ -190,7 +190,7 @@ fn unsupported_queries_never_reach_the_server() {
     session(
         |server, _| {
             server.initialize(json!({"definitionProvider": false}));
-            assert!(transport::read(&mut server.input).unwrap().is_none());
+            assert!(framed::read(&mut server.input).unwrap().is_none());
         },
         |client, _| {
             assert_eq!(client.capabilities(), Capabilities::default());
@@ -212,13 +212,13 @@ fn server_requests_are_answered_and_progress_decides_readiness() {
                 json!({"jsonrpc": "2.0", "id": "a", "method": "workspace/configuration",
                 "params": {"items": [{"section": "missing"}, {}]}}),
             );
-            let reply = transport::read(&mut server.input).unwrap().unwrap();
+            let reply = framed::read(&mut server.input).unwrap().unwrap();
             assert_eq!(
                 reply,
                 json!({"jsonrpc": "2.0", "id": "a", "result": [null, null]})
             );
             server.send(json!({"jsonrpc": "2.0", "id": 0, "method": "workspace/applyEdit"}));
-            let reply = transport::read(&mut server.input).unwrap().unwrap();
+            let reply = framed::read(&mut server.input).unwrap().unwrap();
             assert_eq!(reply["error"]["code"], -32601);
 
             let progress = |value| {
