@@ -53,6 +53,37 @@ impl Variable {
     }
 }
 
+/// LLDB adds the line to names that appear twice, as in `n @ main.rs:3`. On
+/// Windows it finds the same variable several times, which is shown once.
+pub(crate) fn merged(all: Vec<Variable>) -> Vec<Variable> {
+    fn plain(variable: &Variable) -> &str {
+        let name = &variable.name;
+        name.split_once(" @ ").map_or(name, |(name, _)| name)
+    }
+    let mut kept: Vec<Variable> = Vec::with_capacity(all.len());
+    // The names of those that were found again.
+    let mut again = HashSet::new();
+    for variable in all {
+        let same = |other: &Variable| {
+            plain(other) == plain(&variable)
+                && (&other.kind, &other.memory) == (&variable.kind, &variable.memory)
+        };
+        let marked = variable.name.contains(" @ ") && variable.memory.is_some();
+        if marked && kept.iter().any(same) {
+            again.insert(plain(&variable).to_owned());
+        } else {
+            kept.push(variable);
+        }
+    }
+    for name in again {
+        let mut named = kept.iter_mut().filter(|variable| plain(variable) == name);
+        if let (Some(only), None) = (named.next(), named.next()) {
+            only.name = name;
+        }
+    }
+    kept
+}
+
 pub(crate) struct Scope {
     pub name: String,
     pub reference: i64,
@@ -270,4 +301,29 @@ pub fn rows(
         Err(problem) => outline.problem("own", 0, problem),
     }
     outline.rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_variable_that_is_found_again_is_shown_once() {
+        let names = |all: &[(&str, &str)]| {
+            let all = all.iter().map(|(name, memory)| Variable {
+                name: (*name).into(),
+                memory: Some((*memory).into()),
+                ..Variable::default()
+            });
+            let kept = merged(all.collect()).into_iter();
+            kept.map(|variable| variable.name).collect::<Vec<_>>()
+        };
+        let again = [("n @ a.rs:1", "0x1"), ("n @ a.rs:2", "0x1"), ("m", "0x2")];
+        assert_eq!(names(&again), ["n", "m"]);
+        // One that hides another keeps its line.
+        let hidden = [("n @ a.rs:1", "0x1"), ("n @ a.rs:2", "0x2")];
+        assert_eq!(names(&hidden), ["n @ a.rs:1", "n @ a.rs:2"]);
+        let both = [hidden[0], hidden[1], ("n @ a.rs:3", "0x2")];
+        assert_eq!(names(&both), ["n @ a.rs:1", "n @ a.rs:2"]);
+    }
 }
