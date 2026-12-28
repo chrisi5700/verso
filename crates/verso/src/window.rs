@@ -2172,7 +2172,9 @@ pub(crate) fn file_icon(name: &str) -> gpui::Svg {
         "pdf" => ("file-text", theme::REMOVED),
         "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" => ("file-headphone", theme::KEYWORD),
         "mp4" | "webm" | "mov" | "mkv" => ("file-video-camera", theme::KEYWORD),
-        "stl" | "obj" | "glb" | "gltf" | "ply" | "3mf" => ("file-box", theme::LITERAL),
+        "stl" | "obj" | "glb" | "gltf" | "ply" | "3mf" | "step" | "stp" | "iges" | "igs" => {
+            ("file-box", theme::LITERAL)
+        }
         "lock" => ("file-lock", theme::LINE_NUMBER),
         _ if name.starts_with('.') => ("file-cog", theme::LINE_NUMBER),
         _ => ("file", theme::LINE_NUMBER),
