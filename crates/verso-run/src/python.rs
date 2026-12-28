@@ -239,10 +239,9 @@ mod tests {
         let arguments = ["-m", "unittest", "-v", "test_unit.T.test_a"].map(String::from);
         let unit = task("".into(), "".into(), Kind::Tests, root, arguments.to_vec());
         let said = output(&unit.programs().unwrap().remove(0));
-        assert!(
-            said.contains("test_a (test_unit.T.test_a) ... ok"),
-            "{said}"
-        );
+        // Before Python 3.11 the name in the brackets ends with the class.
+        let passed = ["(test_unit.T.test_a) ... ok", "(test_unit.T) ... ok"];
+        assert!(passed.iter().any(|line| said.contains(line)), "{said}");
         if tester(root) != "pytest" {
             return;
         }

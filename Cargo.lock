@@ -8700,6 +8700,7 @@ name = "verso"
 version = "0.1.0"
 dependencies = [
  "dirs 7.0.0",
+ "dunce",
  "futures",
  "gpui",
  "gpui-base",
@@ -8761,6 +8762,7 @@ dependencies = [
 name = "verso-debug"
 version = "0.1.0"
 dependencies = [
+ "dunce",
  "serde",
  "serde_json",
  "tempfile",
@@ -8779,6 +8781,7 @@ dependencies = [
 name = "verso-git"
 version = "0.1.0"
 dependencies = [
+ "dunce",
  "ignore",
  "tempfile",
  "thiserror 2.0.24",
@@ -8845,6 +8848,7 @@ dependencies = [
 name = "verso-run"
 version = "0.1.0"
 dependencies = [
+ "dunce",
  "object",
  "regex",
  "serde_json",

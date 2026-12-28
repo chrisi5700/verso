@@ -777,8 +777,12 @@ mod tests {
         // An edit from outside that was not noticed yet must survive.
         std::fs::write(&path, "# mine\ntheme = \"light\" # bright\n").unwrap();
         let later = SystemTime::now() + std::time::Duration::from_secs(5);
-        let file = std::fs::File::options().write(true).open(&path).unwrap();
-        file.set_modified(later).unwrap();
+        // Opened each time, as saving puts another file in its place.
+        let touch = |time| {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        touch(later);
         cx.update(|cx| {
             set(None, "old-code", Some("unfolded".into()), cx);
             assert_eq!(get(cx).theme, ThemeChoice::Light);
@@ -789,8 +793,7 @@ mod tests {
 
         // A file with a mistake is left alone.
         std::fs::write(&path, "theme = ").unwrap();
-        file.set_modified(later + std::time::Duration::from_secs(5))
-            .unwrap();
+        touch(later + std::time::Duration::from_secs(5));
         cx.update(|cx| {
             set(None, "theme", Some("dark".into()), cx);
             assert_eq!(get(cx).theme, ThemeChoice::Light);

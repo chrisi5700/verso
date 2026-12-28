@@ -434,7 +434,14 @@ fn asking_first_leaves_out_what_only_reads() {
     assert_eq!(talk.read(&reads).answers, [] as [Value; 0]);
     let said = talk.pick(Pick::Mode, "default");
     assert_eq!(said[0]["params"]["approvalPolicy"], "untrusted");
-    assert_eq!(talk.read(&reads).answers[0]["result"]["decision"], "accept");
+    let outcome = talk.read(&reads);
+    if cfg!(windows) {
+        // Nobody can tell what PowerShell only reads, so the user is asked.
+        assert!(outcome.answers.is_empty());
+        assert!(matches!(&outcome.events[..], [Event::Ask(_)]));
+    } else {
+        assert_eq!(outcome.answers[0]["result"]["decision"], "accept");
+    }
     for asked in [
         ask("/usr/bin/zsh -lc 'ls; rm a'", Value::Null),
         ask("rm a", Value::Null),

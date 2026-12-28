@@ -25,6 +25,9 @@ pub struct Debugger {
     command: Words,
     #[serde(default)]
     args: Vec<String>,
+    /// Variables for the debugger itself, unless they are set already.
+    #[serde(default)]
+    environment: BTreeMap<String, String>,
     /// Where it listens, if it does not talk through its input and output.
     #[serde(default)]
     pub(crate) connect: Option<String>,
@@ -240,15 +243,15 @@ impl Debugger {
         if let Some(command) = command {
             blanks.insert("command".into(), command.display().to_string().into());
         }
-        let check = fill_words(&self.check, &blanks);
-        let Some((program, args)) = check.split_first() else {
+        let words = fill_words(&self.check, &blanks);
+        let Some((program, args)) = words.split_first() else {
             return Ok(());
         };
         let mut check = background_command(program);
         check.args(args).current_dir(folder).stdin(Stdio::null());
         match check.output() {
             Ok(output) if output.status.success() => Ok(()),
-            _ => Err(self.missing(&format!("`{}` does not work", self.check.join(" ")))),
+            _ => Err(self.missing(&format!("`{}` does not work", words.join(" ")))),
         }
     }
 
@@ -304,6 +307,12 @@ impl Debugger {
             }
         }
         Ok(program.map(|program| (program, fill_words(&self.args, blanks))))
+    }
+
+    /// The variables to start it with that are not set yet.
+    pub(crate) fn own_environment(&self) -> impl Iterator<Item = (&String, &String)> {
+        let all = self.environment.iter();
+        all.filter(|(name, _)| std::env::var_os(name).is_none())
     }
 
     /// Whether the program gets a terminal that Verso made for it.
@@ -368,6 +377,16 @@ mod tests {
         let missing = all.choose("rust", Some("Mine"), project).unwrap_err();
         assert_eq!(missing, "Mine: no-such-debugger was not found. Ask me.");
         assert!(all.choose("cobol", None, project).is_err());
+        // The command is told as it was run.
+        let broken = "[[debugger]]\nname = \"Broken\"\ncommand = \"git\"\nlanguages = [\"x\"]\n\
+                      check = [\"${command}\", \"no-such-action\"]";
+        let broken = Debuggers::parse(broken).unwrap();
+        let problem = broken.choose("x", None, project).unwrap_err();
+        assert!(
+            problem.contains("no-such-action` does not work"),
+            "{problem}"
+        );
+        assert!(!problem.contains("${"), "{problem}");
         assert!(Debuggers::parse("[[debugger]]\nname = 3").is_err());
     }
 

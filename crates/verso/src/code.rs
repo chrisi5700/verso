@@ -11,8 +11,8 @@ use crate::reviewed::Reviewed;
 use crate::runs::run_mark;
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
-    Mode, VersoWindow, command_button, command_icon, count, ellipsis, icon, icon_segment, list_row,
-    muted, notice, panel_heading, segment, segments,
+    Mode, VersoWindow, command_button, command_icon, count, ellipsis, focused_notice, icon,
+    icon_segment, list_row, muted, panel_heading, segment, segments,
 };
 use gpui::{
     AnyElement, App, Context, FocusHandle, FontWeight, IntoElement, ListHorizontalSizingBehavior,
@@ -792,9 +792,11 @@ impl CodePane {
         let document = match &self.content {
             Content::Loading { slow } => {
                 let message = if *slow { "Opening the file" } else { "" };
-                return notice(message).into_any_element();
+                return focused_notice(message, focus).into_any_element();
             }
-            Content::Problem(problem) => return notice(problem.clone()).into_any_element(),
+            Content::Problem(problem) => {
+                return focused_notice(problem.clone(), focus).into_any_element();
+            }
             Content::Ready(document) => document,
         };
         if self.is_rendered() {

@@ -438,7 +438,9 @@ fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Held, Palette};
+    #[cfg(unix)]
+    use crate::Held;
+    use crate::Palette;
 
     fn terminal(shell: bool) -> Terminal {
         let palette = Palette {

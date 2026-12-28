@@ -126,10 +126,11 @@ fn debug(name: &str) {
     let debugger = all.named(name).unwrap();
     let rust = debugger.languages[0] == "rust";
     let folder = tempfile::tempdir().unwrap();
-    let folder = folder.path().canonicalize().unwrap();
+    let folder = dunce::canonicalize(folder.path()).unwrap();
     std::fs::create_dir_all(&folder).unwrap();
     let (compiler, file, text) = match rust {
         true => ("rustc", "main.rs", RUST),
+        false if cfg!(windows) => ("clang++", "main.cpp", CPP),
         false => ("c++", "main.cpp", CPP),
     };
     let source = folder.join(file);
@@ -550,7 +551,7 @@ fn attach(name: &str) {
     let all = Debuggers::builtin();
     let debugger = all.named(name).unwrap();
     let folder = tempfile::tempdir().unwrap();
-    let folder = folder.path().canonicalize().unwrap();
+    let folder = dunce::canonicalize(folder.path()).unwrap();
     if let Err(problem) = debugger.installed(&folder) {
         eprintln!("skipped: {problem}");
         return;
