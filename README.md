@@ -123,6 +123,6 @@ key is kept in the keyring of your system.
 
 ## License
 
-Free for noncommercial use. Commercial use costs three daily prayers for Chris
-and family, after the example of the Fuggerei in Augsburg. The details are in
-[`LICENSE.md`](LICENSE.md).
+Free to use, change and share, also at work. Selling Verso or a product made
+from it costs three daily prayers for Chris and family, after the example of the
+Fuggerei in Augsburg. The details are in [`LICENSE.md`](LICENSE.md).
