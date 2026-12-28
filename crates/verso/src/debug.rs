@@ -2022,7 +2022,7 @@ mod tests {
     /// Debugs a failing test from its line with one debugger.
     fn debug_a_test(name: &str, cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let Some((view, cx)) = open_test(&root, name, cx) else {
             return;
         };
@@ -2079,10 +2079,17 @@ mod tests {
         wait(&view, cx, |view| {
             view.code().gutter.stopped.is_some() && view.breakpoints.watches.len() == 1
         });
-        assert_eq!(value("[1]", &view, cx), "7");
+        // On Windows, LLDB also shows that a number has no parts.
+        let element = value("[1]", &view, cx);
+        assert_eq!(element.trim_end_matches(" {}"), "7");
 
         cx.simulate_keystrokes("f11");
         wait(&view, cx, |view| line_of(view).is_some_and(|line| line < 4));
+        // On Windows it first stops where the arguments are not there yet.
+        if view.read_with(cx, |view, _| line_of(view)) == Some(0) {
+            cx.simulate_keystrokes("f10");
+            wait(&view, cx, |view| line_of(view) == Some(1));
+        }
         assert_eq!(value("a", &view, cx), "41");
         cx.simulate_keystrokes("shift-f11");
         wait(&view, cx, |view| line_of(view).is_some_and(|line| line > 4));
@@ -2138,7 +2145,7 @@ mod tests {
     #[gpui::test]
     fn a_file_is_edited_while_it_is_debugged(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let Some((view, cx)) = open_test(&root, "LLDB for Rust", cx) else {
             return;
         };
@@ -2173,7 +2180,7 @@ mod tests {
 
     fn stop_early(name: &str, cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let Some((view, cx)) = open_test(&root, name, cx) else {
             return;
         };
@@ -2210,7 +2217,7 @@ mod tests {
     fn opening_a_project_runs_nothing_of_it(cx: &mut TestAppContext) {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let (tools, ran) = (root.join(".venv/bin"), root.join("ran"));
         std::fs::create_dir_all(&tools).unwrap();
         std::fs::write(root.join("requirements.txt"), "").unwrap();
