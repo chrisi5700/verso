@@ -1,0 +1,4 @@
+# Use the assembled objects that aws-lc-sys ships, so that building on Windows
+# does not need NASM. Other platforms ignore this.
+[env]
+AWS_LC_SYS_PREBUILT_NASM = "1"

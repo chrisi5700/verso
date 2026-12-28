@@ -27,6 +27,11 @@ tempfile = "3"
 thiserror = "2"
 unicode-width = "0.2"
 
+# The released 1.0.0 passes a GCC flag to every compiler, which MSVC refuses.
+# This commit fixes the flag and keeps the grammar, but was never released.
+[patch.crates-io]
+tree-sitter-scss = { git = "https://github.com/tree-sitter-grammars/tree-sitter-scss", rev = "9ab738d22bb248771d42e8678d1a307d14990df1" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
