@@ -1,5 +1,6 @@
 //! Files that are not text. Pictures are shown, with the old version beside or
-//! under the new one, and of all others what there is to say about them.
+//! under the new one, and so are 3D models, which can be turned. Of all others
+//! there is only what to say about them.
 
 use crate::project::ChangedFile;
 use crate::theme::{self, rgb, ui};
@@ -13,11 +14,15 @@ use gpui::{
 use gpui_component::tooltip::Tooltip;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader};
+use image::{
+    AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, RgbaImage,
+};
+use std::f32::consts::FRAC_PI_2;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 use verso_git::{FileVersion, Repository};
+use verso_mesh::{Mesh, View};
 
 /// Larger files are not read.
 const MAX_BYTES: u64 = 256 << 20;
@@ -88,10 +93,13 @@ fn extension(path: &str) -> String {
     extension.unwrap_or_default().to_ascii_lowercase()
 }
 
-/// Whether a file is never text, whatever its first bytes look like. Some 3D
-/// models are text, and are read as such.
+/// Whether a file is not read as text, whatever its first bytes look like. That
+/// some 3D models are written as text helps nobody.
 pub(crate) fn is_media(path: &str) -> bool {
-    !matches!(Kind::of(path), Kind::Model | Kind::Other)
+    match Kind::of(path) {
+        Kind::Model => Mesh::can_read(&extension(path)),
+        kind => kind != Kind::Other,
+    }
 }
 
 pub(crate) fn is_svg(path: &str) -> bool {
@@ -132,9 +140,6 @@ impl Picture {
 
     /// Fails with a message for the reader.
     fn read(bytes: &[u8], path: &str) -> Result<Self, String> {
-        if bytes.starts_with(b"version https://git-lfs") {
-            return Err("This picture is kept in Git LFS and was not downloaded.".into());
-        }
         let broken = |error: image::ImageError| format!("This picture cannot be read: {error}");
         let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format();
         let mut reader = reader.map_err(|error| error.to_string())?;
@@ -214,6 +219,10 @@ fn frames<'a>(decoder: impl AnimationDecoder<'a>) -> Vec<Frame> {
     fitting.collect()
 }
 
+fn is_in_lfs(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"version https://git-lfs")
+}
+
 fn file_size(bytes: u64) -> String {
     let units = ["KB", "MB", "GB"];
     if bytes < 1000 {
@@ -231,11 +240,48 @@ fn file_size(bytes: u64) -> String {
     }
 }
 
+/// A length without digits that say nothing.
+fn length(value: f32) -> String {
+    let digits = match value.abs() {
+        1000.0.. => 0,
+        100.0.. => 1,
+        10.0.. => 2,
+        1.0.. => 3,
+        _ => 5,
+    };
+    let text = format!("{value:.digits$}");
+    match text.contains('.') {
+        true => text.trim_end_matches('0').trim_end_matches('.').to_owned(),
+        false => text,
+    }
+}
+
+/// A number with its thousands apart.
+fn thousands(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push('\u{202f}');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+enum Shown {
+    Picture(Picture),
+    Model(Arc<Mesh>, String),
+    /// Why it cannot be shown.
+    Problem(SharedString),
+    /// Files of this kind never are.
+    Nothing,
+}
+
 /// One version of a file.
 struct Version {
     bytes: u64,
-    /// `None` for what cannot be shown yet, and a message if it is broken.
-    picture: Option<Result<Picture, SharedString>>,
+    shown: Shown,
 }
 
 impl Version {
@@ -249,49 +295,72 @@ impl Version {
             Some(path) => std::fs::metadata(path).map_err(|e| text(&e))?.len(),
             None => repository.size(of).map_err(|e| text(&e))?,
         };
-        if Kind::of(&path) != Kind::Picture {
+        let is_model = Kind::of(&path) == Kind::Model && is_media(&path);
+        if Kind::of(&path) != Kind::Picture && !is_model {
             return Ok(Self {
                 bytes,
-                picture: None,
+                shown: Shown::Nothing,
             });
         }
         if bytes > MAX_BYTES {
-            let problem = "This picture is too large to show.".into();
-            return Ok(Self {
-                bytes,
-                picture: Some(Err(problem)),
-            });
+            let shown = Shown::Problem("This file is too large to show.".into());
+            return Ok(Self { bytes, shown });
         }
         let read = match &outside {
             Some(path) => std::fs::read(path).map_err(|e| text(&e))?,
             None => repository.read(of).map_err(|e| text(&e))?,
         };
-        Ok(Self {
-            bytes,
-            picture: Some(Picture::read(&read, &path).map_err(SharedString::from)),
-        })
+        let shown = match (is_in_lfs(&read), is_model) {
+            (true, _) => Err("This file is kept in Git LFS and was not downloaded.".into()),
+            (_, true) => {
+                let format = extension(&path);
+                let model = Mesh::read(&read, &format);
+                model.map(|model| Shown::Model(model.into(), format.to_uppercase()))
+            }
+            _ => Picture::read(&read, &path).map(Shown::Picture),
+        };
+        let shown = shown.unwrap_or_else(|problem: String| Shown::Problem(problem.into()));
+        Ok(Self { bytes, shown })
     }
 
     fn draw(svg: &str, renderer: &SvgRenderer) -> Self {
         let picture = Picture::draw(svg.as_bytes(), renderer);
         Self {
             bytes: svg.len() as u64,
-            picture: Some(picture.map_err(SharedString::from)),
+            shown: match picture {
+                Ok(picture) => Shown::Picture(picture),
+                Err(problem) => Shown::Problem(problem.into()),
+            },
         }
     }
 
     fn picture(&self) -> Option<&Picture> {
-        self.picture.as_ref()?.as_ref().ok()
+        match &self.shown {
+            Shown::Picture(picture) => Some(picture),
+            _ => None,
+        }
+    }
+
+    fn model(&self) -> Option<&Arc<Mesh>> {
+        match &self.shown {
+            Shown::Model(model, _) => Some(model),
+            _ => None,
+        }
     }
 
     fn describe(&self) -> String {
         let size = file_size(self.bytes);
-        match self.picture() {
-            Some(picture) => {
+        match &self.shown {
+            Shown::Picture(picture) => {
                 let Size { width, height } = picture.size;
                 format!("{}, {width} \u{d7} {height}, {size}", picture.format)
             }
-            None => size,
+            Shown::Model(model, format) => {
+                let sides = model.size().map(length).join(" \u{d7} ");
+                let count = thousands(model.triangles());
+                format!("{format}, {sides}, {count} triangles, {size}")
+            }
+            Shown::Problem(_) | Shown::Nothing => size,
         }
     }
 }
@@ -331,6 +400,17 @@ impl Media {
         self.before.iter().chain(&self.after)
     }
 
+    /// The box around both versions of a model.
+    fn model_bounds(&self) -> Option<[verso_mesh::Vector; 2]> {
+        let bounds = self.versions().filter_map(Version::model);
+        bounds.map(|model| model.bounds()).reduce(|a, b| {
+            [
+                std::array::from_fn(|axis| a[0][axis].min(b[0][axis])),
+                std::array::from_fn(|axis| a[1][axis].max(b[1][axis])),
+            ]
+        })
+    }
+
     fn describe(&self) -> String {
         match (&self.before, &self.after) {
             (Some(before), Some(after)) => {
@@ -351,7 +431,37 @@ pub(crate) type Drawing = [Option<Arc<String>>; 2];
 enum Drag {
     /// Where the picture would be if the mouse were in the corner.
     Picture(Point<Pixels>),
+    /// A model is turned. This is where the mouse was last.
+    Turn(Point<Pixels>),
     Line,
+}
+
+/// From where a model is seen: how far around it, and how far above.
+type Side = (f32, f32);
+
+/// The sides to choose from. Zero is in front.
+const SIDES: [(&str, Side); 4] = [
+    ("3D", (-0.6, 0.5)),
+    ("Front", (0., 0.)),
+    ("Right", (FRAC_PI_2, 0.)),
+    ("Top", (0., FRAC_PI_2)),
+];
+
+/// How a model is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    view: View,
+    size: [usize; 2],
+    samples: usize,
+}
+
+/// The pictures of the old and the new version of a model.
+#[derive(Default)]
+struct Drawn {
+    pictures: [Option<Arc<RenderImage>>; 2],
+    /// What they show, unless the file is another one now.
+    look: Option<Look>,
+    drawing: Option<Task<()>>,
 }
 
 pub(crate) struct MediaView {
@@ -367,6 +477,8 @@ pub(crate) struct MediaView {
     /// Pixels of the display for each of the picture. `None` to fit it in.
     zoom: Option<f32>,
     moved: Point<Pixels>,
+    side: Side,
+    drawn: Drawn,
     dragged: Option<Drag>,
     bounds: Bounds<Pixels>,
     focus: FocusHandle,
@@ -382,6 +494,8 @@ impl MediaView {
             split: 0.5,
             zoom: None,
             moved: Point::default(),
+            side: SIDES[0].1,
+            drawn: Drawn::default(),
             dragged: None,
             bounds: Bounds::default(),
             focus,
@@ -391,6 +505,9 @@ impl MediaView {
     /// Shows a newer version of the file in the same place.
     pub fn set(&mut self, media: Media, cx: &mut Context<Self>) {
         self.media = Some(media);
+        self.drawn.look = None;
+        // It would be of the earlier version.
+        self.drawn.drawing = None;
         cx.notify();
     }
 
@@ -451,6 +568,13 @@ impl MediaView {
     /// The zoom at which all of every version can be seen, but none is blurred.
     fn fitting(&self, scale: f32) -> f32 {
         let room = self.room();
+        if let Some([low, high]) = self.media.as_ref().and_then(Media::model_bounds) {
+            // It fits in however it is turned.
+            let sides = [0, 1, 2].map(|axis| high[axis] - low[axis]);
+            let across = sides.iter().map(|side| side * side).sum::<f32>().sqrt();
+            let room = f32::from(room.width.min(room.height)) - MARGIN;
+            return room.max(1.) * scale / across.max(f32::MIN_POSITIVE);
+        }
         let along = |room: Pixels, length: f32| {
             let room = (f32::from(room) - 2. * MARGIN).max(1.);
             room * scale / length
@@ -479,9 +603,14 @@ impl MediaView {
         cx: &mut Context<Self>,
     ) {
         let old = self.zoom(window.scale_factor());
-        // A picture that fits in may be smaller than one can zoom out to.
-        let least = ZOOM.start().min(old);
-        let new = (old * factor).clamp(least, *ZOOM.end());
+        let new = match self.shows_model() {
+            true => {
+                let fitting = self.fitting(window.scale_factor());
+                (old * factor).clamp(fitting * 0.1, fitting * 1000.)
+            }
+            // One that fits in may be smaller than one can zoom out to.
+            false => (old * factor).clamp(ZOOM.start().min(old), *ZOOM.end()),
+        };
         if let Some(mouse) = mouse {
             let room = self.room();
             let mut inside = mouse - self.bounds.origin;
@@ -503,6 +632,77 @@ impl MediaView {
         cx.notify();
     }
 
+    fn shows_model(&self) -> bool {
+        let mut versions = self.media.iter().flat_map(Media::versions);
+        versions.any(|version| version.model().is_some())
+    }
+
+    fn look_from(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.side = side;
+        self.fit(cx);
+    }
+
+    /// Has the models drawn the way they should be seen now, unless that is
+    /// being done or was.
+    fn draw_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(media) = &self.media else {
+            return;
+        };
+        let Some([low, high]) = media.model_bounds() else {
+            return;
+        };
+        let (scale, room) = (window.scale_factor(), self.room());
+        let pixels = |length: Pixels| f32::from(length) * scale;
+        let size = [room.width, room.height].map(|l| pixels(l).round().max(0.) as usize);
+        let view = View {
+            around: self.side.0,
+            above: self.side.1,
+            center: std::array::from_fn(|axis| low[axis].midpoint(high[axis])),
+            middle: [
+                pixels(room.width / 2. + self.moved.x),
+                pixels(room.height / 2. + self.moved.y),
+            ],
+            scale: self.zoom(scale),
+        };
+        let look = Look {
+            view,
+            size,
+            // While it moves, it matters more that it is quick.
+            samples: if self.dragged.is_some() { 1 } else { 2 },
+        };
+        if self.drawn.look == Some(look) || self.drawn.drawing.is_some() || size.contains(&0) {
+            return;
+        }
+        let models = [&media.before, &media.after]
+            .map(|version| version.as_ref().and_then(Version::model).cloned());
+        let drawn = cx.background_spawn(async move {
+            models.map(|model| {
+                let model = model?;
+                let mut pixels = verso_mesh::draw(&model, &look.view, size, look.samples);
+                for pixel in &mut pixels {
+                    // The library wants blue first.
+                    pixel.swap(0, 2);
+                }
+                let [width, height] = size.map(|length| length as u32);
+                let picture = RgbaImage::from_raw(width, height, pixels.into_flattened())?;
+                Some(Arc::new(RenderImage::new(vec![Frame::new(picture)])))
+            })
+        });
+        self.drawn.drawing = Some(cx.spawn_in(window, async move |this, cx| {
+            let drawn = drawn.await;
+            // Fails only if the file or the window has been closed.
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.drawn.drawing = None;
+                this.drawn.look = Some(look);
+                let old = std::mem::replace(&mut this.drawn.pictures, drawn);
+                for picture in old.into_iter().flatten() {
+                    cx.drop_image(picture, Some(window));
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn full_size(&mut self, cx: &mut Context<Self>) {
         (self.zoom, self.moved) = (Some(1.), Point::default());
         cx.notify();
@@ -519,7 +719,7 @@ impl MediaView {
             "+" | "=" => self.zoom_by(1.25, None, window, cx),
             "-" => self.zoom_by(0.8, None, window, cx),
             "0" => self.fit(cx),
-            "1" => self.full_size(cx),
+            "1" if !self.shows_model() => self.full_size(cx),
             "left" => self.moved.x += step,
             "right" => self.moved.x -= step,
             "up" => self.moved.y += step,
@@ -541,28 +741,49 @@ impl MediaView {
             self.dragged = Some(Drag::Line);
             return;
         }
-        if event.click_count == 2 {
-            self.fit(cx);
+        if event.click_count == 2 && event.button == MouseButton::Left {
+            match self.shows_model() {
+                true => self.look_from(SIDES[0].1, cx),
+                false => self.fit(cx),
+            }
         }
-        self.dragged = Some(Drag::Picture(event.position - self.moved));
+        let turns = event.button == MouseButton::Left && !event.modifiers.shift;
+        self.dragged = Some(match turns && self.shows_model() {
+            true => Drag::Turn(event.position),
+            false => Drag::Picture(event.position - self.moved),
+        });
     }
 
     fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.dragged else {
             return;
         };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.dragged = None;
+        if event.pressed_button.is_none() {
+            self.release(cx);
             return;
         }
         match drag {
             Drag::Picture(start) => self.moved = event.position - start,
+            Drag::Turn(last) => {
+                let by = event.position - last;
+                // Half a turn takes about the width of a hand.
+                let turn = |length: Pixels| f32::from(length) * 0.008;
+                self.side.0 -= turn(by.x);
+                self.side.1 = (self.side.1 + turn(by.y)).clamp(-FRAC_PI_2, FRAC_PI_2);
+                self.dragged = Some(Drag::Turn(event.position));
+            }
             Drag::Line => {
                 let along = event.position.x - self.bounds.origin.x;
                 self.split = (along / self.bounds.size.width).clamp(0., 1.);
             }
         }
         cx.notify();
+    }
+
+    fn release(&mut self, cx: &mut Context<Self>) {
+        if self.dragged.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn place(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
@@ -575,12 +796,19 @@ impl MediaView {
     }
 
     /// One version in the middle of the room for it.
-    fn version(&self, id: &'static str, version: &Version, scale: f32) -> gpui::Div {
+    fn version(&self, is_new: bool, version: &Version, scale: f32) -> gpui::Div {
         let room = self.room();
         let area = div().absolute().top_0().w(room.width).h(room.height);
-        let picture = match &version.picture {
-            Some(Ok(picture)) => picture,
-            Some(Err(problem)) => {
+        let picture = match &version.shown {
+            Shown::Picture(picture) => picture,
+            Shown::Model(..) => {
+                let picture = self.drawn.pictures[usize::from(is_new)].clone();
+                return area.children(picture.map(|picture| {
+                    let picture = img(picture).absolute().size_full();
+                    picture.object_fit(ObjectFit::Fill)
+                }));
+            }
+            Shown::Problem(problem) => {
                 return area
                     .flex()
                     .items_center()
@@ -589,7 +817,7 @@ impl MediaView {
                     .text_color(rgb(theme::MUTED))
                     .child(problem.clone());
             }
-            None => return area,
+            Shown::Nothing => return area,
         };
         let zoom = self.zoom(scale) / scale;
         let zoomed = |size: Size<f32>| size.map(|length| px(length * zoom));
@@ -618,7 +846,7 @@ impl MediaView {
             })
             .child(
                 img(picture.image.clone())
-                    .id(id)
+                    .id(if is_new { "new" } else { "old" })
                     .absolute()
                     .size_full()
                     .object_fit(ObjectFit::Fill),
@@ -627,7 +855,7 @@ impl MediaView {
     }
 
     fn stage(&self, media: &Media, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = |text: &'static str| {
+        let label = |text: String| {
             div()
                 .absolute()
                 .top(ui(8.))
@@ -653,8 +881,8 @@ impl MediaView {
             (Some(before), Some(after)) => {
                 let split = if self.swipes { self.split } else { 0.5 };
                 let line = div().absolute().top_0().left(relative(split)).h_full();
-                let old = self.version("before", before, scale).left_0();
-                let new = self.version("after", after, scale);
+                let old = self.version(false, before, scale).left_0();
+                let new = self.version(true, after, scale);
                 let new = match self.swipes {
                     true => new.left(-self.line()),
                     false => new.left_0(),
@@ -662,10 +890,10 @@ impl MediaView {
                 vec![
                     half(0., split)
                         .child(old)
-                        .child(label("Before").left(ui(8.))),
+                        .child(label(format!("Before: {}", before.describe())).left(ui(8.))),
                     half(split, 1. - split)
                         .child(new)
-                        .child(label("After").right(ui(8.))),
+                        .child(label(format!("After: {}", after.describe())).right(ui(8.))),
                     line.w(px(1.))
                         .bg(rgb(theme::BORDER))
                         .when(self.swipes, |line| {
@@ -680,9 +908,8 @@ impl MediaView {
                         }),
                 ]
             }
-            (Some(only), None) | (None, Some(only)) => {
-                vec![self.version("only", only, scale).left_0()]
-            }
+            (Some(only), None) => vec![self.version(false, only, scale).left_0()],
+            (None, Some(only)) => vec![self.version(true, only, scale).left_0()],
             (None, None) => Vec::new(),
         };
         let view = cx.entity();
@@ -697,10 +924,9 @@ impl MediaView {
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
             .on_mouse_move(cx.listener(|this, event, _, cx| this.drag(event, cx)))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragged = None),
-            )
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::press))
+            .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.release(cx)))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 let delta = event.delta.pixel_delta(ui(18.));
                 if delta.x.abs() > delta.y.abs() {
@@ -729,8 +955,15 @@ impl MediaView {
     }
 
     fn bar(&self, media: &Media, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let shows = media.versions().any(|version| version.picture().is_some());
-        let compares = self.compares() && media.kind == Kind::Picture;
+        let turns = self.shows_model();
+        let shows = turns || media.versions().any(|version| version.picture().is_some());
+        let compares = self.compares() && shows;
+        // Each version says it itself otherwise.
+        let about = if compares {
+            String::new()
+        } else {
+            media.describe()
+        };
         let zoom = self.zoom(scale) * 100.;
         let zoom = match zoom < 9.95 {
             true => format!("{zoom:.1} %"),
@@ -749,7 +982,7 @@ impl MediaView {
             .bg(rgb(theme::PANEL))
             .border_b_1()
             .border_color(rgb(theme::BORDER))
-            .child(crate::window::ellipsis(media.describe()).text_color(rgb(theme::MUTED)))
+            .child(crate::window::ellipsis(about).text_color(rgb(theme::MUTED)))
             .children(compares.then(|| {
                 let choose = |swipes| {
                     cx.listener(move |this: &mut Self, _: &_, _: &mut _, cx| {
@@ -760,6 +993,12 @@ impl MediaView {
                 segments()
                     .child(segment("Side by side", !self.swipes).on_click(choose(false)))
                     .child(segment("Swipe", self.swipes).on_click(choose(true)))
+            }))
+            .children(turns.then(|| {
+                SIDES.iter().fold(segments(), |sides, &(name, side)| {
+                    let look = cx.listener(move |this, _, _, cx| this.look_from(side, cx));
+                    sides.child(segment(name, self.side == side).on_click(look))
+                })
             }))
             .children(shows.then(|| {
                 segments()
@@ -782,13 +1021,15 @@ impl MediaView {
                             .tooltip(hint("Show all of it (0)"))
                             .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
                     )
-                    .child(
-                        segment("100 %", self.zoom == Some(1.))
-                            .tooltip(hint("Show it in its full size (1)"))
-                            .on_click(cx.listener(|this, _, _, cx| this.full_size(cx))),
-                    )
+                    .when(!turns, |zooms| {
+                        zooms.child(
+                            segment("100 %", self.zoom == Some(1.))
+                                .tooltip(hint("Show it in its full size (1)"))
+                                .on_click(cx.listener(|this, _, _, cx| this.full_size(cx))),
+                        )
+                    })
             }))
-            .children(shows.then(|| muted(zoom).w(ui(48.)).text_right()))
+            .children((shows && !turns).then(|| muted(zoom).w(ui(48.)).text_right()))
             .children(media.path.clone().map(open_button))
     }
 }
@@ -811,12 +1052,14 @@ impl Render for MediaView {
             .flex()
             .flex_col()
             .bg(rgb(theme::EDITOR));
+        self.draw_models(window, cx);
         let Some(media) = &self.media else {
             return view;
         };
+        let is_shown = !media.versions().all(|v| matches!(v.shown, Shown::Nothing));
         let scale = window.scale_factor();
         let view = view.child(self.bar(media, scale, cx));
-        if media.kind == Kind::Picture {
+        if is_shown {
             return view.child(self.stage(media, scale, cx));
         }
         let open = media.path.clone().map(|path| {
@@ -848,7 +1091,7 @@ mod tests {
     use crate::code::tests::{git, open, settle};
     use crate::window::VersoWindow;
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
-    use image::{Rgba, RgbaImage};
+    use image::Rgba;
     use std::path::Path;
     use verso_core::RepoPath;
 
@@ -914,9 +1157,7 @@ mod tests {
             assert!(!read.see_through);
         }
         assert!(Picture::read(b"nothing", "a.png").is_err());
-        let pointer = b"version https://git-lfs.github.com/spec/v1\n";
-        let problem = Picture::read(pointer, "a.png").err().unwrap();
-        assert!(problem.contains("LFS"));
+        assert!(is_in_lfs(b"version https://git-lfs.github.com/spec/v1\n"));
     }
 
     #[test]
@@ -1032,6 +1273,73 @@ mod tests {
             let text = logo.media.as_ref().unwrap().describe();
             assert!(text.starts_with("Deleted file") && !logo.compares());
         });
+    }
+
+    #[test]
+    fn numbers_are_easy_to_read() {
+        let lengths = [0., 0.0125, 2., 12.3456, 120.04, 25400.];
+        assert_eq!(
+            lengths.map(length),
+            ["0", "0.0125", "2", "12.35", "120", "25400"]
+        );
+        let shown = [7, 1856, 1_234_567].map(thousands);
+        assert_eq!(shown, ["7", "1\u{202f}856", "1\u{202f}234\u{202f}567"]);
+    }
+
+    #[gpui::test]
+    fn a_model_is_turned_and_compared(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let model = |height: f32| {
+            let points = format!("v 0 0 0\nv 4 0 0\nv 0 {height} 0\nv 0 0 2\n");
+            points + "f 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n"
+        };
+        write(root, "part.obj", model(3.).as_bytes());
+        let (view, cx) = open(root, ["old\n", "new\n"], cx);
+        write(root, "part.obj", model(6.).as_bytes());
+        cx.executor().advance_clock(crate::window::REFRESH);
+        settle(cx);
+        show(&view, "part.obj", cx);
+        settle(cx);
+
+        let part = media(&view, cx);
+        let look = |cx: &mut VisualTestContext| {
+            part.read_with(cx, |part, _| {
+                assert!(part.drawn.pictures.iter().all(Option::is_some));
+                part.drawn.look.unwrap()
+            })
+        };
+        part.read_with(cx, |part, _| {
+            let text = part.media.as_ref().unwrap().describe();
+            assert!(part.compares());
+            assert!(text.contains("4 \u{d7} 2 \u{d7} 3, 4 triangles"), "{text}");
+            assert!(text.contains("4 \u{d7} 2 \u{d7} 6"), "{text}");
+        });
+        let first = look(cx);
+        assert_eq!((first.view.around, first.view.above), SIDES[0].1);
+
+        // Drag to turn it, and with Shift to move it.
+        let from = part.read_with(cx, |part, _| part.bounds.center());
+        let to = from + point(px(50.), px(20.));
+        for modifiers in [Modifiers::default(), Modifiers::shift()] {
+            cx.simulate_mouse_down(from, MouseButton::Left, modifiers);
+            cx.simulate_mouse_move(to, MouseButton::Left, modifiers);
+            settle(cx);
+            assert_eq!(look(cx).samples, 1);
+            cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
+            settle(cx);
+        }
+        let second = look(cx);
+        assert!((second.view.around - (first.view.around - 0.4)).abs() < 1e-4);
+        assert!((second.view.above - (first.view.above + 0.16)).abs() < 1e-4);
+        let scale = cx.update(|window, _| window.scale_factor());
+        assert_eq!(second.view.middle[0] - first.view.middle[0], 50. * scale);
+        assert_eq!(second.samples, 2);
+
+        part.update(cx, |part, cx| part.look_from(SIDES[3].1, cx));
+        settle(cx);
+        let top = look(cx).view;
+        assert_eq!((top.above, top.middle), (FRAC_PI_2, first.view.middle));
     }
 
     #[gpui::test]
