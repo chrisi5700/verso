@@ -1750,8 +1750,9 @@ impl VersoWindow {
 
     /// The buttons to go on with the program.
     pub(crate) fn step_buttons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (stopped, back) = self.session_state(cx, |state| {
-            (state.is_stopped(), state.can("supportsStepBack"))
+        let (stopped, back, chooses) = self.session_state(cx, |state| {
+            let chooses = state.can("supportsStepInTargetsRequest");
+            (state.is_stopped(), state.can("supportsStepBack"), chooses)
         })?;
         let button = |icon, command, cx: &mut Context<Self>| {
             let on = self.can_debug(command, cx);
@@ -1765,7 +1766,8 @@ impl VersoWindow {
             .child(go)
             .child(button("redo-dot", Command::StepOver, cx))
             .child(button("arrow-down-to-dot", Command::StepInto, cx))
-            .child(button("arrow-up-from-dot", Command::StepOut, cx));
+            .child(button("arrow-up-from-dot", Command::StepOut, cx))
+            .children(chooses.then(|| button("list-tree", Command::ChooseStep, cx)));
         let buttons = match back {
             true => buttons
                 .child(button("undo-dot", Command::StepBack, cx))

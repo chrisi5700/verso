@@ -1219,6 +1219,14 @@ impl VersoWindow {
         let again = again.filter(|_| !runs || run.debug.is_some());
         let stop = runs.then(|| command_icon("square", Command::StopRun, false, cx));
         let again = segments().children(again).children(stop);
+        let log = run.debug.as_ref().map(|_| {
+            segments().child(command_icon(
+                "scroll-text",
+                Command::ShowDebugLog,
+                false,
+                cx,
+            ))
+        });
         let debug = run.debug.as_ref().map(|debug| debug.view.clone());
         let parts = debug.as_ref().map(|view| self.debug_parts(view, cx));
         let live = debug
@@ -1247,6 +1255,7 @@ impl VersoWindow {
             .children(ended)
             .children(wait)
             .child(div().flex_1())
+            .children(log)
             .child(segments().child(command_icon("send", Command::SendOutput, false, cx)))
             .when(!shell, |bar| bar.child(again))
             .child(segments().child(command_icon("x", Command::ToggleOutput, false, cx)));

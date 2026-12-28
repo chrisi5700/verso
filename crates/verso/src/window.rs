@@ -1165,7 +1165,7 @@ impl VersoWindow {
             ]
             .map(|group| {
                 let commands = Command::ALL.iter().zip(&state.0);
-                let items = commands.filter(|(command, _)| command.group() == group);
+                let items = commands.filter(|(c, _)| c.group() == group && c.in_menu());
                 let items = items.flat_map(|(&command, &(available, on))| {
                     let item = MenuItem::action(command.name(), Run(command))
                         .disabled(!available)

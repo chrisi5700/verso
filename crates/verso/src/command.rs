@@ -233,6 +233,31 @@ impl Command {
         Some(Self::ALL[index])
     }
 
+    /// Whether it is listed in its menu. The others are at hand where they
+    /// matter: in the panel of the debugger, beside the code, in the list of
+    /// breakpoints or with a right click.
+    pub fn in_menu(self) -> bool {
+        !matches!(
+            self,
+            Self::Continue
+                | Self::Pause
+                | Self::StepOver
+                | Self::StepInto
+                | Self::StepOut
+                | Self::ChooseStep
+                | Self::RunToCursor
+                | Self::SetNextLine
+                | Self::StepBack
+                | Self::ContinueBack
+                | Self::WatchSelection
+                | Self::ToggleBreakpoint
+                | Self::EditBreakpoint
+                | Self::AddFunctionBreakpoint
+                | Self::MuteBreakpoints
+                | Self::ShowDebugLog
+        )
+    }
+
     /// Whether a divider comes before it in its menu.
     pub fn starts_section(self) -> bool {
         matches!(
@@ -251,8 +276,6 @@ impl Command {
                 | Self::Fetch
                 | Self::StopRun
                 | Self::DebugTask
-                | Self::Continue
-                | Self::ToggleBreakpoint
                 | Self::NewTerminal
                 | Self::ChooseModel
                 | Self::OpenChat
