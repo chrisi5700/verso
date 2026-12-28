@@ -18,18 +18,24 @@
 #                                                can be below the one that is open
 #   ${terminal}                                  the file of a terminal for the
 #                                                program, not on Windows
+#   ${console}                                   "integratedTerminal", but not on
+#                                                Windows, where LLDB cannot start
+#                                                a program in a terminal
 #   ${port}                                      a free port, for `connect`
 # and what a command under `values` prints.
 #
+# `environment` is what is set for the debugger itself.
 # `check` is a command that only works if everything needed is installed.
 # `libraries` names folders in a project whose code comes from elsewhere.
 
 [[debugger]]
 name = "LLDB for Rust"
 command = ["lldb-dap", "lldb-vscode"]
+# On Windows it does not start without the version of Python it was made for.
+check = ["${command}", "--help"]
 languages = ["rust"]
 libraries = [".cargo"]
-install = "It is part of LLVM, often in a package named lldb."
+install = "It is part of LLVM, often in a package named lldb. On Windows it also needs the version of Python it was made for."
 
 [debugger.values]
 sysroot = ["rustc", "--print", "sysroot"]
@@ -39,7 +45,7 @@ program = "${program}"
 args = "${args}"
 cwd = "${folder}"
 env = "${environment}"
-console = "integratedTerminal"
+console = "${console}"
 initCommands = [
     # Looking up what system libraries were made from takes many seconds.
     "settings set symbols.enable-external-lookup false",
@@ -62,16 +68,22 @@ said = "panicked at"
 [[debugger]]
 name = "LLDB"
 command = ["lldb-dap", "lldb-vscode"]
+# On Windows it does not start without the version of Python it was made for.
+check = ["${command}", "--help"]
+# Without this, LLVM 21 crashes on Windows when it shows the variables of large
+# programs that Microsoft's compiler made. With it, it crashes in Rust when a
+# watch has a name that is unknown, so it is only set here.
+environment = { LLDB_USE_NATIVE_PDB_READER = "1" }
 languages = ["cpp", "c"]
 libraries = ["_deps"]
-install = "It is part of LLVM, often in a package named lldb."
+install = "It is part of LLVM, often in a package named lldb. On Windows it also needs the version of Python it was made for."
 
 [debugger.launch]
 program = "${program}"
 args = "${args}"
 cwd = "${folder}"
 env = "${environment}"
-console = "integratedTerminal"
+console = "${console}"
 initCommands = ["settings set symbols.enable-external-lookup false"]
 
 [debugger.attach]

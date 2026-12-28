@@ -31,10 +31,11 @@ use crate::watch::Watch;
 use futures::StreamExt;
 use futures::future::Either;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EntityId, EventEmitter,
-    FocusHandle, FontWeight, IntoElement, Menu, MenuItem, MouseButton, NavigationDirection,
-    ParentElement, PathPromptOptions, Pixels, PromptLevel, Render, ScrollHandle, SharedString,
-    Stateful, Styled, Subscription, Task, Window, deferred, div, prelude::*, px, svg, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, ElementId, Entity, EntityId,
+    EventEmitter, FocusHandle, FontWeight, IntoElement, Menu, MenuItem, MouseButton,
+    NavigationDirection, ParentElement, PathPromptOptions, Pixels, PromptLevel, Render,
+    ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window, canvas, deferred,
+    div, prelude::*, px, svg, uniform_list,
 };
 use gpui_base::{TextSelection, TextSelectionLayer};
 use gpui_component::GlobalState;
@@ -1823,29 +1824,33 @@ impl VersoWindow {
             return settings.clone().into_any_element();
         }
         if let Some(problem) = &self.problem {
-            return notice(problem.clone()).into_any_element();
+            return focused_notice(problem.clone(), &self.code_focus).into_any_element();
         }
         if let (Some(why), Tab::Status) = (self.no_git(), self.tab) {
             return self.offer_repository(why, cx).into_any_element();
         }
         match (&self.snapshot, self.tab) {
             (Some(_), Tab::Code) if self.commit.changes.is_some() && self.tabs.is_empty() => {
-                notice(match self.changes().is_empty() {
+                let text = match self.changes().is_empty() {
                     true => "This commit changed no files",
                     false => "No file is open",
-                })
-                .into_any_element()
+                };
+                focused_notice(text, &self.code_focus).into_any_element()
             }
-            (None, _) => notice("Reading the repository").into_any_element(),
+            (None, _) => {
+                focused_notice("Reading the repository", &self.code_focus).into_any_element()
+            }
             (Some(snapshot), tab)
                 if snapshot.no_git.is_none()
                     && snapshot.files.is_empty()
                     && (tab == Tab::Status || self.tabs.is_empty()) =>
             {
-                notice("Nothing has changed").into_any_element()
+                focused_notice("Nothing has changed", &self.code_focus).into_any_element()
             }
             (_, Tab::Status) => self.status_table(cx).into_any_element(),
-            _ if self.tabs.is_empty() => notice("No file is open").into_any_element(),
+            _ if self.tabs.is_empty() => {
+                focused_notice("No file is open", &self.code_focus).into_any_element()
+            }
             (_, Tab::Code | Tab::Settings) => {
                 if std::mem::take(&mut self.wants_focus) {
                     self.code_focus.focus(window, cx);
@@ -2070,7 +2075,12 @@ impl Render for VersoWindow {
                                 .border_l_1()
                                 .border_color(rgb(theme::BORDER))
                                 .child(self.chat_strip(cx))
-                                .child(div().flex_1().min_h_0().child(self.chats.current().clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .child(sized_first(self.chats.current().clone())),
+                                )
                                 .children(code.then(|| self.edge(Edge::Agent, cx))),
                         )
                     }),
@@ -2412,6 +2422,31 @@ pub(crate) fn notice(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
+/// Fills the space there is, and only then lays out the content in it.
+///
+/// Rows ask what is in them how narrow it can be. A text field that grows wraps
+/// all of its text to find out, which takes most of a second for a long one.
+fn sized_first(content: impl IntoElement) -> impl IntoElement {
+    let mut content = content.into_any_element();
+    let place = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        content.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+        content
+    };
+    canvas(place, |_, mut content, window, cx| {
+        content.paint(window, cx)
+    })
+    .size_full()
+}
+
+/// A notice in place of the code. The code may still have the focus, and what is
+/// not drawn gets no commands, neither from the keys nor from a menu.
+pub(crate) fn focused_notice(
+    text: impl Into<SharedString>,
+    focus: &FocusHandle,
+) -> impl IntoElement {
+    div().size_full().track_focus(focus).child(notice(text))
+}
+
 pub(crate) fn line_count(file: &ChangedFile) -> impl IntoElement {
     let part = |count: usize, sign: &str, colour| {
         (count > 0).then(|| {
@@ -2559,6 +2594,42 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.file().unwrap().path.to_string(), "d.txt");
         });
+    }
+
+    #[gpui::test]
+    fn commands_work_where_no_text_is_shown(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("sound.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        view.update(cx, |view, cx| {
+            view.open_path(&RepoPath::new("sound.wav"), cx)
+        });
+        settle(cx);
+        let popup_opens = |cx: &mut gpui::VisualTestContext| {
+            assert!(cx.update(|window, cx| view.read(cx).code_focus.is_focused(window)));
+            for command in [Command::GoToFile, Command::DebugTask, Command::ChooseTask] {
+                cx.dispatch_action(Run(command));
+                settle(cx);
+                let has_focus = cx.update(|window, cx| {
+                    let popup = view.read(cx).palette.as_ref();
+                    popup.is_some_and(|(popup, _)| popup.read(cx).has_focus(window, cx))
+                });
+                assert!(has_focus, "{command:?}");
+                cx.simulate_keystrokes("escape");
+                settle(cx);
+                view.read_with(cx, |view, _| assert!(view.palette.is_none(), "{command:?}"));
+                cx.update(|window, cx| view.read(cx).code_focus.clone().focus(window, cx));
+                settle(cx);
+            }
+        };
+        popup_opens(cx);
+        while view.read_with(cx, |view, _| !view.tabs.is_empty()) {
+            cx.dispatch_action(Run(Command::CloseTab));
+            settle(cx);
+        }
+        cx.update(|window, cx| view.read(cx).code_focus.clone().focus(window, cx));
+        settle(cx);
+        popup_opens(cx);
     }
 
     #[gpui::test]

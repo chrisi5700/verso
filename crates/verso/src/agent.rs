@@ -1170,7 +1170,7 @@ impl AgentPane {
                 let done = framed(segment("Done", true))
                     .on_click(cx.listener(|this, _, window, cx| this.finish_editing(window, cx)));
                 return row
-                    .child(div().flex_1().min_w_0().child(Textarea::new(input)))
+                    .child(div().flex_1().min_w_0().child(long_text(input)))
                     .child(done)
                     .into_any_element();
             }
@@ -1359,6 +1359,12 @@ fn selectable(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement 
         .selection_color(rgb(theme::SELECTED).into())
 }
 
+/// A field for text that may be long. It is a row by itself, and those ask how
+/// narrow the text can be, for which all of it is wrapped at every letter.
+fn long_text(field: &Entity<TextareaState>) -> Textarea {
+    Textarea::new(field).block()
+}
+
 fn preformatted(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
     div()
         .id(id)
@@ -1430,7 +1436,7 @@ impl Render for AgentPane {
             .children(self.turn_in_queue(cx))
             .children(state)
             .children(self.draft_images(cx))
-            .child(Textarea::new(&self.message))
+            .child(long_text(&self.message))
             .child(
                 div()
                     .flex()
@@ -1661,5 +1667,28 @@ mod tests {
         write(&file, &talk).unwrap();
         let read = read(&file).unwrap().restored();
         assert_eq!((read.items(), read.draft.as_str()), (talk.items(), "more"));
+    }
+
+    #[gpui::test]
+    fn a_long_message_is_wrapped_only_once(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "a\nb\n"], cx);
+        let agent = view.read_with(cx, |view, _| view.agent().clone());
+        cx.simulate_keystrokes("ctrl-shift-i");
+        let text = "some words that fill more than a row ".repeat(20);
+        cx.update(|window, cx| agent.update(cx, |agent, cx| agent.set_message(text, window, cx)));
+        settle(cx);
+        // This changes whenever lines are wrapped again.
+        let wrapped = |cx: &mut gpui::VisualTestContext| {
+            agent.read_with(cx, |agent, cx| {
+                let shown = agent.message.read(cx).display_map();
+                assert!(shown.wrap_row_count() > 1);
+                shown.version()
+            })
+        };
+        let before = wrapped(cx);
+        cx.update(|window, _| window.refresh());
+        settle(cx);
+        assert_eq!(wrapped(cx), before);
     }
 }

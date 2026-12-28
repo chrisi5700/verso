@@ -100,7 +100,7 @@ mod tests {
     fn a_folder_is_usable_and_can_get_a_repository(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
         cx.update(|cx| crate::init(None, cx));
         let folder = Repository::open(&root).unwrap();

@@ -188,6 +188,11 @@ impl Palette {
         this
     }
 
+    #[cfg(test)]
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        gpui::Focusable::focus_handle(self.input.read(cx), cx).is_focused(window)
+    }
+
     /// Clears the text and searches files or commands.
     pub fn start(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {

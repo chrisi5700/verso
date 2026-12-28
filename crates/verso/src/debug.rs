@@ -2022,7 +2022,7 @@ mod tests {
     /// Debugs a failing test from its line with one debugger.
     fn debug_a_test(name: &str, cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let Some((view, cx)) = open_test(&root, name, cx) else {
             return;
         };
@@ -2043,7 +2043,9 @@ mod tests {
                 settle(cx);
                 let found = view.read_with(cx, |view, cx| {
                     let rows = rows(view, cx);
-                    let row = rows.iter().find(|row| row.variable.name == name);
+                    // Something watched can still be there from the stop before.
+                    let mut own = rows.iter().filter(|row| !row.path.starts_with("watch/"));
+                    let row = own.find(|row| row.variable.name == name);
                     row.map(|row| row.variable.value.clone())
                 });
                 if let Some(found) = found {
@@ -2079,11 +2081,22 @@ mod tests {
         wait(&view, cx, |view| {
             view.code().gutter.stopped.is_some() && view.breakpoints.watches.len() == 1
         });
-        assert_eq!(value("[1]", &view, cx), "7");
+        // On Windows, LLDB also shows that a number has no parts.
+        let element = value("[1]", &view, cx);
+        assert_eq!(element.trim_end_matches(" {}"), "7");
 
         cx.simulate_keystrokes("f11");
         wait(&view, cx, |view| line_of(view).is_some_and(|line| line < 4));
-        assert_eq!(value("a", &view, cx), "41");
+        // On Windows it first stops where the arguments are not there yet.
+        if view.read_with(cx, |view, _| line_of(view)) == Some(0) {
+            cx.simulate_keystrokes("f10");
+            wait(&view, cx, |view| line_of(view) == Some(1));
+        }
+        // What was there a line earlier is shown until this is read.
+        let until = Instant::now() + Duration::from_secs(10);
+        while value("a", &view, cx) != "41" {
+            assert!(Instant::now() < until);
+        }
         cx.simulate_keystrokes("shift-f11");
         wait(&view, cx, |view| line_of(view).is_some_and(|line| line > 4));
 
@@ -2120,9 +2133,10 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             view.run(Command::Continue, window, cx)
         });
-        wait(&view, cx, |view| view.running().is_empty());
-        view.read_with(cx, |view, _| {
-            assert!(line_of(view).is_none() && view.code().gutter.runs.is_empty());
+        // What is beside the code follows when it is drawn next.
+        wait(&view, cx, |view| {
+            let gone = line_of(view).is_none() && view.code().gutter.runs.is_empty();
+            gone && view.running().is_empty()
         });
         view.update(cx, |view, cx| view.show_files(Files::Breakpoints, cx));
         settle(cx);
@@ -2138,7 +2152,7 @@ mod tests {
     #[gpui::test]
     fn a_file_is_edited_while_it_is_debugged(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let Some((view, cx)) = open_test(&root, "LLDB for Rust", cx) else {
             return;
         };
@@ -2173,7 +2187,7 @@ mod tests {
 
     fn stop_early(name: &str, cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let Some((view, cx)) = open_test(&root, name, cx) else {
             return;
         };
@@ -2210,7 +2224,7 @@ mod tests {
     fn opening_a_project_runs_nothing_of_it(cx: &mut TestAppContext) {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let (tools, ran) = (root.join(".venv/bin"), root.join("ran"));
         std::fs::create_dir_all(&tools).unwrap();
         std::fs::write(root.join("requirements.txt"), "").unwrap();

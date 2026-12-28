@@ -78,6 +78,7 @@ gpui_platform = { version = "0.3", features = ["font-kit"] }
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 
 [dev-dependencies]
+dunce = "1"
 gpui = { version = "0.3", features = ["test-support"] }
 gpui_platform = { version = "0.3", features = ["test-support"] }
 tempfile.workspace = true

@@ -336,6 +336,9 @@ impl Session {
             ..
         } = &self.0.setup;
         let mut blanks = Blanks::new();
+        if !cfg!(windows) {
+            blanks.insert("console".into(), "integratedTerminal".into());
+        }
         let (request, template) = match target {
             Target::Launch {
                 program,
@@ -383,6 +386,7 @@ impl Session {
         let command = command.map(|(program, args)| {
             let mut command = background_command(program);
             command.args(args).current_dir(project);
+            command.envs(debugger.own_environment());
             command
         });
         if self.is_stopping() {
@@ -1222,7 +1226,8 @@ impl Session {
         let variables = answer["variables"].take();
         let variables = variables.as_array().into_iter().flatten();
         let variables = variables.take(part.map_or(usize::MAX, |(_, count)| count));
-        let variables = Arc::new(variables.map(Variable::read).collect::<Vec<_>>());
+        let variables = variables.map(Variable::read).collect();
+        let variables = Arc::new(crate::values::merged(variables));
         // Held until it is kept, as what is known is cleared with this.
         let state = self.state();
         if state.version == version {
