@@ -2133,9 +2133,10 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             view.run(Command::Continue, window, cx)
         });
-        wait(&view, cx, |view| view.running().is_empty());
-        view.read_with(cx, |view, _| {
-            assert!(line_of(view).is_none() && view.code().gutter.runs.is_empty());
+        // What is beside the code follows when it is drawn next.
+        wait(&view, cx, |view| {
+            let gone = line_of(view).is_none() && view.code().gutter.runs.is_empty();
+            gone && view.running().is_empty()
         });
         view.update(cx, |view, cx| view.show_files(Files::Breakpoints, cx));
         settle(cx);
