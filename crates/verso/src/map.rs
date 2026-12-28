@@ -11,10 +11,10 @@ use crate::project::{Base, Whole, short as short_name};
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, icon, muted, notice, segment, segments};
 use gpui::{
-    Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point, PromptLevel, Render,
-    ScrollEvent, SharedString, Stateful, Subscription, Task, WeakEntity, Window, canvas, div,
-    point, prelude::*, px,
+    Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
+    MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point,
+    PromptLevel, Render, ScrollEvent, SharedString, Stateful, Subscription, Task, WeakEntity,
+    Window, canvas, div, point, prelude::*, px,
 };
 use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
@@ -368,6 +368,11 @@ impl MapView {
     pub fn has_tree(&self, path: &Path) -> bool {
         let trees = self.branches.iter().flat_map(|branches| &branches.trees);
         trees.into_iter().any(|tree| tree.path == path)
+    }
+
+    #[cfg(test)]
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
     }
 
     fn node(&self) -> Option<(usize, &Node)> {
@@ -1066,11 +1071,17 @@ impl MapView {
                 icon("zoom-in", 15., theme::MUTED).into_any_element(),
                 "Scroll to zoom, double-click to reset",
             ))
+            .child(row(
+                icon("folder", 15., theme::MUTED).into_any_element(),
+                "Double-click a worktree to go there",
+            ))
     }
 
     fn message(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (text, failed, undo) = match &self.message {
             _ if self.busy => ("Working".into(), false, false),
+            // It is said beside the button that was pressed.
+            Some(message) if message.failed && self.has_button() => return None,
             Some(message) => (message.text.clone(), message.failed, message.undo.is_some()),
             None => return None,
         };
@@ -1397,7 +1408,9 @@ impl MapView {
         });
         let clash = node.is_some_and(|node| matches!(node.merge, Merge::Conflicts(_)));
         let path = tree.path.clone();
-        let (target, can) = (path.clone(), tree.missing);
+        let (target, missing) = (path.clone(), tree.missing);
+        let branch = node.map(|node| node.name.clone());
+        let selected = branch.is_some() && branch == self.selected;
         let view = cx.weak_entity();
         let refuse = {
             let view = view.clone();
@@ -1423,13 +1436,14 @@ impl MapView {
             .rounded(px(6.))
             .bg(rgb(theme::PANEL))
             .border_2()
-            .border_color(rgb(if here {
-                theme::TEXT
-            } else {
-                theme::CONTROL_LINE
+            .border_color(rgb(match (here, selected) {
+                (_, true) => theme::ACCENT,
+                (true, false) => theme::TEXT,
+                (false, false) => theme::CONTROL_LINE,
             }))
+            .debug_selector(|| format!("tree-{}", tree.name))
             .when(refused, |tile| tile.opacity(0.45))
-            .when(!can, |tile| {
+            .when(!missing || branch.is_some(), |tile| {
                 tile.cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::HOVERED)))
             })
@@ -1512,9 +1526,14 @@ impl MapView {
                             .child("Conflicts with its base")
                     })),
             )
-            .on_click(cx.listener(move |_, _, _, cx| {
-                if !can {
-                    cx.emit(MapEvent::Go(path.clone(), None));
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                match &branch {
+                    // The panel beside the map tells more about it.
+                    Some(branch) if event.click_count() < 2 => {
+                        this.select(branch, Part::Pull, cx);
+                    }
+                    _ if missing => {}
+                    _ => cx.emit(MapEvent::Go(path.clone(), None)),
                 }
             }));
         self.tile_menu(tile, tree, cx)

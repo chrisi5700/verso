@@ -617,6 +617,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_click_on_a_worktree_stays_on_the_map(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let second = this.read_with(cx, |this, _| this.open[0].root.with_file_name("second"));
+        let tile = cx.debug_bounds("tree-second").unwrap().center();
+        cx.simulate_click(tile, gpui::Modifiers::default());
+        settle(cx);
+        let state = |cx: &mut VisualTestContext| {
+            this.read_with(cx, |this, cx| {
+                let selected = this.map.read(cx).selected().map(str::to_owned);
+                let map = this.current().read(cx).map_open;
+                (selected, map, this.open[this.current].root == second)
+            })
+        };
+        assert_eq!(state(cx), (Some("feat/one".into()), true, false));
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: tile,
+            click_count: 2,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: tile,
+            click_count: 2,
+            ..Default::default()
+        });
+        settle(cx);
+        settle(cx);
+        let (_, map, there) = state(cx);
+        assert!(!map && there);
+    }
+
+    #[gpui::test]
     fn edits_stay_with_their_worktree(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let (this, cx) = open(directory.path(), cx);

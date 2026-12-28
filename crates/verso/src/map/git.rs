@@ -1000,11 +1000,33 @@ impl MapView {
         act: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Div {
-        let button = button(label, label, true)
+        let shown = if self.busy { "Working\u{2026}" } else { label };
+        let button = button(label, shown, true)
             .debug_selector(|| "act".into())
-            .when(!ready, |button| button.opacity(0.5))
+            .when(!ready || self.busy, |button| button.opacity(0.5))
             .on_click(cx.listener(move |this, _, _, cx| act(this, cx)));
-        div().flex().gap_2().child(button).child(self.cancel(cx))
+        let failed = self.message.as_ref().filter(|message| message.failed);
+        let failed = failed.map(|message| {
+            div()
+                .px_3()
+                .py_2()
+                .rounded(px(4.))
+                .bg(rgb(theme::CONFLICT_BACK))
+                .child(message.text.clone())
+        });
+        let buttons = div().flex().gap_2().child(button).child(self.cancel(cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(failed)
+            .child(buttons)
+    }
+
+    /// Whether [`Self::act_button`] is on screen.
+    pub(super) fn has_button(&self) -> bool {
+        !matches!(self.sheet, Sheet::Closed | Sheet::Where | Sheet::New(_))
+            && (self.node().is_some() || self.unborn().is_some())
     }
 
     pub(super) fn branch_sheet(&self, node: &Node, new: &NewBranch, cx: &mut Context<Self>) -> Div {
