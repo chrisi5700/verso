@@ -19,6 +19,7 @@ use crate::theme;
 
 /// Larger files are not shown, because preparing them takes too long.
 const MAX_BYTES: usize = 16 << 20;
+pub(crate) const BINARY: &str = "This is a binary file.";
 const TAB: &str = "    ";
 /// Longer lines are drawn in pieces of this many characters. Generated files
 /// can have megabytes on one line, which would take seconds to draw whole.
@@ -123,7 +124,7 @@ impl Document {
     /// Fails with a message for the reader.
     pub fn load(repository: &Repository, file: &ChangedFile) -> Result<Self, String> {
         if file.binary {
-            return Err("This is a binary file.".into());
+            return Err(BINARY.into());
         }
         let (after, valid) = if file.outside {
             let path = file.path.to_path().ok_or("This path is not valid.")?;
@@ -429,7 +430,7 @@ impl Source {
         }
         // Git also takes a NUL byte near the start as the sign of a binary file.
         if bytes.iter().take(8000).any(|&b| b == 0) {
-            return Err("This is a binary file.".into());
+            return Err(BINARY.into());
         }
         // Replacing invalid characters never adds or removes a line.
         let (text, valid) = match String::from_utf8(bytes) {

@@ -632,6 +632,9 @@ impl VersoWindow {
 
     pub fn move_change(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.tab = Tab::Code;
+        if let Some(media) = self.code().media().cloned() {
+            media.update(cx, |media, cx| media.move_change(forward, cx));
+        }
         self.code_mut().move_change(forward);
         cx.notify();
     }
@@ -662,7 +665,10 @@ impl VersoWindow {
     /// Whether a command would do anything now.
     pub fn can_run(&self, command: Command, cx: &App) -> bool {
         match command {
-            Command::NextChange | Command::PreviousChange => self.code().has_changes(),
+            Command::NextChange | Command::PreviousChange => {
+                let media = self.code().media();
+                self.code().has_changes() || media.is_some_and(|m| m.read(cx).has_changes())
+            }
             Command::ToggleOldCode => self.code().can_compare() && !self.code().is_rendered(),
             Command::OldCodeBelow | Command::OldCodeInPlace | Command::OldCodeUnfolded => {
                 self.code().can_compare()
@@ -1989,8 +1995,12 @@ impl Render for VersoWindow {
             .text_size(ui(13.))
             .line_height(ui(18.))
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, Run(command): &Run, window, cx| {
-                this.run(*command, window, cx);
+            .on_action(cx.listener(|_, Run(command): &Run, window, cx| {
+                // A menu gives the focus back when it closes, so this comes after.
+                let command = *command;
+                cx.defer_in(window, move |this, window, cx| {
+                    this.run(command, window, cx)
+                });
             }))
             .on_action(cx.listener(|this, choose: &ChooseMode, window, cx| {
                 this.choose_mode(choose, window, cx);
@@ -2164,6 +2174,13 @@ pub(crate) fn file_icon(name: &str) -> gpui::Svg {
         "md" | "txt" | "rst" => ("file-text", theme::TYPE),
         "sh" | "bash" | "bat" | "ps1" | "zsh" | "fish" => ("file-terminal", theme::ADDED),
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" => ("file-image", theme::ADDED),
+        "bmp" | "tif" | "tiff" | "tga" | "qoi" | "hdr" | "exr" => ("file-image", theme::ADDED),
+        "pdf" => ("file-text", theme::REMOVED),
+        "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" => ("file-headphone", theme::KEYWORD),
+        "mp4" | "webm" | "mov" | "mkv" => ("file-video-camera", theme::KEYWORD),
+        "stl" | "obj" | "glb" | "gltf" | "ply" | "3mf" | "step" | "stp" | "iges" | "igs" => {
+            ("file-box", theme::LITERAL)
+        }
         "lock" => ("file-lock", theme::LINE_NUMBER),
         _ if name.starts_with('.') => ("file-cog", theme::LINE_NUMBER),
         _ => ("file", theme::LINE_NUMBER),
@@ -2600,6 +2617,8 @@ mod tests {
     fn commands_work_where_no_text_is_shown(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("sound.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
+        let picture = image::RgbaImage::new(4, 4);
+        picture.save(directory.path().join("dot.png")).unwrap();
         let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
         view.update(cx, |view, cx| {
             view.open_path(&RepoPath::new("sound.wav"), cx)
@@ -2622,6 +2641,9 @@ mod tests {
                 settle(cx);
             }
         };
+        popup_opens(cx);
+        view.update(cx, |view, cx| view.open_path(&RepoPath::new("dot.png"), cx));
+        settle(cx);
         popup_opens(cx);
         while view.read_with(cx, |view, _| !view.tabs.is_empty()) {
             cx.dispatch_action(Run(Command::CloseTab));
@@ -2662,6 +2684,36 @@ mod tests {
         view.read_with(cx, |view, _| assert!(view.palette.is_none()));
         cx.simulate_keystrokes("ctrl-b");
         view.read_with(cx, |view, _| assert!(!view.sidebar));
+    }
+
+    #[gpui::test]
+    fn the_popup_keeps_the_focus_when_a_menu_opened_it(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("other.rs"), "").unwrap();
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        view.update_in(cx, |view, window, cx| {
+            view.run(Command::LayoutBoth, window, cx);
+            let agent = view.agent().clone();
+            agent.update(cx, |agent, cx| agent.focus(window, cx));
+        });
+        settle(cx);
+        let menu = gpui::point(gpui::px(24.), gpui::px(18.));
+        cx.simulate_click(menu, gpui::Modifiers::default());
+        settle(cx);
+        // The last menu, which is about going somewhere, is before the first.
+        cx.simulate_keystrokes("left");
+        settle(cx);
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.palette.is_some()));
+        cx.simulate_input("other");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.palette.is_none());
+            assert_eq!(view.file().unwrap().path.to_string(), "other.rs");
+        });
     }
 
     #[gpui::test]

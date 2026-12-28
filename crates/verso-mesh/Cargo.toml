@@ -1,0 +1,15 @@
+[package]
+name = "verso-mesh"
+description = "3D models read from files and drawn as pictures"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names"] }
+rayon = "1.12"
+# Not released on crates.io, so this is one exact version of it.
+stepwright = { git = "https://github.com/Huckcity/stepwright", rev = "fa0e5a8eab54aff17c67a0432ff0ae152bcbe9d4" }

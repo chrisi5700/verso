@@ -17,7 +17,9 @@ verso-git = { path = "crates/verso-git" }
 verso-github = { path = "crates/verso-github" }
 verso-html = { path = "crates/verso-html" }
 verso-lang = { path = "crates/verso-lang" }
+verso-mesh = { path = "crates/verso-mesh" }
 verso-model = { path = "crates/verso-model" }
+verso-pdf = { path = "crates/verso-pdf" }
 verso-review = { path = "crates/verso-review" }
 verso-run = { path = "crates/verso-run" }
 verso-syntax = { path = "crates/verso-syntax" }
@@ -53,6 +55,12 @@ opt-level = 1
 opt-level = 1
 
 [profile.dev.package.verso-html]
+opt-level = 1
+
+[profile.dev.package.verso-mesh]
+opt-level = 3
+
+[profile.dev.package.verso-pdf]
 opt-level = 1
 
 [profile.dev.package.verso-review]

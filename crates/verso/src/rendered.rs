@@ -4,6 +4,7 @@
 use crate::code::CodePane;
 use crate::html_view::{self, HtmlView, is_html};
 use crate::markdown;
+use crate::media::{MediaView, is_svg};
 use crate::search::repo_path;
 use crate::theme::{self, rgb, ui};
 use crate::window::{VersoWindow, warn};
@@ -24,6 +25,7 @@ pub(crate) struct Page {
     /// The text that `state` was made from.
     shown: RefCell<Option<Arc<String>>>,
     html: html_view::Kept,
+    pub svg: OnceCell<Entity<MediaView>>,
 }
 
 pub(crate) fn is_markdown(path: &str) -> bool {
@@ -80,6 +82,29 @@ impl CodePane {
     pub fn is_html(&self) -> bool {
         self.document()
             .is_some_and(|document| is_html(&document.path().to_string()))
+    }
+
+    pub fn is_svg(&self) -> bool {
+        self.document()
+            .is_some_and(|document| is_svg(&document.path().to_string()))
+    }
+
+    /// The SVG at `path` as a picture, beside the old one if it changed.
+    pub fn svg_page(
+        &self,
+        focus: &FocusHandle,
+        path: PathBuf,
+        cx: &mut Context<VersoWindow>,
+    ) -> Option<Entity<MediaView>> {
+        let document = self.document()?;
+        let compares = document.before.exists && self.has_changes();
+        let before = compares.then(|| document.before.buffer.text().clone());
+        let after = Some(document.after.buffer.text().clone());
+        let path = document.editable.then_some(path);
+        let new = || cx.new(|_| MediaView::new(None, focus.clone()));
+        let view = self.page.svg.get_or_init(new).clone();
+        view.update(cx, |view, cx| view.set_drawing([before, after], path, cx));
+        Some(view)
     }
 
     /// The file at `path` as formatted text.
