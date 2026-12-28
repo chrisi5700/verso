@@ -313,7 +313,10 @@ impl Queue {
             && let Some(path) = &state.file
         {
             // Without such a file, only this Verso is looked after.
-            if let Ok(file) = File::options().create(true).append(true).open(path) {
+            // Windows does not lock files that are only open for appending.
+            let mut options = File::options();
+            options.create(true).write(true).truncate(false);
+            if let Ok(file) = options.open(path) {
                 if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
                     self.look_later(state);
                     return None;
