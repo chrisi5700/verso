@@ -1455,7 +1455,10 @@ pub(crate) mod tests {
             assert_eq!((log.passed, log.failed), (0, 1));
             drop(log);
             let text = run.terminal.text();
-            assert!(text.iter().any(|line| line.contains("src/lib.rs:5:16")));
+            assert!(
+                text.iter()
+                    .any(|line| line.replace('\\', "/").contains("src/lib.rs:5:16"))
+            );
         });
         // The menu offers the modes, and F5 follows the one that is chosen.
         let choice = view.read_with(cx, |view, _| view.runs.choices[0].clone());
