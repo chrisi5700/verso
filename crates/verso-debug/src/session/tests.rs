@@ -130,6 +130,7 @@ fn debug(name: &str) {
     std::fs::create_dir_all(&folder).unwrap();
     let (compiler, file, text) = match rust {
         true => ("rustc", "main.rs", RUST),
+        false if cfg!(windows) => ("clang++", "main.cpp", CPP),
         false => ("c++", "main.cpp", CPP),
     };
     let source = folder.join(file);
