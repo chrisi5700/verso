@@ -120,3 +120,9 @@ key is kept in the keyring of your system.
   behave.
 - [`TODO.md`](TODO.md) lists what is done, what is missing and what is known to
   be broken.
+
+## License
+
+Free for noncommercial use. Commercial use costs three daily prayers for Chris
+and family, after the example of the Fuggerei in Augsburg. The details are in
+[`LICENSE.md`](LICENSE.md).
