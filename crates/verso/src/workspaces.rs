@@ -7,6 +7,7 @@ pub(crate) use calls::agent_called;
 
 use crate::agent::News;
 use crate::builds;
+use crate::command::Command;
 use crate::map::{MapEvent, MapView};
 use crate::project::Base;
 use crate::settings;
@@ -182,6 +183,11 @@ impl Workspaces {
                 // Every worktree has all commits.
                 this.current().clone().update(cx, |view, cx| {
                     view.show_commit(commit.clone(), file.clone(), window, cx);
+                });
+            }
+            MapEvent::MakeRepository => {
+                this.current().clone().update(cx, |view, cx| {
+                    view.run(Command::MakeRepository, window, cx);
                 });
             }
             MapEvent::Changed(path) => {

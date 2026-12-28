@@ -104,6 +104,11 @@ impl MapView {
             cx.notify();
             return;
         };
+        if command != Command::Commit && self.unborn().is_some() {
+            self.say("There has to be a commit first.", true);
+            cx.notify();
+            return;
+        }
         self.select(&name, Part::Uncommitted, cx);
         let refusal = |this: &Self, why: fn(&Self, &Node) -> Option<String>| {
             this.node().and_then(|(_, node)| why(this, node))
@@ -901,13 +906,72 @@ impl MapView {
             }
         };
         let (path, branch) = (tree.path.clone(), new.branch.clone());
+        // There is nothing to go back to from the first one.
+        let first = tree.head.is_none();
         let at = path.clone();
         let work = move || {
             let commit = verso_worktree::commit(&at, &branch, &message, &files)?;
             let text = format!("Committed as {}.", brief(&commit));
-            Ok((text, Some(Undo::Commit(at, commit))))
+            Ok((text, (!first).then_some(Undo::Commit(at, commit))))
         };
         self.act(Some(path), work, cx);
+    }
+
+    /// The branch of the worktree on screen, if nothing was ever committed.
+    fn unborn(&self) -> Option<(&str, &Tree)> {
+        let branches = self.branches.as_ref().filter(|b| b.nodes.is_empty())?;
+        let mut trees = branches.trees.iter();
+        let tree = trees.find(|tree| tree.path == self.here && tree.head.is_none())?;
+        Some((tree.branch.as_deref()?, tree))
+    }
+
+    /// What stands beside the map before the first commit.
+    pub(super) fn first_commit(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (branch, tree) = self.unborn()?;
+        let name = branch.to_owned();
+        let files = tree.files.iter().enumerate();
+        let files = files.map(|(index, (mark, path))| self.file_row(index, *mark, path, tree, cx));
+        let files: Vec<_> = files.collect();
+        let bottom = match &self.sheet {
+            Sheet::Commit(new) => self.commit_sheet(branch, tree, new, cx),
+            _ => div().flex().children((!files.is_empty()).then(|| {
+                button("commit", "Commit\u{2026}", true).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.start_commit(&name, window, cx);
+                        cx.notify();
+                    },
+                ))
+            })),
+        };
+        let head = div()
+            .px_5()
+            .py_5()
+            .child(
+                div()
+                    .font_family(theme::code_font())
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(ui(16.))
+                    .line_height(ui(22.))
+                    .child(branch.to_owned()),
+            )
+            .child(muted("Nothing is committed yet").mt_2());
+        let list = div()
+            .id("details")
+            .flex_1()
+            .min_h_0()
+            .pb_3()
+            .overflow_y_scroll()
+            .children(files);
+        let bottom = div()
+            .flex_none()
+            .px_5()
+            .py_3()
+            .bg(rgb(theme::CHROME))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .child(bottom);
+        let page = div().size_full().flex().flex_col();
+        Some(page.child(head).child(list).child(bottom))
     }
 
     /// The box that says whether a file goes into the commit being written.
@@ -1004,7 +1068,7 @@ impl MapView {
 
     pub(super) fn commit_sheet(
         &self,
-        node: &Node,
+        branch: &str,
         tree: &Tree,
         new: &NewCommit,
         cx: &mut Context<Self>,
@@ -1048,7 +1112,7 @@ impl MapView {
             .gap_2()
             .children(choices)
             .child(Textarea::new(&new.message))
-            .child(muted(format!("{what} into a commit on {}.", node.name)))
+            .child(muted(format!("{what} into a commit on {branch}.")))
             .children(warning.map(|text| div().text_color(rgb(theme::REMOVED)).child(text)))
             .child(self.act_button("Commit", ready, Self::commit_files, cx))
     }

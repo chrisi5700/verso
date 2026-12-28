@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use verso_core::{LineRange, RepoPath};
 use verso_git::{
     Body, ChangeKind, Commit, Comparison, Content, Endpoint, FileChange, FileVersion, LineOrigin,
-    Oid, Repository, Result, Status,
+    NoGit, Oid, Repository, Result, Status,
 };
 use verso_review::Block;
 
@@ -65,6 +65,14 @@ pub struct Whole {
     pub base: String,
 }
 
+/// Every file that can be opened, with or without Git.
+pub fn all_files(repository: &Repository) -> Result<Vec<RepoPath>> {
+    match repository.status_if_any()? {
+        Ok(_) => repository.files(),
+        Err(_) => Ok(repository.files_on_disk(Snapshot::MOST_FILES).0),
+    }
+}
+
 /// The commits around one, following the first parent of each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Neighbours {
@@ -96,6 +104,11 @@ pub struct Snapshot {
     pub changed_tree: Folder,
     /// Every file in the repository.
     pub full_tree: Arc<Folder>,
+    /// Why there is no repository, if so. Everything about commits and changes
+    /// is empty then.
+    pub no_git: Option<NoGit>,
+    /// Whether there were too many files to list.
+    pub more_files: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,11 +148,16 @@ pub struct LineCount {
 
 impl Snapshot {
     pub const MOST_NEW: usize = 100;
+    /// How many files are listed without Git. Someone may open their home folder.
+    pub const MOST_FILES: usize = 100_000;
 
     /// Reads the repository. Without a preference, compares with the last
     /// commit.
     pub fn read(repository: &Repository, preferred: Option<Base>, looked: &Looked) -> Result<Self> {
-        let status = repository.status()?;
+        let status = match repository.status_if_any()? {
+            Ok(status) => status,
+            Err(why) => return Ok(Self::without_git(repository, why)),
+        };
         let head = repository.head()?;
         let fork = status.head.as_ref().and_then(|head| {
             MAIN_BRANCHES.into_iter().find_map(|name| {
@@ -206,7 +224,29 @@ impl Snapshot {
             files,
             changed_tree,
             full_tree: Arc::new(full_tree),
+            no_git: None,
+            more_files: false,
         })
+    }
+
+    fn without_git(folder: &Repository, why: NoGit) -> Self {
+        let (all, more_files) = folder.files_on_disk(Self::MOST_FILES);
+        let (changed_tree, full_tree) = trees(&[], all);
+        Self {
+            head: Oid::empty_tree(),
+            branch: None,
+            main: None,
+            base: Base::LastCommit,
+            start: Oid::empty_tree(),
+            fork: None,
+            looked: None,
+            new_commits: 0,
+            files: Vec::new(),
+            changed_tree,
+            full_tree: Arc::new(full_tree),
+            no_git: Some(why),
+            more_files,
+        }
     }
 
     /// The current state of a file, whether or not it has changed.

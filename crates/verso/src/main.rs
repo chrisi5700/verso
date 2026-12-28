@@ -16,7 +16,7 @@ fn main() -> ExitCode {
     let path = std::env::args_os()
         .nth(1)
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    match Repository::discover(&path) {
+    match Repository::open(&path) {
         Ok(repository) => {
             verso::run(repository);
             ExitCode::SUCCESS
