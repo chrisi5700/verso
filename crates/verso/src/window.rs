@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use verso_agent::{Agent, Call};
 use verso_core::RepoPath;
-use verso_git::Repository;
+use verso_git::{NoGit, Repository};
 use verso_run::Choice;
 
 /// How often the repository is checked for changes made elsewhere.
@@ -214,7 +214,7 @@ pub struct VersoWindow {
     pub(crate) layout: Layout,
     focus: FocusHandle,
     watching: Task<()>,
-    map: Option<Entity<MapView>>,
+    pub(crate) map: Option<Entity<MapView>>,
     /// Whether the map of branches is shown instead of files and chats.
     pub(crate) map_open: bool,
     /// Whether this is the worktree on screen, which decides the menus.
@@ -472,6 +472,8 @@ impl VersoWindow {
                 if let Some((mut watch, events)) = watching.take() {
                     let files = this.update(cx, |this, _| {
                         let snapshot = this.snapshot.as_ref();
+                        // Watching very many folders could take what other programs need.
+                        let snapshot = snapshot.filter(|snapshot| !snapshot.more_files);
                         snapshot.map(|snapshot| snapshot.full_tree.clone())
                     });
                     let follow = async move {
@@ -707,9 +709,11 @@ impl VersoWindow {
             Command::Forward => !self.places_ahead.is_empty(),
             Command::SearchFiles | Command::GoToSymbol => self.snapshot.is_some(),
             Command::MarkReviewed => self.reads_code() && self.code().has_changes(),
-            Command::GoToFile | Command::CompareWithLastCommit => self.snapshot.is_some(),
+            Command::GoToFile => self.snapshot.is_some(),
+            Command::CompareWithLastCommit => self.snapshot.is_some() && self.no_git().is_none(),
             Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
             Command::ShowNew => self.can_show_new(),
+            Command::MakeRepository => self.no_git() == Some(&NoGit::Missing),
             Command::ShowFrom => {
                 let shown = self.commit.changes.as_ref();
                 shown.is_some_and(|c| c.neighbours.last || c.neighbours.later.is_some())
@@ -828,6 +832,7 @@ impl VersoWindow {
                 | Command::OpenSettingsFile
                 | Command::ShowBranches
                 | Command::Commit
+                | Command::MakeRepository
                 | Command::NewBranch
                 | Command::Fetch
                 | Command::Pull
@@ -850,6 +855,9 @@ impl VersoWindow {
             Command::OpenFolder => self.choose_folder(window, cx),
             Command::Quit => cx.emit(WindowEvent::Quit),
             Command::ShowBranches => self.show_map(window, cx),
+            Command::MakeRepository => self.make_repository(window, cx),
+            // The map says what is missing.
+            Command::ShowCommit if self.no_git().is_some() => self.show_map(window, cx),
             Command::Commit
             | Command::NewBranch
             | Command::Fetch
@@ -1318,7 +1326,7 @@ impl VersoWindow {
         cx.spawn_in(window, async move |this, cx| {
             let repository = match chosen.await {
                 Ok(Ok(Some(paths))) => {
-                    let discover = move || Some(Repository::discover(paths.first()?));
+                    let discover = move || Some(Repository::open(paths.first()?));
                     let found = cx.background_executor().spawn(async move { discover() });
                     match found.await {
                         Some(found) => found.map_err(|error| error.to_string()),
@@ -1607,15 +1615,14 @@ impl VersoWindow {
         let button = |icon, command, cx: &mut Context<Self>| {
             command_icon(icon, command, self.is_on(command), cx)
         };
-        let views = self.panel.shows_changes().then(|| {
+        let views = (self.panel.shows_changes() && self.no_git().is_none()).then(|| {
             segments()
                 .child(button("list", Command::ChangesAsList, cx))
                 .child(button("list-tree", Command::ChangesAsTree, cx))
                 .child(button("shapes", Command::ChangesByPurpose, cx))
         });
-        let commit = self
-            .panel
-            .shows_changes()
+        let has_changes = self.panel.shows_changes() && self.no_git().is_none();
+        let commit = has_changes
             .then(|| button("git-commit-horizontal", Command::Commit, cx).rounded(px(4.)));
         div()
             .h(ui(34.))
@@ -1628,12 +1635,13 @@ impl VersoWindow {
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(
                 div().flex_1().children(
-                    (!matches!(self.panel, Files::Search | Files::Breakpoints))
-                        // There is a button more beside the changes.
-                        .then(|| match self.panel.shows_changes() {
-                            true => muted(self.files().len().to_string()),
-                            false => muted(format!("{} changed", self.files().len())),
-                        }),
+                    (!matches!(self.panel, Files::Search | Files::Breakpoints)
+                        && self.no_git().is_none())
+                    // There is a button more beside the changes.
+                    .then(|| match self.panel.shows_changes() {
+                        true => muted(self.files().len().to_string()),
+                        false => muted(format!("{} changed", self.files().len())),
+                    }),
                 ),
             )
             .children((self.panel == Files::Breakpoints).then(|| {
@@ -1647,11 +1655,14 @@ impl VersoWindow {
 
     fn changes_panel(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let list = self.panel == Files::List;
-        let purposes = (self.panel == Files::Purpose).then(|| self.purpose_panel(cx));
+        let no_git = self.no_git().filter(|_| self.panel.shows_changes());
+        let offer = no_git.map(|why| self.offer_repository(why, cx));
+        let purposes =
+            (self.panel == Files::Purpose && no_git.is_none()).then(|| self.purpose_panel(cx));
         let breakpoints = self.panel == Files::Breakpoints;
         let list_of_breakpoints = breakpoints.then(|| self.breakpoint_list(cx));
         let search = self.panel == Files::Search;
-        let files = !search && !breakpoints && self.panel != Files::Purpose;
+        let files = !search && !breakpoints && self.panel != Files::Purpose && no_git.is_none();
         let results = search.then(|| self.search_results(cx)).flatten();
         let rows = if list {
             self.files().len()
@@ -1673,7 +1684,8 @@ impl VersoWindow {
             .border_r_1()
             .border_color(rgb(theme::BORDER))
             .child(self.panel_header(cx))
-            .children(self.panel.shows_changes().then(|| self.commit_bar(cx)))
+            .children((self.panel.shows_changes() && no_git.is_none()).then(|| self.commit_bar(cx)))
+            .children(offer)
             .children(results)
             .children(purposes)
             .children(list_of_breakpoints)
@@ -1814,6 +1826,9 @@ impl VersoWindow {
         if let Some(problem) = &self.problem {
             return focused_notice(problem.clone(), &self.code_focus).into_any_element();
         }
+        if let (Some(why), Tab::Status) = (self.no_git(), self.tab) {
+            return self.offer_repository(why, cx).into_any_element();
+        }
         match (&self.snapshot, self.tab) {
             (Some(_), Tab::Code) if self.commit.changes.is_some() && self.tabs.is_empty() => {
                 let text = match self.changes().is_empty() {
@@ -1826,7 +1841,9 @@ impl VersoWindow {
                 focused_notice("Reading the repository", &self.code_focus).into_any_element()
             }
             (Some(snapshot), tab)
-                if snapshot.files.is_empty() && (tab == Tab::Status || self.tabs.is_empty()) =>
+                if snapshot.no_git.is_none()
+                    && snapshot.files.is_empty()
+                    && (tab == Tab::Status || self.tabs.is_empty()) =>
             {
                 focused_notice("Nothing has changed", &self.code_focus).into_any_element()
             }
@@ -1888,6 +1905,12 @@ impl VersoWindow {
             .text_color(rgb(theme::MUTED))
             .gap_3()
             .children(self.snapshot.as_ref().map(|snapshot| {
+                if snapshot.no_git.is_some() {
+                    return match snapshot.more_files {
+                        true => format!("No Git, only {} files listed", Snapshot::MOST_FILES),
+                        false => "No Git".to_owned(),
+                    };
+                }
                 let branch = snapshot.branch.clone().unwrap_or("Detached HEAD".into());
                 if let Some(shown) = &self.commit.changes {
                     return match &shown.branch {
@@ -2310,8 +2333,12 @@ pub(crate) fn icon_segment(id: &'static str, icon: &'static str, on: bool) -> St
 }
 
 /// A frame around buttons of which one is on.
-pub(crate) fn segments() -> gpui::Div {
+/// A frame around segments. Those are known by their labels, and of two things
+/// known by the same name only one can be clicked. So each frame has a name too.
+#[track_caller]
+pub(crate) fn segments() -> Stateful<gpui::Div> {
     div()
+        .id(ElementId::CodeLocation(*std::panic::Location::caller()))
         .flex()
         .flex_none()
         .rounded(px(4.))

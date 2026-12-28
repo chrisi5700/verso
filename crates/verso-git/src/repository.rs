@@ -49,10 +49,21 @@ impl Comparison {
     }
 }
 
-/// A working tree and the repository it belongs to.
+/// A working tree and the repository it belongs to, or a folder without one.
 #[derive(Clone, Debug)]
 pub struct Repository {
     root: PathBuf,
+    /// Whether Git knew the folder when it was opened.
+    known: bool,
+}
+
+/// Why Git cannot be used in a folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoGit {
+    /// There is no repository, so one can be made.
+    Missing,
+    /// Something is in the way, as described.
+    Refused(String),
 }
 
 impl Repository {
@@ -62,9 +73,94 @@ impl Repository {
         root.pop_if(|byte| *byte == b'\n');
         let root = RepoPath::new(root);
         match root.to_path() {
-            Some(root) => Ok(Self { root }),
+            Some(root) => Ok(Self { root, known: true }),
             None => Err(Error::InvalidPath(root)),
         }
+    }
+
+    /// Finds the working tree containing `path`, or else takes the folder as
+    /// it is. Fails only if there is no such folder.
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::discover(path).or_else(|error| {
+            if !path.is_dir() {
+                return Err(error);
+            }
+            let root = as_git_writes(path).map_err(Error::Spawn)?;
+            Ok(Self { root, known: false })
+        })
+    }
+
+    /// Why Git cannot be used here, if so. A folder without a repository may
+    /// get one at any time.
+    pub fn no_git(&self) -> Option<NoGit> {
+        match Self::discover(&self.root) {
+            Ok(found) if self.known || same_folder(&found.root, &self.root) => None,
+            Ok(found) => Some(NoGit::Refused(format!(
+                "This folder is part of the repository in {}. Open that one to use Git.",
+                found.root.display()
+            ))),
+            Err(Error::Git { message, .. })
+                if message.contains("not a git repository")
+                    && !self.root.ancestors().any(|dir| dir.join(".git").exists()) =>
+            {
+                Some(NoGit::Missing)
+            }
+            Err(Error::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some(NoGit::Refused("Git is not installed".into()))
+            }
+            Err(error) => Some(NoGit::Refused(error.to_string())),
+        }
+    }
+
+    /// Like [`Self::status`], or why there is none.
+    pub fn status_if_any(&self) -> Result<Result<Status, NoGit>> {
+        // Git would answer for a repository around the folder as well.
+        if !self.known
+            && let Some(why) = self.no_git()
+        {
+            return Ok(Err(why));
+        }
+        self.status().map(Ok).or_else(|error| match self.no_git() {
+            Some(NoGit::Missing) => Ok(Err(NoGit::Missing)),
+            _ => Err(error),
+        })
+    }
+
+    /// The files in the folder without asking Git, except those that ignore
+    /// files leave out. Also says whether there are more than `most`, in which
+    /// case those near the top are included.
+    pub fn files_on_disk(&self, most: usize) -> (Vec<RepoPath>, bool) {
+        /// How deep to look for files that should not be missing.
+        const TOP: usize = 2;
+        let walk = |depth| {
+            let mut walk = ignore::WalkBuilder::new(&self.root);
+            walk.hidden(false)
+                .ignore(false)
+                .parents(false)
+                .require_git(false)
+                .max_depth(depth)
+                .filter_entry(|entry| entry.file_name() != ".git");
+            let files = walk.build().filter_map(|entry| {
+                // What cannot be read is left out.
+                let entry = entry.ok()?;
+                if entry.file_type()?.is_dir() {
+                    return None;
+                }
+                let inside = entry.path().strip_prefix(&self.root).ok()?;
+                let parts = inside.components();
+                let parts = parts.map(|part| part.as_os_str().as_encoded_bytes());
+                Some(RepoPath::new(parts.collect::<Vec<_>>().join(&b'/')))
+            });
+            files.take(most + 1).collect::<Vec<_>>()
+        };
+        let mut files = walk(None);
+        let more = files.len() > most;
+        if more {
+            files.extend(walk(Some(TOP)));
+        }
+        files.sort_unstable();
+        files.dedup();
+        (files, more)
     }
 
     pub fn root(&self) -> &Path {
@@ -242,6 +338,28 @@ impl Repository {
     fn rev_parse(&self, args: &[&str]) -> Result<Oid> {
         parse_oid(Query::RevParse, &run(&self.root, Query::RevParse, args)?)
     }
+}
+
+/// A folder as Git would name it, so that what is kept about it is found again
+/// once it has a repository.
+fn as_git_writes(folder: &Path) -> std::io::Result<PathBuf> {
+    if cfg!(windows) {
+        // The canonical form there is one that many programs do not accept.
+        let folder = std::path::absolute(folder)?;
+        let text = folder.to_string_lossy().replace('\\', "/");
+        // Without the last slash, unless it is a whole drive.
+        let short = text.trim_end_matches('/');
+        return Ok(match short.ends_with(':') {
+            true => format!("{short}/"),
+            false => short.to_owned(),
+        }
+        .into());
+    }
+    folder.canonicalize()
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn native_path(path: &RepoPath) -> Result<PathBuf> {

@@ -3,6 +3,7 @@
 use crate::agent::{AgentPane, framed};
 use crate::by_purpose::{Problem, problem};
 use crate::command::{Command, Run};
+use crate::project::all_files;
 use crate::theme::{self, rgb, ui};
 use crate::window::{muted, segment};
 use crate::{markdown, model_settings, settings};
@@ -180,7 +181,7 @@ fn read_files(names: &[String], root: &Path, temporary: &Path) -> String {
         }
         let allowed = if path.starts_with(&root) {
             let known = known.get_or_insert_with(|| {
-                let files = Repository::discover(&root).and_then(|project| project.files());
+                let files = Repository::open(&root).and_then(|project| all_files(&project));
                 let files = files.unwrap_or_default().into_iter();
                 files
                     .filter_map(|file| Some(root.join(file.to_path()?)))

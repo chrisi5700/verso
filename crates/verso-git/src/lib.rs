@@ -15,7 +15,7 @@ pub use branches::{Branch, Commit, Worktree};
 pub use diff::{
     Body, ChangeKind, ChangeSet, Content, DiffLine, FileChange, FileVersion, Hunk, LineOrigin,
 };
-pub use repository::{Comparison, Endpoint, Repository};
+pub use repository::{Comparison, Endpoint, NoGit, Repository};
 pub use status::{Status, StatusEntry};
 
 use std::fmt;
@@ -35,6 +35,11 @@ impl Oid {
     /// Git writes an all-zero name when an object is absent or not yet hashed.
     pub(crate) fn is_zero(&self) -> bool {
         self.0.bytes().all(|b| b == b'0')
+    }
+
+    /// The tree without files, which stands for the state before a first commit.
+    pub fn empty_tree() -> Self {
+        Self("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into())
     }
 
     pub fn as_str(&self) -> &str {

@@ -5,7 +5,7 @@ use std::process::Command;
 use tempfile::TempDir;
 use verso_core::{LineIndex, RepoPath};
 use verso_git::{
-    Body, ChangeKind, ChangeSet, Comparison, Endpoint, Error, FileChange, Hunk, LineOrigin,
+    Body, ChangeKind, ChangeSet, Comparison, Endpoint, Error, FileChange, Hunk, LineOrigin, NoGit,
     Repository,
 };
 
@@ -528,4 +528,54 @@ fn reads_what_one_commit_changed() {
     };
     assert_eq!(text(last), (ChangeKind::Modified, b"b\n".to_vec()));
     assert_eq!(text(first), (ChangeKind::Added, b"a\n".to_vec()));
+}
+
+#[test]
+fn a_folder_without_a_repository_can_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src/deep/er")).unwrap();
+    std::fs::create_dir(root.join("build")).unwrap();
+    for (file, text) in [
+        (".gitignore", "build\n"),
+        ("a.txt", "a"),
+        ("build/out", ""),
+        ("src/deep/er/b.txt", "b"),
+    ] {
+        std::fs::write(root.join(file), text).unwrap();
+    }
+    assert!(Repository::discover(&root).is_err());
+    let folder = Repository::open(&root).unwrap();
+    assert_eq!(folder.root(), root);
+    assert_eq!(folder.no_git(), Some(NoGit::Missing));
+    assert_eq!(folder.status_if_any().unwrap(), Err(NoGit::Missing));
+    let paths = |paths: &[&str]| paths.iter().map(|&path| path.into()).collect::<Vec<_>>();
+    let all = paths(&[".gitignore", "a.txt", "src/deep/er/b.txt"]);
+    assert_eq!(folder.files_on_disk(3), (all, false));
+    // Those near the top are there even if there are too many.
+    let (some, more) = folder.files_on_disk(1);
+    assert!(more && some.contains(&"a.txt".into()), "{some:?}");
+    assert!(Repository::open(&root.join("a.txt")).is_err());
+    assert!(Repository::open(&root.join("none")).is_err());
+
+    // One that is made later is noticed.
+    let git = |folder: &Path| {
+        let output = Command::new("git").arg("init").arg(folder).output();
+        assert!(output.unwrap().status.success());
+    };
+    let inner = Repository::open(&root.join("src")).unwrap();
+    git(&root);
+    assert_eq!(folder.no_git(), None);
+    assert_eq!(folder.status_if_any().unwrap().unwrap().untracked.len(), 3);
+    // One around the folder has other paths.
+    assert!(matches!(
+        inner.status_if_any().unwrap(),
+        Err(NoGit::Refused(_))
+    ));
+
+    // What is broken must not be offered to be made again.
+    let broken = root.join("build");
+    std::fs::write(broken.join(".git"), "gitdir: nowhere").unwrap();
+    let broken = Repository::open(&broken).unwrap();
+    assert!(matches!(broken.no_git(), Some(NoGit::Refused(_))));
 }

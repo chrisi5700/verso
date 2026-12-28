@@ -7,6 +7,7 @@ pub(crate) use calls::agent_called;
 
 use crate::agent::News;
 use crate::builds;
+use crate::command::Command;
 use crate::map::{MapEvent, MapView};
 use crate::project::Base;
 use crate::settings;
@@ -182,6 +183,11 @@ impl Workspaces {
                 // Every worktree has all commits.
                 this.current().clone().update(cx, |view, cx| {
                     view.show_commit(commit.clone(), file.clone(), window, cx);
+                });
+            }
+            MapEvent::MakeRepository => {
+                this.current().clone().update(cx, |view, cx| {
+                    view.run(Command::MakeRepository, window, cx);
                 });
             }
             MapEvent::Changed(path) => {
@@ -608,6 +614,38 @@ mod tests {
             settle(cx);
             assert_eq!(shown(cx).0.as_deref(), left);
         }
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_worktree_stays_on_the_map(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let second = this.read_with(cx, |this, _| this.open[0].root.with_file_name("second"));
+        let tile = cx.debug_bounds("tree-second").unwrap().center();
+        cx.simulate_click(tile, gpui::Modifiers::default());
+        settle(cx);
+        let state = |cx: &mut VisualTestContext| {
+            this.read_with(cx, |this, cx| {
+                let selected = this.map.read(cx).selected().map(str::to_owned);
+                let map = this.current().read(cx).map_open;
+                (selected, map, this.open[this.current].root == second)
+            })
+        };
+        assert_eq!(state(cx), (Some("feat/one".into()), true, false));
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: tile,
+            click_count: 2,
+            ..Default::default()
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: tile,
+            click_count: 2,
+            ..Default::default()
+        });
+        settle(cx);
+        settle(cx);
+        let (_, map, there) = state(cx);
+        assert!(!map && there);
     }
 
     #[gpui::test]
@@ -1047,7 +1085,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let details = r#"{"body":"Text","mergeStateStatus":"CLEAN","comments":[],"reviews":[],
             "reviewRequests":[],"statusCheckRollup":[]}"#;
-        let rules = r#"{"mergeCommitAllowed":false,"squashMergeAllowed":true,
+        let rules = r#"{"mergeCommitAllowed":true,"squashMergeAllowed":true,
             "rebaseMergeAllowed":false,"deleteBranchOnMerge":false,"viewerPermission":"ADMIN",
             "viewerDefaultMergeMethod":"SQUASH"}"#;
         for (name, text) in [
@@ -1137,10 +1175,11 @@ mod tests {
         write("open", &both);
         map.update(cx, |map, cx| map.ask_hub(true, cx));
         wait(cx);
-        map.update(cx, |map, cx| {
-            map.start_merge("docs", cx);
-            map.merge(cx);
-        });
+        map.update(cx, |map, cx| map.start_merge("docs", cx));
+        settle(cx);
+        // One of the choices above the button has the same name.
+        let button = cx.debug_bounds("act").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::default());
         // GitHub squashes, and Git learns about it from the remote.
         wait(cx);
         let asked = asked();

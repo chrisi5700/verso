@@ -181,6 +181,9 @@ OpenRouter. Everything must also work without a model.
 
 ## 8. Branches, worktrees and pull requests (US16)
 
+- [x] Folders without a repository can be opened, and get one with a button.
+- [ ] Say what was wrong if Verso is started with a path that does not exist. On
+      Windows nothing is shown at all.
 - [x] A map of the branches, with the worktrees as tiles below it.
 - [x] Conflicts with the branch below, predicted without touching anything.
 - [x] Go to another worktree, with its own files, edits and chats.

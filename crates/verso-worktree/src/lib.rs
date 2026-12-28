@@ -18,7 +18,7 @@ use check::{Change, check_branch, check_clean, check_idle, check_others, check_t
 use std::ffi::OsStr;
 use std::path::Path;
 use verso_core::git_command;
-use verso_git::Repository;
+use verso_git::{NoGit, Repository};
 
 /// What to check out.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +62,18 @@ fn finish(output: std::io::Result<std::process::Output>) -> Done {
         true => format!("Git failed with {}", output.status),
         false => message.to_owned(),
     })
+}
+
+/// Makes a repository of a folder that is not in one. Its files are left as they
+/// are and none are committed.
+pub fn init(folder: &Path) -> Done {
+    match Repository::open(folder).map(|folder| folder.no_git()) {
+        // Someone else was faster.
+        Ok(None) => Ok(()),
+        Ok(Some(NoGit::Missing)) => run(folder, ["init"]),
+        Ok(Some(NoGit::Refused(why))) => Err(why),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Shows something else in a worktree without uncommitted files.

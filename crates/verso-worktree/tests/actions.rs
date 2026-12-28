@@ -353,3 +353,18 @@ fn nothing_happens_to_another_branch_or_an_unfinished_merge() {
     }
     git(&root, &["rev-parse", "MERGE_HEAD"]);
 }
+
+#[test]
+fn a_repository_is_made_only_where_there_is_none() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("new");
+    std::fs::create_dir_all(folder.join("inner")).unwrap();
+    save(&folder, "a.txt", "a\n");
+    init(&folder).unwrap();
+    assert_eq!(git(&folder, &["status", "--short"]), "?? a.txt");
+    // Harmless the second time.
+    init(&folder).unwrap();
+    init(&folder.join("inner")).unwrap();
+    assert!(!folder.join("inner/.git").exists());
+    assert!(init(&folder.join("none")).is_err());
+}
