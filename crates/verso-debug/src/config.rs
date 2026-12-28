@@ -240,15 +240,15 @@ impl Debugger {
         if let Some(command) = command {
             blanks.insert("command".into(), command.display().to_string().into());
         }
-        let check = fill_words(&self.check, &blanks);
-        let Some((program, args)) = check.split_first() else {
+        let words = fill_words(&self.check, &blanks);
+        let Some((program, args)) = words.split_first() else {
             return Ok(());
         };
         let mut check = background_command(program);
         check.args(args).current_dir(folder).stdin(Stdio::null());
         match check.output() {
             Ok(output) if output.status.success() => Ok(()),
-            _ => Err(self.missing(&format!("`{}` does not work", self.check.join(" ")))),
+            _ => Err(self.missing(&format!("`{}` does not work", words.join(" ")))),
         }
     }
 
@@ -368,6 +368,16 @@ mod tests {
         let missing = all.choose("rust", Some("Mine"), project).unwrap_err();
         assert_eq!(missing, "Mine: no-such-debugger was not found. Ask me.");
         assert!(all.choose("cobol", None, project).is_err());
+        // The command is told as it was run.
+        let broken = "[[debugger]]\nname = \"Broken\"\ncommand = \"git\"\nlanguages = [\"x\"]\n\
+                      check = [\"${command}\", \"no-such-action\"]";
+        let broken = Debuggers::parse(broken).unwrap();
+        let problem = broken.choose("x", None, project).unwrap_err();
+        assert!(
+            problem.contains("no-such-action` does not work"),
+            "{problem}"
+        );
+        assert!(!problem.contains("${"), "{problem}");
         assert!(Debuggers::parse("[[debugger]]\nname = 3").is_err());
     }
 
