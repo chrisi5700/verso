@@ -2323,8 +2323,12 @@ pub(crate) fn icon_segment(id: &'static str, icon: &'static str, on: bool) -> St
 }
 
 /// A frame around buttons of which one is on.
-pub(crate) fn segments() -> gpui::Div {
+/// A frame around segments. Those are known by their labels, and of two things
+/// known by the same name only one can be clicked. So each frame has a name too.
+#[track_caller]
+pub(crate) fn segments() -> Stateful<gpui::Div> {
     div()
+        .id(ElementId::CodeLocation(*std::panic::Location::caller()))
         .flex()
         .flex_none()
         .rounded(px(4.))

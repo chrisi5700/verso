@@ -1053,7 +1053,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let details = r#"{"body":"Text","mergeStateStatus":"CLEAN","comments":[],"reviews":[],
             "reviewRequests":[],"statusCheckRollup":[]}"#;
-        let rules = r#"{"mergeCommitAllowed":false,"squashMergeAllowed":true,
+        let rules = r#"{"mergeCommitAllowed":true,"squashMergeAllowed":true,
             "rebaseMergeAllowed":false,"deleteBranchOnMerge":false,"viewerPermission":"ADMIN",
             "viewerDefaultMergeMethod":"SQUASH"}"#;
         for (name, text) in [
@@ -1143,10 +1143,11 @@ mod tests {
         write("open", &both);
         map.update(cx, |map, cx| map.ask_hub(true, cx));
         wait(cx);
-        map.update(cx, |map, cx| {
-            map.start_merge("docs", cx);
-            map.merge(cx);
-        });
+        map.update(cx, |map, cx| map.start_merge("docs", cx));
+        settle(cx);
+        // One of the choices above the button has the same name.
+        let button = cx.debug_bounds("act").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::default());
         // GitHub squashes, and Git learns about it from the remote.
         wait(cx);
         let asked = asked();

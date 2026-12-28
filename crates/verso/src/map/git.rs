@@ -1001,6 +1001,7 @@ impl MapView {
         cx: &mut Context<Self>,
     ) -> Div {
         let button = button(label, label, true)
+            .debug_selector(|| "act".into())
             .when(!ready, |button| button.opacity(0.5))
             .on_click(cx.listener(move |this, _, _, cx| act(this, cx)));
         div().flex().gap_2().child(button).child(self.cancel(cx))
