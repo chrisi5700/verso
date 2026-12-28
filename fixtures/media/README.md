@@ -10,5 +10,5 @@ repository, so there are no rights of others to mind.
 | `pdf` | Some pages with formulas, drawings, links and a picture, and a page that is turned. |
 | `models` | STEP, IGES, glTF, OBJ, and STL as binary and as text. The flange has sharp edges and round sides, as parts from CAD programs do. |
 
-`pictures/landscape.jpg`, `pictures/logo.svg`, `models/flange.stl` and
+`pictures/landscape.jpg`, `pictures/logo.svg`, `pdf/paper.pdf`, `models/flange.stl` and
 `models/flange-changed.step` were changed in commits of their own, to have something to compare.
