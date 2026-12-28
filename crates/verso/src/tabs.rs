@@ -1,15 +1,17 @@
 //! The open files: opening, saving and closing them.
 
 use crate::code::CodePane;
-use crate::document::Document;
+use crate::document::{BINARY, Document};
+use crate::media::{Media, MediaView, is_media};
 use crate::project::ChangedFile;
 use crate::settings;
 use crate::window::{Tab, VersoWindow, warn};
-use gpui::{App, Context, PromptLevel, Task, Window};
+use gpui::{App, AppContext, Context, FocusHandle, PromptLevel, Task, Window};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use verso_core::RepoPath;
+use verso_git::Repository;
 
 /// How long opening a file may take before the reader is told.
 const PATIENCE: Duration = Duration::from_millis(200);
@@ -28,7 +30,50 @@ pub(crate) struct FileTab {
     destination: Option<Range<usize>>,
 }
 
+enum Loaded {
+    Text(Box<Document>),
+    Media(Media),
+}
+
+impl Loaded {
+    /// Fails with a message for the reader.
+    fn read(repository: &Repository, file: &ChangedFile) -> Result<Self, String> {
+        let media = || Media::load(repository, file).map(Self::Media);
+        if file.binary || is_media(&file.path.to_string()) {
+            return media();
+        }
+        match Document::load(repository, file) {
+            Err(problem) if problem == BINARY => media(),
+            loaded => loaded.map(|document| Self::Text(document.into())),
+        }
+    }
+}
+
 impl FileTab {
+    /// Returns whether the lines have to be prepared again.
+    fn show(
+        &mut self,
+        loaded: Result<Loaded, String>,
+        focus: &FocusHandle,
+        cx: &mut Context<VersoWindow>,
+    ) -> bool {
+        match loaded {
+            Ok(Loaded::Text(document)) => self.code.load(Ok(*document)),
+            Err(problem) => self.code.load(Err(problem)),
+            // Never at the cost of what the reader wrote.
+            Ok(Loaded::Media(_)) if self.code.is_unsaved() => self.code.load(Err(BINARY.into())),
+            Ok(Loaded::Media(media)) => {
+                if let Some(view) = self.code.media() {
+                    view.update(cx, |view, cx| view.set(media, cx));
+                } else {
+                    let view = MediaView::new(Some(media), focus.clone());
+                    self.code.show_media(cx.new(|_| view));
+                }
+                false
+            }
+        }
+    }
+
     pub fn go_to(&mut self, bytes: Range<usize>) {
         if self.code.document().is_some() {
             self.code.go_to(bytes);
@@ -94,12 +139,12 @@ impl VersoWindow {
         let load = cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_executor()
-                .spawn(async move { Document::load(&repository, &file) })
+                .spawn(async move { Loaded::read(&repository, &file) })
                 .await;
             // Fails only if the window has closed.
             let _ = this.update(cx, |this, cx| {
                 if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == id) {
-                    let stale = tab.code.load(loaded);
+                    let stale = tab.show(loaded, &this.code_focus, cx);
                     if let Some(bytes) = tab.destination.take() {
                         tab.code.go_to(bytes);
                     }

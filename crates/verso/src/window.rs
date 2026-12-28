@@ -2168,6 +2168,11 @@ pub(crate) fn file_icon(name: &str) -> gpui::Svg {
         "md" | "txt" | "rst" => ("file-text", theme::TYPE),
         "sh" | "bash" | "bat" | "ps1" | "zsh" | "fish" => ("file-terminal", theme::ADDED),
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" => ("file-image", theme::ADDED),
+        "bmp" | "tif" | "tiff" | "tga" | "qoi" | "hdr" | "exr" => ("file-image", theme::ADDED),
+        "pdf" => ("file-text", theme::REMOVED),
+        "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" => ("file-headphone", theme::KEYWORD),
+        "mp4" | "webm" | "mov" | "mkv" => ("file-video-camera", theme::KEYWORD),
+        "stl" | "obj" | "glb" | "gltf" | "ply" | "3mf" => ("file-box", theme::LITERAL),
         "lock" => ("file-lock", theme::LINE_NUMBER),
         _ if name.starts_with('.') => ("file-cog", theme::LINE_NUMBER),
         _ => ("file", theme::LINE_NUMBER),
@@ -2604,6 +2609,8 @@ mod tests {
     fn commands_work_where_no_text_is_shown(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("sound.wav"), b"RIFF\0\0\0\0WAVE").unwrap();
+        let picture = image::RgbaImage::new(4, 4);
+        picture.save(directory.path().join("dot.png")).unwrap();
         let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
         view.update(cx, |view, cx| {
             view.open_path(&RepoPath::new("sound.wav"), cx)
@@ -2626,6 +2633,9 @@ mod tests {
                 settle(cx);
             }
         };
+        popup_opens(cx);
+        view.update(cx, |view, cx| view.open_path(&RepoPath::new("dot.png"), cx));
+        settle(cx);
         popup_opens(cx);
         while view.read_with(cx, |view, _| !view.tabs.is_empty()) {
             cx.dispatch_action(Run(Command::CloseTab));

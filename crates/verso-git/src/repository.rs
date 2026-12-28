@@ -298,6 +298,41 @@ impl Repository {
         }
     }
 
+    /// How many bytes [`Self::read`] would return, without reading them.
+    pub fn size(&self, version: &FileVersion) -> Result<u64> {
+        if version.mode == SUBMODULE {
+            return Err(Error::Submodule(version.path.clone()));
+        }
+        match &version.content {
+            Content::Blob(oid) => {
+                let output = run(&self.root, Query::CatFile, ["-s", oid.as_str()])?;
+                let size = str::from_utf8(&output).ok();
+                let size = size.and_then(|size| size.trim().parse().ok());
+                size.ok_or_else(|| Error::Parse {
+                    command: Query::CatFile.name(),
+                    detail: "expected a size".into(),
+                })
+            }
+            Content::WorkTree { .. } => {
+                let path = self.root.join(native_path(&version.path)?);
+                let data = path.symlink_metadata().and_then(|data| {
+                    match data.is_symlink() && version.mode != SYMLINK {
+                        true => path.metadata(),
+                        false => Ok(data),
+                    }
+                });
+                let data = data.map_err(|source| match source.kind() {
+                    std::io::ErrorKind::NotFound => Error::Stale(version.path.clone()),
+                    _ => Error::Read {
+                        path: version.path.clone(),
+                        source,
+                    },
+                })?;
+                Ok(data.len())
+            }
+        }
+    }
+
     fn read_work_tree(&self, version: &FileVersion) -> Result<Vec<u8>> {
         let path = self.root.join(native_path(&version.path)?);
         // Git on Windows often checks symbolic links out as plain text files,
