@@ -533,7 +533,7 @@ fn reads_what_one_commit_changed() {
 #[test]
 fn a_folder_without_a_repository_can_be_read() {
     let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
+    let root = dunce::canonicalize(directory.path()).unwrap();
     std::fs::create_dir_all(root.join("src/deep/er")).unwrap();
     std::fs::create_dir(root.join("build")).unwrap();
     for (file, text) in [
