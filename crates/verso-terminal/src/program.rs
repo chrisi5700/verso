@@ -239,11 +239,24 @@ fn read(mut output: Box<dyn Read + Send>, news: SyncSender<News>) {
     let _ = news.send(News::Closed);
 }
 
-pub fn run(
-    terminal: &Terminal,
-    command: &Command,
-    heard: &mut dyn FnMut(Vec<String>),
-) -> Result<bool, String> {
+/// A program that has started in a terminal. Its output waits for
+/// [`Self::show`].
+pub struct Started {
+    /// Its number, if that is known.
+    pub id: Option<u32>,
+    terminal: Terminal,
+    told: Receiver<News>,
+}
+
+impl Started {
+    /// Shows its output until it ends. Returns whether it succeeded.
+    pub fn show(self, heard: &mut dyn FnMut(Vec<String>)) -> bool {
+        show(&self.terminal, &self.told, self.id, heard)
+    }
+}
+
+/// `None` if the terminal was stopped already.
+pub fn start(terminal: &Terminal, command: &Command) -> Result<Option<Started>, String> {
     let name = command.get_program().to_string_lossy();
     let failed = |problem: &str| {
         // The library lists every folder it looked in.
@@ -264,7 +277,7 @@ pub fn run(
         // Held while it starts, so that stopping cannot miss it.
         let mut state = lock(&terminal.program);
         if state.stopped {
-            return Ok(false);
+            return Ok(None);
         }
         let start = || {
             let pair = native_pty_system().openpty(pty_size(state.size))?;
@@ -294,7 +307,11 @@ pub fn run(
             let _ = ended.send(News::Ended(good));
         });
     }
-    Ok(show(terminal, &told, id, heard))
+    Ok(Some(Started {
+        id,
+        terminal: terminal.clone(),
+        told,
+    }))
 }
 
 /// A terminal that a program started by something else can use, such as one in

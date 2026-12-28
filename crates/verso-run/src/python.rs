@@ -140,29 +140,22 @@ impl System for Python {
 
     fn programs(&self, task: &Task) -> Result<Vec<Program>, String> {
         let step = task.steps.last().ok_or("There is nothing to run.")?;
-        let mut environment = BTreeMap::new();
-        let (path, arguments) = match &step.arguments[..] {
-            // Debuggers start files, so this is the one that the module runs.
+        let (path, module, arguments) = match &step.arguments[..] {
+            // Its file cannot be started instead, as it would not find the
+            // other files of its package.
             [option, module, arguments @ ..] if option == "-m" => {
-                let find = format!("import {module}; print({module}.__file__)");
-                let found = ask(&step.program, &["-c", &find], &step.folder)?;
-                let found = String::from_utf8_lossy(&found).trim().to_owned();
-                // A module looks beside the project for others, and a file
-                // beside itself.
-                let folder = step.folder.display().to_string();
-                environment.insert("PYTHONPATH".into(), folder);
-                environment.insert("PYTHONSAFEPATH".into(), "1".into());
-                (Path::new(&found).with_file_name("__main__.py"), arguments)
+                (PathBuf::new(), Some(module.clone()), arguments)
             }
-            [path, arguments @ ..] => (PathBuf::from(path), arguments),
+            [path, arguments @ ..] => (PathBuf::from(path), None, arguments),
             [] => return Err("There is nothing to run.".into()),
         };
         Ok(vec![Program {
             name: task.name.clone(),
             path,
+            module,
             arguments: arguments.to_vec(),
             folder: step.folder.clone(),
-            environment,
+            environment: BTreeMap::new(),
         }])
     }
 
@@ -227,8 +220,11 @@ mod tests {
 
         let output = |program: &Program| {
             let mut command = Command::new(python(root));
+            match &program.module {
+                Some(module) => command.arg("-m").arg(module),
+                None => command.arg(&program.path),
+            };
             command
-                .arg(&program.path)
                 .args(&program.arguments)
                 .envs(&program.environment)
                 .current_dir(&program.folder);
@@ -237,6 +233,16 @@ mod tests {
         };
         let main = at(What::Main).programs().unwrap().remove(0);
         assert_eq!(output(&main).trim(), "args []");
+        let text =
+            "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        pass\n";
+        std::fs::write(root.join("test_unit.py"), text).unwrap();
+        let arguments = ["-m", "unittest", "-v", "test_unit.T.test_a"].map(String::from);
+        let unit = task("".into(), "".into(), Kind::Tests, root, arguments.to_vec());
+        let said = output(&unit.programs().unwrap().remove(0));
+        assert!(
+            said.contains("test_a (test_unit.T.test_a) ... ok"),
+            "{said}"
+        );
         if tester(root) != "pytest" {
             return;
         }
@@ -250,7 +256,7 @@ mod tests {
         assert!(!results[0].passed && results[0].name.ends_with("::test_bad"));
         let said = output(&all[1].programs().unwrap().remove(0));
         let results = said.lines().filter_map(|line| Python.outcome(line));
-        assert_eq!(results.filter(|result| result.passed).count(), 1, "{said}");
+        assert_eq!(results.filter(|result| result.passed).count(), 2, "{said}");
     }
 
     #[test]

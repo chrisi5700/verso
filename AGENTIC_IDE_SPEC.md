@@ -274,7 +274,7 @@ Mouse and gutter
 
 Breakpoints and exceptions
 
-- Breakpoints exist without a session, move with edits and are kept for each worktree. They belong to the current code and not to old code in a comparison.
+- Breakpoints exist without a session, move with edits and are kept for each worktree. They belong to the current code and not to old code in a comparison. If a file is edited while its program runs, breakpoints and the line where it stopped stay at the same code, although the program still has the old lines.
 - They can have a condition, a hit count, or a message to log instead of stopping. Others stop at a function by its name, or when a variable changes.
 - One list shows all of them, to go to, disable, mute or remove. One that was not accepted says why.
 - The debugger supplies the kinds of exceptions to stop at. When it stops at one, show its type and message at the line. A definition can name functions to stop at instead, such as `rust_panic`.
@@ -290,7 +290,7 @@ Stepping and looking around
 Any debugger
 
 - Verso speaks the debug adapter protocol. No code refers to a debugger or language by name.
-- Verso ships definitions of debuggers, never the debuggers. It looks for them on this computer, offers those that are installed and says what is missing for the others. Definitions in the settings file add to these or replace them, so each system can use different tools. If several fit, the reader chooses one for the project.
+- Verso ships definitions of debuggers, never the debuggers. It looks for them on this computer, offers those that are installed and says what is missing for the others. Definitions in the settings file add to these or replace them, so each system can use different tools. If several fit, the reader chooses one for the project. Looking for them when a project is opened never runs anything that belongs to the project.
 - A definition holds the command or the port to connect to, the languages, and what to send for launching and attaching, with places to fill in. `debuggers.toml` lists those places. For example:
 
 ```toml

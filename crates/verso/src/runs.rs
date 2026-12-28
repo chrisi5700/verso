@@ -493,6 +493,11 @@ impl VersoWindow {
         all.filter_map(|run| run.debug.as_ref())
     }
 
+    /// Tells what is being debugged about the text of a file.
+    pub(crate) fn see_source(&self, path: &Path, text: &Arc<String>) {
+        self.debugged().for_each(|debug| debug.plan.see(path, text));
+    }
+
     pub(crate) fn debug_views(&self) -> impl Iterator<Item = &Entity<DebugView>> {
         self.debugged().map(|debug| &debug.view)
     }
@@ -904,6 +909,7 @@ impl VersoWindow {
                 self.breakpoints.shared(),
                 attach,
             ));
+            plan.remember_sources();
             let watches = self.breakpoints.watches.clone();
             let view = cx.new(|cx| DebugView::new(plan.clone(), watches, window, cx));
             let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
@@ -1553,7 +1559,7 @@ pub(crate) mod tests {
         cx.executor().allow_parking();
         view.update_in(cx, |view, window, cx| {
             let root = view.root();
-            let size = "stty size; trap 'stty size; exit' WINCH; while true; do sleep 0.02; done";
+            let size = "trap 'stty size' WINCH; stty size; while true; do sleep 0.02; done";
             view.run_task(Task::custom(size, &root, false), Way::Run, window, cx);
         });
         let text = |view: &VersoWindow| view.current_run().unwrap().terminal.text();
@@ -1569,18 +1575,14 @@ pub(crate) mod tests {
             settle(cx);
         }
         cx.simulate_mouse_up(from - point(px(0.), px(80.)), MouseButton::Left, none);
-        wait(&view, cx, |view| state(view) == State::Ended(true));
-        view.read_with(cx, |view, _| {
-            assert!(rows(view) > before);
-            // The program was told.
-            let told = text(view)
+        view.read_with(cx, |view, _| assert!(rows(view) > before));
+        // The program is told.
+        wait(&view, cx, |view| {
+            let text = text(view);
+            let told = text
                 .last()
-                .unwrap()
-                .split(' ')
-                .next()
-                .unwrap()
-                .parse();
-            assert!(told.is_ok_and(|told: usize| told > before));
+                .and_then(|last| last.split(' ').next()?.parse().ok());
+            told == Some(rows(view))
         });
     }
 

@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -54,6 +54,10 @@ pub(crate) struct Client {
     last: AtomicI64,
     log: Mutex<VecDeque<String>>,
     child: Mutex<Option<Child>>,
+    /// The connection, unless it talks through its input and output.
+    stream: Mutex<Option<TcpStream>>,
+    /// Tells that it is over.
+    events: Mutex<Option<Sender<Incoming>>>,
 }
 
 pub(crate) struct Started {
@@ -68,7 +72,11 @@ pub(crate) fn free_port() -> Option<u16> {
     Some(listener.local_addr().ok()?.port())
 }
 
-fn connect(address: &str, child: &mut Option<Child>) -> Result<TcpStream, String> {
+fn connect(
+    address: &str,
+    child: &mut Option<Child>,
+    stopping: &dyn Fn() -> bool,
+) -> Result<TcpStream, String> {
     let until = Instant::now() + CONNECT;
     loop {
         match TcpStream::connect(address) {
@@ -77,7 +85,7 @@ fn connect(address: &str, child: &mut Option<Child>) -> Result<TcpStream, String
                 let ended = child
                     .as_mut()
                     .is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
-                if ended || child.is_none() || Instant::now() > until {
+                if ended || child.is_none() || stopping() || Instant::now() > until {
                     return Err(format!("Could not connect to {address}: {error}"));
                 }
             }
@@ -87,14 +95,21 @@ fn connect(address: &str, child: &mut Option<Child>) -> Result<TcpStream, String
 }
 
 impl Client {
-    /// Starts a debugger, connects to one, or both.
-    pub fn start(command: Option<Command>, address: Option<&str>) -> Result<Started, String> {
+    /// Starts a debugger, connects to one, or both. `stopping` says whether
+    /// nobody wants it any more.
+    pub fn start(
+        command: Option<Command>,
+        address: Option<&str>,
+        stopping: &dyn Fn() -> bool,
+    ) -> Result<Started, String> {
         let client = Arc::new(Self {
             outgoing: Mutex::default(),
             waiting: Mutex::new(Some(HashMap::new())),
             last: AtomicI64::new(0),
             log: Mutex::default(),
             child: Mutex::default(),
+            stream: Mutex::default(),
+            events: Mutex::default(),
         });
         let mut child = None;
         if let Some(mut command) = command {
@@ -114,7 +129,7 @@ impl Client {
         }
         let (output, input): (Box<dyn Read + Send>, Box<dyn Write + Send>) = match address {
             Some(address) => {
-                let stream = match connect(address, &mut child) {
+                let stream = match connect(address, &mut child, stopping) {
                     Ok(stream) => stream,
                     Err(problem) => {
                         *lock(&client.child) = child;
@@ -128,6 +143,7 @@ impl Client {
                     client.collect(child.stdout.take());
                 }
                 let output = stream.try_clone().map_err(|error| error.to_string())?;
+                *lock(&client.stream) = stream.try_clone().ok();
                 (Box::new(output), Box::new(stream))
             }
             None => {
@@ -178,6 +194,7 @@ impl Client {
             }
         });
         let (events, incoming) = channel();
+        *lock(&self.events) = Some(events.clone());
         let (wanted, requests) = channel();
         let client = self.clone();
         thread::spawn(move || {
@@ -239,12 +256,17 @@ impl Client {
         }
     }
 
-    fn send(&self, command: &str, arguments: Value, waiting: Waiting) {
+    /// `shown` is for the log, if the arguments are nothing for it.
+    fn send(&self, command: &str, arguments: Value, shown: Option<Value>, waiting: Waiting) {
         let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(all) = lock(&self.waiting).as_mut() {
             all.insert(id, waiting);
         }
         let mut message = json!({ "seq": id, "type": "request", "command": command });
+        if !arguments.is_null() {
+            message["arguments"] = shown.unwrap_or_else(|| arguments.clone());
+        }
+        self.note("->", &message.to_string());
         if !arguments.is_null() {
             message["arguments"] = arguments;
         }
@@ -252,7 +274,6 @@ impl Client {
     }
 
     fn write(&self, message: Value) {
-        self.note("->", &message.to_string());
         if let Some(outgoing) = &*lock(&self.outgoing) {
             // Fails if it has just ended.
             let _ = outgoing.send(message);
@@ -261,13 +282,18 @@ impl Client {
 
     /// Sends a request whose answer comes with the events.
     pub fn tell(&self, command: &'static str, arguments: Value) {
-        self.send(command, arguments, Waiting::Told(command));
+        self.send(command, arguments, None, Waiting::Told(command));
+    }
+
+    /// The same, but the log gets something else.
+    pub fn tell_secretly(&self, command: &'static str, arguments: Value, shown: Value) {
+        self.send(command, arguments, Some(shown), Waiting::Told(command));
     }
 
     /// Sends a request and waits for the answer.
     pub fn ask(&self, command: &str, arguments: Value) -> Result<Value, String> {
         let (sender, answer) = channel();
-        self.send(command, arguments, Waiting::Asked(sender));
+        self.send(command, arguments, None, Waiting::Asked(sender));
         match answer.recv_timeout(PATIENCE) {
             Ok(answer) => answer,
             Err(RecvTimeoutError::Timeout) => {
@@ -287,6 +313,7 @@ impl Client {
             Ok(body) => message["body"] = body,
             Err(problem) => message["message"] = problem.into(),
         }
+        self.note("->", &message.to_string());
         self.write(message);
     }
 
@@ -321,11 +348,19 @@ impl Client {
     /// Ends the debugger if it does not do so by itself.
     pub fn end(&self) {
         *lock(&self.outgoing) = None;
-        let Some(mut child) = lock(&self.child).take() else {
+        let child = lock(&self.child).take();
+        let stream = lock(&self.stream).take();
+        if child.is_none() && stream.is_none() {
             return;
-        };
+        }
         thread::spawn(move || {
             let until = Instant::now() + Duration::from_secs(2);
+            let Some(mut child) = child else {
+                thread::sleep(Duration::from_secs(2));
+                // Fails if it has just closed it.
+                let _ = stream.map(|stream| stream.shutdown(Shutdown::Both));
+                return;
+            };
             while Instant::now() < until {
                 if !matches!(child.try_wait(), Ok(None)) {
                     return;
@@ -338,10 +373,18 @@ impl Client {
         });
     }
 
-    /// Ends the debugger at once.
+    /// Ends the debugger or the connection to it at once.
     pub fn kill(&self) {
         if let Some(child) = lock(&self.child).as_mut() {
             let _ = child.kill();
+        }
+        if let Some(stream) = &*lock(&self.stream) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        // Something it started can keep its output open.
+        *lock(&self.waiting) = None;
+        if let Some(events) = &*lock(&self.events) {
+            let _ = events.send(Incoming::Closed);
         }
     }
 }

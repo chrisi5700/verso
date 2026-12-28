@@ -8720,6 +8720,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "similar 3.3.0",
  "tempfile",
  "toml_edit 0.25.22+spec-1.1.0",
  "unicode-width",

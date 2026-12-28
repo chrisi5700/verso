@@ -5,6 +5,7 @@ use crate::breakpoints::Gutter;
 use crate::command::Command;
 use crate::runs::{COMMAND, Changed, Log, PROBLEM, lock};
 use crate::search::on_thread;
+use crate::sources::Sources;
 use crate::theme::{self, rgb, ui};
 use crate::window::{
     VersoWindow, command_icon, ellipsis, fold_icon, icon, icon_segment, list_row, muted, notice,
@@ -58,6 +59,8 @@ pub(crate) struct Plan {
     pub attach: Option<(u32, String)>,
     session: Mutex<Option<Session>>,
     stopped: AtomicBool,
+    /// What it was built from.
+    sources: Sources,
     /// Held while breakpoints are sent, so that the latest come last.
     sending: Mutex<()>,
 }
@@ -95,15 +98,15 @@ impl Host for Surroundings {
         self.heard()(text.lines().map(String::from).collect());
     }
 
-    fn run_in_terminal(&self, command: Program) -> Result<(), String> {
-        let (terminal, mut heard) = (self.terminal.clone(), self.heard());
-        let started = std::thread::spawn(move || {
-            if let Err(problem) = terminal.run(&command, &mut heard) {
-                terminal.say(&problem, Some(PROBLEM));
-            }
+    fn run_in_terminal(&self, command: Program) -> Result<Option<u32>, String> {
+        let started = self.terminal.start(&command)?;
+        let started = started.ok_or("It was stopped before it started.")?;
+        let (id, mut heard) = (started.id, self.heard());
+        let showing = std::thread::spawn(move || {
+            started.show(&mut heard);
         });
-        *lock(&self.started) = Some(started);
-        Ok(())
+        *lock(&self.started) = Some(showing);
+        Ok(id)
     }
 
     fn terminal(&self) -> Option<PathBuf> {
@@ -132,12 +135,30 @@ impl Plan {
             attach,
             session: Mutex::default(),
             stopped: AtomicBool::new(false),
+            sources: Sources::new(),
             sending: Mutex::default(),
         }
     }
 
     pub fn session(&self) -> Option<Session> {
         lock(&self.session).clone()
+    }
+
+    /// Remembers the files with breakpoints as they are before it is built.
+    pub fn remember_sources(&self) {
+        for breakpoint in &lock(&self.marks).breakpoints {
+            if let At::Line { path, .. } = &breakpoint.at {
+                self.sources.see(path, None);
+            }
+        }
+    }
+
+    /// Takes in the text of a file while the program is built or runs.
+    pub fn see(&self, path: &Path, text: &Arc<String>) {
+        let session = self.session();
+        if session.is_none_or(|session| session.state().phase != Phase::Ended) {
+            self.sources.see(path, Some(text));
+        }
     }
 
     /// Ends the program, or leaves it alone if it ran before.
@@ -152,6 +173,11 @@ impl Plan {
         self.stopped.load(Ordering::SeqCst)
     }
 
+    /// The folder of what is debugged, which can be below the one that is open.
+    fn folder<'a>(task: &'a Task, root: &'a Path) -> &'a Path {
+        task.steps.last().map_or(root, |step| &step.folder)
+    }
+
     /// The debugger to use. This starts programs and takes a moment.
     pub fn debugger(&self, task: &Task, root: &Path) -> Result<Debugger, String> {
         if let Some((_, name)) = &self.attach {
@@ -160,7 +186,8 @@ impl Plan {
         }
         let language = task.language().ok_or("This cannot be debugged.")?;
         let chosen = self.chosen.get(language).map(|name| &name[..]);
-        self.debuggers.choose(language, chosen, root).cloned()
+        let folder = Self::folder(task, root);
+        self.debuggers.choose(language, chosen, folder).cloned()
     }
 
     /// Debugs everything that the task runs, one after the other. Returns
@@ -190,6 +217,7 @@ impl Plan {
                 let name = program.name.clone();
                 let target = Target::Launch {
                     program: program.path.display().to_string(),
+                    module: program.module,
                     arguments: program.arguments,
                     folder: program.folder,
                     environment: program.environment,
@@ -215,14 +243,16 @@ impl Plan {
                 debugger: debugger.clone(),
                 target,
                 project: root.to_owned(),
-                marks: lock(&self.marks).clone(),
+                folder: Self::folder(task, root).to_owned(),
+                marks: self.sources.built_marks(lock(&self.marks).clone()),
             };
             let session = Session::new(setup, host.clone());
             *lock(&self.session) = Some(session.clone());
             // They may have changed since they were copied.
             self.send();
             if self.is_stopped() {
-                break;
+                // Nobody saw the session yet. It ends at once.
+                session.stop(!session.is_attached());
             }
             let ran = session.run();
             if ran.is_err() {
@@ -251,7 +281,7 @@ impl Plan {
         let _turn = lock(&self.sending);
         if let Some(session) = self.session() {
             let marks = lock(&self.marks).clone();
-            session.set_marks(marks);
+            session.set_marks(self.sources.built_marks(marks));
         }
     }
 }
@@ -271,8 +301,9 @@ pub(crate) enum DebugEvent {
     Go(PathBuf, usize),
     /// Other expressions are watched.
     Watch(Vec<String>),
-    /// Stop when this value changes, by its name and how the debugger calls it.
-    StopAtChange(String, String),
+    /// Stop when this value changes, by its name, how the debugger calls it,
+    /// and the session of that.
+    StopAtChange(String, String, u64),
 }
 
 /// What the window has to know about a change.
@@ -294,6 +325,8 @@ struct Memory {
     name: String,
     address: String,
     offset: i64,
+    /// Where the bytes are.
+    first: u64,
     bytes: Vec<u8>,
 }
 
@@ -306,8 +339,10 @@ pub(crate) struct DebugView {
     rows: Vec<Row>,
     /// What the rows were read for.
     read: Option<(Moment, Wanted)>,
-    /// The values at the stop before, by path.
-    before: HashMap<String, String>,
+    /// The function that the rows belong to.
+    function: String,
+    /// The values at the stop before, by path, and the function they were in.
+    before: (String, HashMap<String, String>),
     reading: Option<Job<()>>,
     /// Reads the instructions.
     reading_code: Option<Job<()>>,
@@ -378,7 +413,8 @@ impl DebugView {
             },
             rows: Vec::new(),
             read: None,
-            before: HashMap::new(),
+            function: String::new(),
+            before: Default::default(),
             reading: None,
             reading_code: None,
             told: 0,
@@ -417,7 +453,9 @@ impl DebugView {
         let session = self.live()?;
         let state = session.state();
         let frame = state.current_frame()?;
-        Some((frame.path.clone()?, frame.line?, state.frame == 0))
+        let path = frame.path.clone()?;
+        let line = self.plan.sources.now(&path, frame.line?);
+        Some((path, line, state.frame == 0))
     }
 
     /// Takes in what is new. Returns what the window has to know.
@@ -449,6 +487,8 @@ impl DebugView {
         self.ended = false;
         if phase == Phase::Running {
             self.targets.clear();
+            // What it is a part of means nothing at the next stop.
+            self.editing = None;
         }
         let moment = moment?;
         self.read_rows(&session, moment, cx);
@@ -480,12 +520,21 @@ impl DebugView {
             let values = self.rows.iter().map(|row| (&row.path, &row.variable.value));
             let values: HashMap<_, _> = values.map(|(a, b)| (a.clone(), b.clone())).collect();
             if !values.is_empty() {
-                self.before = values;
+                self.before = (self.function.clone(), values);
             }
         }
         self.read = Some(wanted);
         let (session, wanted) = (session.clone(), self.wanted.clone());
-        let before = self.before.clone();
+        let function = session
+            .state()
+            .current_frame()
+            .map(|frame| frame.name.clone());
+        let function = function.unwrap_or_default();
+        // Others can have variables with the same names.
+        let before = match self.before.0 == function {
+            true => self.before.1.clone(),
+            false => HashMap::new(),
+        };
         let read = on_thread(move || rows(&session, moment.1, &wanted, &before));
         self.reading = Some(cx.spawn(async move |this, cx| {
             let Ok(rows) = read.await else {
@@ -494,6 +543,7 @@ impl DebugView {
             // Fails only if the panel has closed.
             let _ = this.update(cx, |this, cx| {
                 this.rows = rows;
+                this.function = function;
                 cx.notify();
             });
         }));
@@ -728,10 +778,11 @@ impl DebugView {
         };
         let (variable, parent) = (row.variable.clone(), row.parent);
         let name = variable.expression.clone().unwrap_or(variable.name.clone());
+        let owner = session.id();
         self.act_then(
             session,
             move |session| session.data_id(&variable, parent),
-            |_, id, cx| cx.emit(DebugEvent::StopAtChange(name, id)),
+            move |_, id, cx| cx.emit(DebugEvent::StopAtChange(name, id, owner)),
             cx,
         )
         .detach();
@@ -746,8 +797,10 @@ impl DebugView {
         self.act_then(
             session,
             move |session| session.read_memory(&from, offset, MEMORY),
-            move |this, bytes, _| {
+            move |this, (first, bytes), _| {
+                let first = first.map(|first| number(&first));
                 this.memory = Some(Memory {
+                    first: first.unwrap_or_else(|| number(&address).wrapping_add_signed(offset)),
                     name,
                     address,
                     offset,
@@ -845,7 +898,7 @@ impl DebugView {
         let frames = frames.into_iter().enumerate().map(|(index, frame)| {
             let place = frame.path.as_ref().zip(frame.line).map(|(path, line)| {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                format!("{name}:{}", line + 1)
+                format!("{name}:{}", self.plan.sources.now(path, line) + 1)
             });
             let id = frame.id;
             let restart = restarts.then(|| {
@@ -979,7 +1032,7 @@ impl DebugView {
                     (_, true) => theme::PARTIAL,
                     _ => theme::TEXT,
                 };
-                ellipsis(variable.value.clone())
+                ellipsis(variable.shown())
                     .text_color(rgb(color))
                     .into_any_element()
             }
@@ -1246,7 +1299,7 @@ impl DebugView {
                     this.show_memory(title.clone(), address.clone(), offset, cx);
                 }))
             };
-            let first = number(&memory.address).wrapping_add_signed(memory.offset);
+            let first = memory.first;
             let rows = memory.bytes.chunks(MEMORY_ROW).enumerate();
             let rows = rows.map(|(index, bytes)| {
                 let at = first.wrapping_add((index * MEMORY_ROW) as u64);
@@ -1395,7 +1448,8 @@ fn dump(at: u64, bytes: &[u8]) -> String {
 
 /// A value as it fits beside the code, or nothing if it says nothing there.
 fn short(variable: &Variable) -> String {
-    let value = variable.value.split_whitespace().collect::<Vec<_>>();
+    let value = variable.shown();
+    let value = value.split_whitespace().collect::<Vec<_>>();
     let value = value.join(" ");
     if value == variable.kind || matches!(&value[..], "{...}" | "{\u{2026}}") {
         return String::new();
@@ -1511,9 +1565,11 @@ impl VersoWindow {
                 view.add_watch(expression.unwrap_or_default(), cx);
             }
             (Command::RunToCursor, _, Some((path, line))) => {
+                let line = view.plan.sources.built(&path, line);
                 view.act(move |session| session.run_to(&path, line), cx);
             }
             (Command::SetNextLine, _, Some((path, line))) => {
+                let line = view.plan.sources.built(&path, line);
                 view.act(move |session| session.go_to(&path, line), cx);
             }
             _ => {}
@@ -1537,10 +1593,19 @@ impl VersoWindow {
 
     /// What the current debugger made of the breakpoints. `None` without one.
     pub(crate) fn accepted(&self, cx: &App) -> Option<HashMap<u64, Accepted>> {
-        self.session_state(cx, |state| {
+        let accepted = self.session_state(cx, |state| {
             (state.phase != Phase::Starting).then(|| state.accepted.clone())
-        })
-        .flatten()
+        });
+        let mut accepted = accepted.flatten()?;
+        let sources = &self.debugging()?.read(cx).plan.sources;
+        for breakpoint in &self.breakpoints.marks().breakpoints {
+            if let At::Line { path, .. } = &breakpoint.at
+                && let Some(accepted) = accepted.get_mut(&breakpoint.id)
+            {
+                accepted.line = accepted.line.map(|line| sources.now(path, line));
+            }
+        }
+        Some(accepted)
     }
 
     /// Tells everything that is being debugged about the breakpoints.
@@ -1577,6 +1642,10 @@ impl VersoWindow {
                 }
             }
         }
+        if news.is_some() || view.read(cx).place().is_none() {
+            // It was the value at another stop.
+            self.hover = None;
+        }
         match news {
             Some(News::Stopped) => {
                 let place = view.read(cx).place();
@@ -1594,11 +1663,15 @@ impl VersoWindow {
             Some(News::Ended) => {
                 view.update(cx, |view, cx| view.show(Part::Terminal, cx));
                 self.refocus = true;
+                let live = self.debug_views();
+                let live = live.filter_map(|view| Some(view.read(cx).live()?.id()));
+                let live: Vec<_> = live.collect();
                 let mut marks = self.breakpoints.marks();
-                // The debugger gave these their names.
-                marks
-                    .breakpoints
-                    .retain(|breakpoint| !matches!(breakpoint.at, At::Data { .. }));
+                // Only the debugger that gave these their names knows them.
+                marks.breakpoints.retain(|breakpoint| match &breakpoint.at {
+                    At::Data { session, .. } => live.contains(session),
+                    _ => true,
+                });
             }
             None => {}
         }
@@ -1616,10 +1689,11 @@ impl VersoWindow {
                 self.breakpoints.watches = watches.clone();
                 self.breakpoints_changed(window, cx);
             }
-            DebugEvent::StopAtChange(name, id) => {
+            DebugEvent::StopAtChange(name, id, session) => {
                 self.breakpoints.marks().add(At::Data {
                     name: name.clone(),
                     id: id.clone(),
+                    session: *session,
                 });
                 self.breakpoints_changed(window, cx);
             }
@@ -1708,7 +1782,7 @@ impl VersoWindow {
                         true => String::new(),
                         false => format!("\n{}", variable.kind),
                     };
-                    hover.text = Some(format!("{name} = {}{kind}", variable.value).into());
+                    hover.text = Some(format!("{name} = {}{kind}", variable.shown()).into());
                     cx.notify();
                 }
             });
@@ -1807,9 +1881,10 @@ impl VersoWindow {
         let Some(session) = session else {
             return;
         };
-        let name = format!("verso-debugger-{}.log", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        match std::fs::write(&path, session.log()) {
+        let folder = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+        let folder = folder.join("verso");
+        let path = folder.join(format!("debugger-{}.log", std::process::id()));
+        match write_privately(&folder, &path, &session.log()) {
             Ok(()) => cx.open_with_system(&path),
             Err(error) => {
                 let error = error.to_string();
@@ -1822,6 +1897,23 @@ impl VersoWindow {
         self.debug_views()
             .any(|view| view.read(cx).session().is_some())
     }
+}
+
+/// Writes a file that only the reader can open, as values can be secret.
+fn write_privately(folder: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(folder)?;
+    let old = std::fs::remove_file(path);
+    if let Err(error) = old
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 /// How a program that is being debugged is doing, in words.
@@ -1899,20 +1991,22 @@ mod tests {
         settle(cx);
     }
 
-    /// Debugs a failing test from its line with one debugger.
-    fn debug_a_test(name: &str, cx: &mut TestAppContext) {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+    /// Opens a small project at its failing test. `None` without the debugger.
+    fn open_test<'a>(
+        root: &Path,
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> Option<(Entity<VersoWindow>, &'a mut VisualTestContext)> {
         let debuggers = Debuggers::builtin();
-        if let Err(problem) = debuggers.named(name).unwrap().installed(&root) {
+        if let Err(problem) = debuggers.named(name).unwrap().installed(root) {
             eprintln!("skipped: {problem}");
-            return;
+            return None;
         }
         let manifest = "[workspace]\n[package]\nname = \"small\"\nedition = \"2024\"\n";
         std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), LIBRARY).unwrap();
-        let (view, cx) = open(&root, ["old\n", "new\n"], cx);
+        let (view, cx) = open(root, ["old\n", "new\n"], cx);
         cx.executor().allow_parking();
         wait(&view, cx, |view| !view.breakpoints.offers.is_empty());
         view.update_in(cx, |view, window, cx| {
@@ -1922,6 +2016,16 @@ mod tests {
         });
         wait(&view, cx, VersoWindow::can_run_here);
         settle(cx);
+        Some((view, cx))
+    }
+
+    /// Debugs a failing test from its line with one debugger.
+    fn debug_a_test(name: &str, cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let Some((view, cx)) = open_test(&root, name, cx) else {
+            return;
+        };
         click("number-10".into(), MouseButton::Left, cx);
         view.read_with(cx, |view, _| assert_eq!(view.code().gutter.marks.len(), 1));
 
@@ -2028,6 +2132,102 @@ mod tests {
         wait(&view, cx, |view| line_of(view) == Some(10));
         cx.simulate_keystrokes("shift-f5");
         wait(&view, cx, |view| view.running().is_empty());
+    }
+
+    /// The program was built before the edits, so its lines are other ones.
+    #[gpui::test]
+    fn a_file_is_edited_while_it_is_debugged(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let Some((view, cx)) = open_test(&root, "LLDB for Rust", cx) else {
+            return;
+        };
+        click("number-8".into(), MouseButton::Left, cx);
+        cx.simulate_keystrokes("ctrl-shift-f5");
+        wait(&view, cx, |view| line_of(view) == Some(8));
+        view.update(cx, |view, _| view.code_mut().go_to(0..0));
+        cx.simulate_keystrokes("enter enter");
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(line_of(view), Some(10));
+            assert!(view.code().gutter.marks.contains_key(&10));
+        });
+        // Another one, at the line of `let sum` as it is now.
+        click("number-12".into(), MouseButton::Left, cx);
+        wait(&view, cx, |view| {
+            let marks = &view.code().gutter.marks;
+            marks.len() == 2
+                && marks
+                    .values()
+                    .all(|m| m.look == crate::breakpoints::Look::On)
+        });
+        let hint = view.read_with(cx, |view, _| view.code().gutter.marks[&12].hint.clone());
+        assert!(!hint.contains("instead"), "{hint}");
+        view.update_in(cx, |view, window, cx| {
+            view.run(Command::Continue, window, cx)
+        });
+        wait(&view, cx, |view| line_of(view) == Some(12));
+        cx.simulate_keystrokes("shift-f5");
+        wait(&view, cx, |view| view.running().is_empty());
+    }
+
+    fn stop_early(name: &str, cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let Some((view, cx)) = open_test(&root, name, cx) else {
+            return;
+        };
+        click("number-10".into(), MouseButton::Left, cx);
+        cx.simulate_keystrokes("ctrl-shift-f5");
+        wait(&view, cx, |view| view.debug_views().next().is_some());
+        let plan = view.read_with(cx, |view, cx| {
+            view.debug_views().next().unwrap().read(cx).plan.clone()
+        });
+        let until = Instant::now() + Duration::from_secs(30);
+        while plan.session().is_none() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        view.update_in(cx, |view, window, cx| {
+            view.run(Command::StopRun, window, cx)
+        });
+        wait(&view, cx, |view| view.running().is_empty());
+        assert_eq!(plan.session().unwrap().state().phase, Phase::Ended);
+    }
+
+    #[gpui::test]
+    fn a_program_is_debugged_no_more_before_it_starts_with_lldb(cx: &mut TestAppContext) {
+        stop_early("LLDB for Rust", cx);
+    }
+
+    #[gpui::test]
+    fn a_program_is_debugged_no_more_before_it_starts_with_gdb(cx: &mut TestAppContext) {
+        stop_early("GDB for Rust", cx);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn opening_a_project_runs_nothing_of_it(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (tools, ran) = (root.join(".venv/bin"), root.join("ran"));
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(root.join("requirements.txt"), "").unwrap();
+        let python = tools.join("python");
+        std::fs::write(&python, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (view, cx) = open(&root, ["old\n", "new\n"], cx);
+        cx.executor().allow_parking();
+        wait(&view, cx, |view| !view.breakpoints.offers.is_empty());
+        view.read_with(cx, |view, _| {
+            let offer = &view.breakpoints.offers[0];
+            assert_eq!(
+                (&offer.language[..], offer.current.is_some()),
+                ("python", true)
+            );
+        });
+        assert!(!ran.exists());
     }
 
     #[gpui::test]

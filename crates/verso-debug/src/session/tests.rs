@@ -20,12 +20,13 @@ impl Host for TestHost {
         lock(&self.output).push_str(text);
     }
 
-    fn run_in_terminal(&self, mut command: Command) -> Result<(), String> {
+    fn run_in_terminal(&self, mut command: Command) -> Result<Option<u32>, String> {
         command.stdin(Stdio::null()).stdout(Stdio::null());
         command.stderr(Stdio::null());
         let mut child = command.spawn().map_err(|error| error.to_string())?;
+        let id = child.id();
         thread::spawn(move || child.wait());
-        Ok(())
+        Ok(Some(id))
     }
 
     fn terminal(&self) -> Option<PathBuf> {
@@ -59,6 +60,7 @@ fn start(debugger: &Debugger, target: Target, project: &Path, marks: Marks) -> (
         debugger: debugger.clone(),
         target,
         project: project.to_owned(),
+        folder: project.to_owned(),
         marks,
     };
     let session = Session::new(setup, Arc::new(TestHost::default()));
@@ -69,6 +71,7 @@ fn start(debugger: &Debugger, target: Target, project: &Path, marks: Marks) -> (
 fn launch(program: &Path) -> Target {
     Target::Launch {
         program: program.display().to_string(),
+        module: None,
         arguments: vec!["two words".into()],
         folder: program.parent().unwrap().to_owned(),
         environment: BTreeMap::from([("GIVEN".into(), "yes".into())]),
@@ -96,7 +99,7 @@ fn main() {
     for n in 0..3 {
         point.x = add(point.x, n); // call
     }
-    if std::env::var("GIVEN").is_ok() { // check
+    if std::env::var("GIVEN").is_ok() && std::env::var("PATH").is_ok() { // check
         panic!("oh no");
     }
 }
@@ -196,7 +199,15 @@ fn debug(name: &str) {
         .count();
     if row(&open, "list").variable.indexed > 0 {
         assert_eq!((groups, deep), (3, 100), "{open:#?}");
+        // All elements are in groups.
+        let beside = open.iter().filter(|row| row.depth == list.depth + 1);
+        assert_eq!(beside.count(), 3, "{open:#?}");
     }
+
+    // It does not run on if it cannot stop there.
+    let nowhere = session.run_to(&folder.join("other.x"), 3);
+    assert!(nowhere.unwrap_err().contains("cannot stop"));
+    assert!(session.state().is_stopped());
 
     // Values can be changed.
     let x = row(&open, "x").clone();
@@ -286,7 +297,8 @@ fn scripted(
     });
     let text = format!(
         "[[debugger]]\nname = \"Script\"\nconnect = \"{address}\"\nlanguages = [\"x\"]\n\
-         [debugger.launch]\nprogram = \"${{program}}\"\n"
+         [debugger.launch]\nprogram = \"${{program}}\"\nenv = \"${{full_environment}}\"\n\
+         [debugger.attach]\npid = \"${{pid}}\"\n"
     );
     Debuggers::parse(&text).unwrap().all.remove(0)
 }
@@ -297,6 +309,7 @@ fn problems_are_told() {
     let refuses = scripted(|command, _| {
         Some(match command {
             "launch" => (Err("It is not a program.".into()), Vec::new()),
+            "attach" => (Err("It may not attach.".into()), Vec::new()),
             _ => (Ok(json!({})), Vec::new()),
         })
     });
@@ -306,14 +319,183 @@ fn problems_are_told() {
         session.state().problem.as_deref(),
         Some("It is not a program.")
     );
+    assert!(!session.log().contains("yes"), "{}", session.log());
     let leaves = scripted(|command, _| (command != "launch").then(|| (Ok(json!({})), Vec::new())));
     let (_, ran) = start(&leaves, launch(Path::new("/x")), folder, Marks::default());
     assert_eq!(
         ran.join().unwrap(),
         Err("The debugger ended unexpectedly.".into())
     );
-    let (_, ran) = start(&leaves, Target::Attach(1), folder, Marks::default());
-    assert!(ran.join().unwrap().unwrap_err().contains("attach"));
+    let refuses = scripted(|command, _| {
+        Some(match command {
+            "attach" => (Err("It may not attach.".into()), Vec::new()),
+            _ => (Ok(json!({})), Vec::new()),
+        })
+    });
+    let (_, ran) = start(&refuses, Target::Attach(1), folder, Marks::default());
+    let problem = ran.join().unwrap().unwrap_err();
+    assert!(problem.starts_with("It may not attach."), "{problem}");
+}
+
+/// Waits for the end, but not forever.
+fn ended(ran: Ran) -> Result<Option<i64>, String> {
+    let until = Instant::now() + END + Duration::from_secs(5);
+    while !ran.is_finished() {
+        assert!(Instant::now() < until, "it goes on");
+        thread::sleep(Duration::from_millis(5));
+    }
+    ran.join().unwrap()
+}
+
+#[test]
+fn a_debugger_that_does_not_answer_can_be_stopped() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    thread::spawn(move || {
+        let mut output = listener.accept().unwrap().0;
+        let mut input = BufReader::new(output.try_clone().unwrap());
+        while let Ok(Some(message)) = framed::read(&mut input) {
+            lock(&seen).push(message["command"].as_str().unwrap().to_owned());
+            if message["command"] == "initialize" {
+                let answer = json!({
+                    "type": "response", "request_seq": message["seq"], "success": true
+                });
+                framed::write(&mut output, &answer).unwrap();
+            }
+        }
+    });
+    let text = format!(
+        "[[debugger]]\nname = \"Script\"\nconnect = \"{address}\"\nlanguages = [\"x\"]\n\
+         [debugger.launch]\n"
+    );
+    let debugger = Debuggers::parse(&text).unwrap().all.remove(0);
+    let target = launch(Path::new("/x"));
+    let (session, ran) = start(&debugger, target, Path::new("/"), Marks::default());
+    let until = Instant::now() + Duration::from_secs(5);
+    while !lock(&asked).iter().any(|command| command == "launch") {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    session.stop(true);
+    assert_eq!(ended(ran), Ok(None));
+}
+
+#[test]
+fn what_is_stopped_early_never_starts() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let asked = seen.clone();
+    // Stops while it is being asked for the first time.
+    let session: Arc<Mutex<Option<Session>>> = Arc::default();
+    let stops = session.clone();
+    let debugger = scripted(move |command, _| {
+        lock(&asked).push(command.to_owned());
+        if command == "initialize" {
+            lock(&stops).as_ref().unwrap().stop(true);
+        }
+        Some((Ok(json!({})), Vec::new()))
+    });
+    let setup = |debugger: &Debugger| Setup {
+        debugger: debugger.clone(),
+        target: launch(Path::new("/x")),
+        project: "/".into(),
+        folder: "/".into(),
+        marks: Marks::default(),
+    };
+    let started = Session::new(setup(&debugger), Arc::new(TestHost::default()));
+    *lock(&session) = Some(started.clone());
+    let ran = thread::spawn(move || started.run());
+    assert_eq!(ended(ran), Ok(None));
+    assert!(!lock(&seen).iter().any(|command| command == "launch"));
+    // Or before there is anything to ask.
+    let missing = Session::new(setup(&debugger), Arc::new(TestHost::default()));
+    missing.stop(true);
+    assert_eq!(missing.run(), Ok(None));
+}
+
+#[test]
+fn values_belong_to_one_session_and_long_lists_are_grouped() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let asked = seen.clone();
+    let event = |event: &str, body: Value| json!({ "type": "event", "event": event, "body": body });
+    let debugger = scripted(move |command, arguments| {
+        lock(&asked).push((command.to_owned(), arguments.clone()));
+        let long = "x".repeat(2000);
+        let list = json!({
+            "name": "list", "value": long, "variablesReference": 2, "indexedVariables": u64::MAX
+        });
+        let (body, events) = match command {
+            "initialize" => (json!({ "supportsDataBreakpoints": true }), Vec::new()),
+            "launch" => (json!({}), vec![event("initialized", json!({}))]),
+            "setDataBreakpoints" => {
+                let stopped = json!({ "reason": "pause", "threadId": 1 });
+                (
+                    json!({ "breakpoints": [{ "verified": true }] }),
+                    vec![event("stopped", stopped)],
+                )
+            }
+            "threads" => (json!({ "threads": [{ "id": 1, "name": "a" }] }), Vec::new()),
+            "stackTrace" => (
+                json!({ "stackFrames": [{ "id": 5, "name": "f" }] }),
+                Vec::new(),
+            ),
+            "scopes" => {
+                let scope = json!({ "name": "Locals", "variablesReference": 1 });
+                (json!({ "scopes": [scope] }), Vec::new())
+            }
+            "variables" => (json!({ "variables": [list] }), Vec::new()),
+            _ => (json!({}), Vec::new()),
+        };
+        Some((Ok(body), events))
+    });
+    let session = Session::new(
+        Setup {
+            debugger,
+            target: launch(Path::new("/x")),
+            project: "/".into(),
+            folder: "/".into(),
+            marks: Marks::default(),
+        },
+        Arc::new(TestHost::default()),
+    );
+    let mut marks = Marks::default();
+    let data = |id: &str, session| At::Data {
+        name: "x".into(),
+        id: id.into(),
+        session,
+    };
+    let own = marks.add(data("mine", session.id()));
+    let other = marks.add(data("other", session.id() + 1000));
+    session.set_marks(marks);
+    let running = session.clone();
+    let ran = thread::spawn(move || running.run());
+    wait_stop(&session, 0);
+    let accepted = session.state().accepted.clone();
+    assert!(accepted[&own].good && !accepted[&other].good);
+    let set = json!([{ "dataId": "mine", "accessType": "write" }]);
+    assert!(
+        lock(&seen)
+            .iter()
+            .any(|(name, body)| { name == "setDataBreakpoints" && body["breakpoints"] == set })
+    );
+
+    let mut wanted = Wanted::default();
+    let read = |wanted: &Wanted| rows(&session, 5, wanted, &HashMap::new());
+    let first = read(&wanted).remove(0);
+    assert_eq!(first.variable.value.len(), 2000);
+    assert_eq!(first.variable.shown().chars().count(), 501);
+    // Even what is not a list yet makes few rows.
+    let mut path = first.path;
+    for _ in 0..12 {
+        wanted.open.insert(path.clone());
+        let all = read(&wanted);
+        assert!(all.len() < 1300, "{}", all.len());
+        let last = all.iter().rfind(|row| row.kind == RowKind::Group).unwrap();
+        path = last.path.clone();
+    }
+    session.stop(true);
+    assert_eq!(ended(ran), Ok(None));
 }
 
 #[test]

@@ -13,10 +13,12 @@ pub enum At {
         line: usize,
     },
     Function(String),
-    /// When a value changes. It is only known to one session.
+    /// When a value changes. Only the debugger of one session knows what the
+    /// `id` means.
     Data {
         name: String,
         id: String,
+        session: u64,
     },
 }
 

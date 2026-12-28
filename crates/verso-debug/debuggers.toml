@@ -7,18 +7,28 @@
 #
 # These can be used in commands and requests. What is unknown leaves out the
 # entry that asks for it.
-#   ${program} ${args} ${folder} ${environment}  what to debug
+#   ${program} ${args} ${folder}                 what to debug
+#   ${module}                                    what to debug instead of a
+#                                                program, as in `python -m`
+#   ${environment}                               what to add to the environment
+#   ${full_environment}                          all of it, for debuggers that
+#                                                start with an empty one
 #   ${pid}                                       the process to attach to
-#   ${project}                                   the folder of the project
+#   ${project}                                   the folder of the project, which
+#                                                can be below the one that is open
 #   ${terminal}                                  the file of a terminal for the
 #                                                program, not on Windows
 #   ${port}                                      a free port, for `connect`
 # and what a command under `values` prints.
+#
+# `check` is a command that only works if everything needed is installed.
+# `libraries` names folders in a project whose code comes from elsewhere.
 
 [[debugger]]
 name = "LLDB for Rust"
 command = ["lldb-dap", "lldb-vscode"]
 languages = ["rust"]
+libraries = [".cargo"]
 install = "It is part of LLVM, often in a package named lldb."
 
 [debugger.values]
@@ -53,6 +63,7 @@ said = "panicked at"
 name = "LLDB"
 command = ["lldb-dap", "lldb-vscode"]
 languages = ["cpp", "c"]
+libraries = ["_deps"]
 install = "It is part of LLVM, often in a package named lldb."
 
 [debugger.launch]
@@ -74,13 +85,14 @@ args = ["-q", "-i", "dap", "--init-eval-command=set inferior-tty ${terminal}"]
 # Older ones do not speak the protocol.
 check = ["gdb", "--batch", "-ex", "python import gdb.dap"]
 languages = ["rust"]
+libraries = [".cargo"]
 install = "It needs GDB 14 or later and comes with Rust, but not on Windows."
 
 [debugger.launch]
 program = "${program}"
 args = "${args}"
 cwd = "${folder}"
-env = "${environment}"
+env = "${full_environment}"
 
 [debugger.attach]
 pid = "${pid}"
@@ -96,13 +108,14 @@ command = "gdb"
 args = ["-q", "-i", "dap", "--init-eval-command=set inferior-tty ${terminal}"]
 check = ["gdb", "--batch", "-ex", "python import gdb.dap"]
 languages = ["cpp", "c"]
+libraries = ["_deps"]
 install = "It has to be version 14 or later."
 
 [debugger.launch]
 program = "${program}"
 args = "${args}"
 cwd = "${folder}"
-env = "${environment}"
+env = "${full_environment}"
 
 [debugger.attach]
 pid = "${pid}"
@@ -113,6 +126,7 @@ command = "codelldb"
 args = ["--port", "${port}"]
 connect = "127.0.0.1:${port}"
 languages = ["rust", "cpp", "c"]
+libraries = [".cargo", "_deps"]
 install = "It is at https://github.com/vadimcn/codelldb."
 
 [debugger.launch]
@@ -139,11 +153,13 @@ command = [
 args = ["-m", "debugpy.adapter"]
 check = ["${command}", "-c", "import debugpy"]
 languages = ["python"]
+libraries = [".venv", "venv", "site-packages"]
 install = "Install the package debugpy for the Python of the project."
 
 [debugger.launch]
 python = "${command}"
 program = "${program}"
+module = "${module}"
 args = "${args}"
 cwd = "${folder}"
 env = "${environment}"
@@ -160,6 +176,7 @@ command = "dlv"
 args = ["dap", "--listen=127.0.0.1:${port}"]
 connect = "127.0.0.1:${port}"
 languages = ["go"]
+libraries = ["vendor"]
 install = "It is at https://github.com/go-delve/delve."
 
 [debugger.launch]

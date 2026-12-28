@@ -9,7 +9,7 @@ mod screen;
 
 pub use colors::Palette;
 pub use keys::{Button, Held, Mouse, What};
-pub use program::Lent;
+pub use program::{Lent, Started};
 pub use screen::{Cursor, Row, Shape, Span, Spot, Step, Style, View};
 
 use alacritty_terminal::event::Event;
@@ -67,7 +67,14 @@ impl Terminal {
         command: &Command,
         heard: &mut dyn FnMut(Vec<String>),
     ) -> Result<bool, String> {
-        program::run(self, command, heard)
+        let started = self.start(command)?;
+        Ok(started.is_some_and(|started| started.show(heard)))
+    }
+
+    /// Only starts a program. Fails if that was not possible, and returns
+    /// `None` if the terminal was stopped already.
+    pub fn start(&self, command: &Command) -> Result<Option<Started>, String> {
+        program::start(self, command)
     }
 
     /// Lets a program use it that something else starts, such as a debugger.

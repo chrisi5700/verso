@@ -667,6 +667,7 @@ impl System for CMake {
             return Ok(vec![Program {
                 name: name.into_owned(),
                 path,
+                module: None,
                 arguments: step.arguments.clone(),
                 folder: step.folder.clone(),
                 environment: BTreeMap::new(),
@@ -695,6 +696,7 @@ impl System for CMake {
             Some(Program {
                 name: test["name"].as_str()?.to_owned(),
                 path,
+                module: None,
                 arguments: command.map(str::to_owned).collect(),
                 folder: folder.map_or(step.folder.clone(), PathBuf::from),
                 environment: set

@@ -3,10 +3,11 @@
 use crate::Session;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// More elements than this are divided into groups.
 const GROUP: usize = 100;
-/// Longer values are cut.
+/// Longer values are cut where they are shown.
 const LONGEST: usize = 500;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -31,19 +32,23 @@ impl Variable {
         let some = |key: &str| Some(text(key)).filter(|text| !text.is_empty());
         let attributes = value["presentationHint"]["attributes"].as_array();
         let mut attributes = attributes.into_iter().flatten();
-        let shown = some("value").or(some("result")).unwrap_or_default();
         Self {
             name: text("name"),
-            value: match shown.char_indices().nth(LONGEST) {
-                Some((at, _)) => format!("{}\u{2026}", &shown[..at]),
-                None => shown,
-            },
+            value: some("value").or(some("result")).unwrap_or_default(),
             kind: text("type"),
             reference: value["variablesReference"].as_i64().unwrap_or(0),
             indexed: value["indexedVariables"].as_u64().unwrap_or(0) as usize,
             expression: some("evaluateName"),
             memory: some("memoryReference"),
             read_only: attributes.any(|attribute| attribute == "readOnly"),
+        }
+    }
+
+    /// The value, or the start of a long one.
+    pub fn shown(&self) -> String {
+        match self.value.char_indices().nth(LONGEST) {
+            Some((at, _)) => format!("{}\u{2026}", &self.value[..at]),
+            None => self.value.clone(),
         }
     }
 }
@@ -165,10 +170,19 @@ impl Outline<'_> {
             self.list(path, depth, reference, None);
             return;
         }
-        // What is not an element, such as the size.
-        self.list(path, depth, reference, Some(("named", 0, 0)));
-        for start in (0..indexed).step_by(GROUP) {
-            let count = GROUP.min(indexed - start);
+        self.groups(path, depth, reference, 0..indexed);
+    }
+
+    /// Divides many elements into a few groups, which are divided again. The
+    /// number can be anything if the list is not initialized yet. Parts that
+    /// are no elements are left out, as debuggers send all of them if asked.
+    fn groups(&mut self, path: &str, depth: usize, reference: i64, all: Range<usize>) {
+        let mut size = GROUP;
+        while all.len().div_ceil(size) > GROUP {
+            size *= GROUP;
+        }
+        for start in all.clone().step_by(size) {
+            let count = size.min(all.end - start);
             let name = format!("[{start}..{}]", start + count - 1);
             let path = format!("{path}/{name}");
             let open = self.wanted.open.contains(&path);
@@ -185,20 +199,17 @@ impl Outline<'_> {
                     ..Variable::default()
                 },
             });
-            if open {
-                let part = Some(("indexed", start, count));
-                self.list(&path, depth + 1, reference, part);
+            match open {
+                true if count > GROUP => {
+                    self.groups(&path, depth + 1, reference, start..start + count);
+                }
+                true => self.list(&path, depth + 1, reference, Some((start, count))),
+                false => {}
             }
         }
     }
 
-    fn list(
-        &mut self,
-        path: &str,
-        depth: usize,
-        reference: i64,
-        part: Option<(&'static str, usize, usize)>,
-    ) {
+    fn list(&mut self, path: &str, depth: usize, reference: i64, part: Option<(usize, usize)>) {
         match self.session.variables(reference, part) {
             Ok(variables) => {
                 let mut used = HashMap::new();

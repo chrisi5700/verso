@@ -363,6 +363,7 @@ impl System for Cargo {
             environment.extend(library_paths(&folders));
             Some(Program {
                 name: message["target"]["name"].as_str()?.to_owned(),
+                module: None,
                 arguments: arguments.clone(),
                 // As Cargo does it itself.
                 folder: match tests {

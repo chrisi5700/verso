@@ -175,6 +175,9 @@ OpenRouter. Everything must also work without a model.
 - [ ] Try the debugger on a real Windows and macOS.
 - [ ] Debuggers that start sessions of their own for child processes, such as
       the one for JavaScript.
+- [ ] Debugging all tests leaves out doctests of Rust, and settings of CTest such
+      as `ENVIRONMENT_MODIFICATION` and `WILL_FAIL`.
+- [ ] Show code that only the debugger has (`sourceReference`).
 
 ## 8. Branches, worktrees and pull requests (US16)
 

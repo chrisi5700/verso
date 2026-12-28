@@ -39,6 +39,7 @@ mod runs;
 mod search;
 mod settings;
 mod settings_page;
+mod sources;
 mod status;
 mod tabs;
 mod terminal;

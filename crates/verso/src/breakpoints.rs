@@ -195,12 +195,19 @@ impl Breakpoints {
                 lines.map(|line| line.trim_end_matches('\r')).collect()
             });
             let before = *line;
-            *line = edits.iter().fold(*line, |line, edit| shift(line, *edit));
+            // Typed into the line itself, so another one with the text it had
+            // is not the one that was meant.
+            let mut typed = false;
+            *line = edits.iter().fold(*line, |line, edit| {
+                typed |= (edit.start, edit.old, edit.new) == (line, 1, 1);
+                shift(line, *edit)
+            });
             *line = (*line).min(lines.len() - 1);
             let quote = self.quotes.entry(breakpoint.id).or_default();
             if lines[*line] != quote.as_str() {
                 // Another text on the same line means that it was edited.
-                let found = locate(lines, quote, *line).filter(|_| !quote.trim().is_empty());
+                let found = locate(lines, quote, *line);
+                let found = found.filter(|_| !typed && !quote.trim().is_empty());
                 *line = found.unwrap_or(*line);
                 *quote = lines[*line].to_owned();
             }
@@ -253,6 +260,7 @@ impl VersoWindow {
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
                 self.breakpoints.follow(&path, &text, &[]);
+                self.see_source(&path, &Arc::new(text));
             }
         }
     }
@@ -346,8 +354,9 @@ impl VersoWindow {
                     // It is written again with the next change at the latest.
                     let _ = self.breakpoints.write();
                 }
-                self.breakpoints.synced = Some((tab, text));
+                self.breakpoints.synced = Some((tab, text.clone()));
             }
+            self.see_source(path, &text);
         }
         let gutter = path.map(|path| self.gutter(&path, cx)).unwrap_or_default();
         self.code_mut().gutter = gutter;
@@ -367,7 +376,8 @@ impl VersoWindow {
         gutter
     }
 
-    /// Looks for the debuggers that are installed.
+    /// Looks for the debuggers that are installed. This also happens when a
+    /// project is opened, so it must not start anything that belongs to it.
     pub(crate) fn look_for_debuggers(&mut self, cx: &mut Context<Self>) {
         let root = self.repository.root().to_owned();
         let debuggers = settings::get(cx).debuggers();
@@ -376,7 +386,7 @@ impl VersoWindow {
             let languages = verso_run::languages(&root).into_iter();
             let offers = languages.map(|language| {
                 let all = debuggers.for_language(language).map(|debugger| {
-                    let missing = debugger.installed(&root).err();
+                    let missing = debugger.found(&root).err();
                     (debugger.name.clone(), missing)
                 });
                 let all: Vec<_> = all.collect();
@@ -394,7 +404,7 @@ impl VersoWindow {
             let mut names: Vec<_> = offers.iter().filter_map(|o| o.current.clone()).collect();
             if offers.is_empty() {
                 let all = debuggers.all.iter();
-                let all = all.filter(|debugger| debugger.installed(&root).is_ok());
+                let all = all.filter(|debugger| debugger.found(&root).is_ok());
                 names.extend(all.map(|debugger| debugger.name.clone()));
             }
             names.retain(|name| debuggers.named(name).is_some_and(|d| d.can_attach()));
@@ -964,6 +974,14 @@ mod tests {
             let path = view.path_for_breakpoints().unwrap();
             view.toggle_breakpoint(path, 4, window, cx);
         });
+        // Typing in one of two equal lines does not move it to the other.
+        view.update(cx, |view, _| view.code_mut().go_to(0..0));
+        cx.simulate_keystrokes("down down down");
+        cx.simulate_input("y");
+        settle(cx);
+        view.read_with(cx, |view, _| assert_eq!(lines(view), [3, 5, 4]));
+        cx.simulate_keystrokes("ctrl-s");
+        settle(cx);
         std::fs::write(root.join("a.txt"), "new\nnewer\nthree\nlast\n").unwrap();
         cx.executor().advance_clock(REFRESH);
         settle(cx);
@@ -1013,6 +1031,7 @@ mod tests {
         first.marks().add(At::Data {
             name: "x".into(),
             id: "1".into(),
+            session: 1,
         });
         first.chosen.insert("rust".into(), "Mine".into());
         first.write().unwrap();

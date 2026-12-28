@@ -44,6 +44,9 @@ pub struct Debugger {
     pub(crate) attach: Option<Map<String, Value>>,
     #[serde(default)]
     pub exceptions: Vec<Exceptions>,
+    /// Folders in a project whose code comes from elsewhere.
+    #[serde(default)]
+    pub(crate) libraries: Vec<String>,
 }
 
 /// A kind of exception that is found by the functions that raise it.
@@ -215,9 +218,23 @@ impl Debuggers {
 }
 
 impl Debugger {
+    /// Whether it seems to be there, or else what is missing. Unlike
+    /// [`Self::installed`] this never starts what belongs to the project, as
+    /// opening one must not run its code.
+    pub fn found(&self, project: &Path) -> Result<(), String> {
+        match self.program(project)? {
+            Some(program) if program.starts_with(project) => Ok(()),
+            _ => self.installed(project),
+        }
+    }
+
     /// Whether it can be used, or else what is missing.
     pub fn installed(&self, project: &Path) -> Result<(), String> {
         let command = self.program(project)?;
+        // Some look for what they need in the current folder first, so it must
+        // not be the one of the project.
+        let folder = command.as_ref().and_then(|command| command.parent());
+        let folder = folder.unwrap_or(Path::new("/")).to_owned();
         let mut blanks = Blanks::new();
         blanks.insert("project".into(), project.display().to_string().into());
         if let Some(command) = command {
@@ -228,7 +245,7 @@ impl Debugger {
             return Ok(());
         };
         let mut check = background_command(program);
-        check.args(args).current_dir(project).stdin(Stdio::null());
+        check.args(args).current_dir(folder).stdin(Stdio::null());
         match check.output() {
             Ok(output) if output.status.success() => Ok(()),
             _ => Err(self.missing(&format!("`{}` does not work", self.check.join(" ")))),
@@ -352,5 +369,28 @@ mod tests {
         assert_eq!(missing, "Mine: no-such-debugger was not found. Ask me.");
         assert!(all.choose("cobol", None, project).is_err());
         assert!(Debuggers::parse("[[debugger]]\nname = 3").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn looking_for_debuggers_runs_nothing_of_the_project() {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path();
+        let ran = project.join("ran");
+        let own = project.join("tool");
+        std::fs::write(&own, format!("#!/bin/sh\npwd > '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = "[[debugger]]\nname = \"Own\"\ncommand = \"${project}/tool\"\n\
+                    check = [\"${command}\"]\nlanguages = [\"x\"]\n\
+                    [[debugger]]\nname = \"Other\"\ncommand = \"sh\"\n\
+                    check = [\"${command}\", \"-c\", \"test ! -e tool\"]\nlanguages = [\"x\"]";
+        let all = Debuggers::parse(text).unwrap();
+        assert_eq!(all.named("Own").unwrap().found(project), Ok(()));
+        assert!(!ran.exists());
+        // Others are tried, but not inside the project.
+        assert_eq!(all.named("Other").unwrap().found(project), Ok(()));
+        // It is asked for once something is debugged.
+        assert!(all.choose("x", None, project).is_ok() && ran.exists());
     }
 }

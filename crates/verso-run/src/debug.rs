@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 pub struct Program {
     /// For people.
     pub name: String,
+    /// Empty if there is a module instead.
     pub path: PathBuf,
+    /// What an interpreter finds by its name instead of a path.
+    pub module: Option<String>,
     pub arguments: Vec<String>,
     pub folder: PathBuf,
     /// What is set besides everything that Verso has itself.

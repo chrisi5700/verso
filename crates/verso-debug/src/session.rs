@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -22,12 +22,17 @@ const END: Duration = Duration::from_secs(4);
 /// How long what the program says may take to arrive after it stopped.
 const SAID: Duration = Duration::from_millis(300);
 const CONSOLE_LINES: usize = 5000;
+/// Stands for the line to run to among the breakpoints.
+const ONCE: u64 = u64::MAX;
 
 /// What to debug.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Launch {
         program: String,
+        /// What the program is asked to run instead of a file, such as a
+        /// module of a language. Then `program` means nothing.
+        module: Option<String>,
         arguments: Vec<String>,
         folder: PathBuf,
         environment: BTreeMap<String, String>,
@@ -38,7 +43,10 @@ pub enum Target {
 pub struct Setup {
     pub debugger: Debugger,
     pub target: Target,
+    /// What counts as the code of the project.
     pub project: PathBuf,
+    /// The part of it that is debugged, if it has several.
+    pub folder: PathBuf,
     pub marks: Marks,
 }
 
@@ -49,8 +57,9 @@ pub trait Host: Send + Sync {
     fn changed(&self);
     /// The program wrote this, and has no terminal of its own.
     fn output(&self, text: &str);
-    /// Starts a program in a terminal without waiting for its end.
-    fn run_in_terminal(&self, command: Command) -> Result<(), String>;
+    /// Starts a program in a terminal without waiting for its end. Returns its
+    /// number if that is known.
+    fn run_in_terminal(&self, command: Command) -> Result<Option<u32>, String>;
     /// The file of a terminal that the program can use.
     fn terminal(&self) -> Option<PathBuf>;
     /// All output so far.
@@ -200,9 +209,10 @@ struct Sent {
     ready: bool,
 }
 
-type Part = (i64, Option<(&'static str, usize, usize)>);
+type Part = (i64, Option<(usize, usize)>);
 
 struct Inner {
+    id: u64,
     setup: Setup,
     host: Arc<dyn Host>,
     state: Mutex<State>,
@@ -225,6 +235,11 @@ fn text(value: &Value) -> Option<String> {
     text.map(|text| text.trim().to_owned())
 }
 
+/// Some call every stop after a breakpoint of their own.
+fn useful(text: &str) -> bool {
+    !text.to_lowercase().starts_with("breakpoint ")
+}
+
 /// Lines start at one between here and the debugger.
 fn line(value: &Value) -> Option<usize> {
     value.as_u64()?.checked_sub(1).map(|line| line as usize)
@@ -232,7 +247,9 @@ fn line(value: &Value) -> Option<usize> {
 
 impl Session {
     pub fn new(setup: Setup, host: Arc<dyn Host>) -> Self {
+        static LAST: AtomicU64 = AtomicU64::new(0);
         Self(Arc::new(Inner {
+            id: LAST.fetch_add(1, Ordering::Relaxed) + 1,
             marks: Mutex::new(setup.marks.clone()),
             setup,
             host,
@@ -246,6 +263,11 @@ impl Session {
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.0.state)
+    }
+
+    /// Tells it from all others.
+    pub fn id(&self) -> u64 {
+        self.0.id
     }
 
     pub fn debugger(&self) -> &Debugger {
@@ -310,18 +332,22 @@ impl Session {
         let Setup {
             debugger,
             target,
-            project,
+            folder: project,
             ..
         } = &self.0.setup;
         let mut blanks = Blanks::new();
         let (request, template) = match target {
             Target::Launch {
                 program,
+                module,
                 arguments,
                 folder,
                 environment,
             } => {
-                blanks.insert("program".into(), program.clone().into());
+                match module {
+                    Some(module) => blanks.insert("module".into(), module.clone().into()),
+                    None => blanks.insert("program".into(), program.clone().into()),
+                };
                 blanks.insert("args".into(), arguments.clone().into());
                 blanks.insert("folder".into(), folder.display().to_string().into());
                 blanks.insert("environment".into(), json!(environment));
@@ -359,7 +385,14 @@ impl Session {
             command.args(args).current_dir(project);
             command
         });
-        let started = Client::start(command, address.as_deref())?;
+        if self.is_stopping() {
+            return Ok(());
+        }
+        let started = Client::start(command, address.as_deref(), &|| self.is_stopping());
+        let started = match started {
+            Err(_) if self.is_stopping() => return Ok(()),
+            started => started?,
+        };
         let client = started.client;
         *lock(&self.0.client) = Some(client.clone());
         let worse = |problem: String| match client.last_words() {
@@ -386,8 +419,40 @@ impl Session {
                 "supportsMemoryEvent": true, "supportsANSIStyling": false,
             }),
         );
-        self.note_capabilities(&can.map_err(&worse)?);
-        client.tell(request, Value::Object(fill_map(template, &blanks)));
+        let can = match can {
+            Err(_) if self.is_stopping() => return Ok(()),
+            can => can.map_err(&worse)?,
+        };
+        self.note_capabilities(&can);
+        if let Target::Launch { environment, .. } = target {
+            let mut all: BTreeMap<_, _> = std::env::vars_os()
+                .filter_map(|(name, value)| {
+                    Some((name.into_string().ok()?, value.into_string().ok()?))
+                })
+                .collect();
+            if own_terminal {
+                all.insert("TERM".into(), "xterm-256color".into());
+            }
+            all.extend(environment.clone());
+            blanks.insert("full_environment".into(), json!(all));
+        }
+        let arguments = Value::Object(fill_map(template, &blanks));
+        // Keys and passwords are often in the environment.
+        for name in ["environment", "full_environment"] {
+            if let Some(Value::Object(all)) = blanks.get_mut(name) {
+                all.values_mut()
+                    .for_each(|value| *value = "\u{2026}".into());
+            }
+        }
+        let shown = Value::Object(fill_map(template, &blanks));
+        {
+            // Held, so that stopping either prevents this or comes after it.
+            let _client = lock(&self.0.client);
+            if self.is_stopping() {
+                return Ok(());
+            }
+            client.tell_secretly(request, arguments, shown);
+        }
 
         // Some never say that the program is gone, but only that it ended.
         let mut until: Option<Instant> = None;
@@ -415,7 +480,12 @@ impl Session {
                     "output" => self.note_output(&body, own_terminal),
                     event => self.note_event(event, &body),
                 },
-                Incoming::Answer("disconnect", _) => return Ok(()),
+                Incoming::Answer("disconnect", answer) => {
+                    if answer.is_err() {
+                        client.kill();
+                    }
+                    return Ok(());
+                }
                 Incoming::Answer(command, Err(problem)) if !self.is_stopping() => {
                     let _ = client.ask("disconnect", json!({}));
                     let hint = match command {
@@ -424,6 +494,9 @@ impl Session {
                     };
                     return Err(worse(format!("{problem}{hint}")));
                 }
+                // There is nothing to stop.
+                Incoming::Answer(command, Err(_)) if command == request => return Ok(()),
+                Incoming::Answer(_, Err(_)) => {}
                 Incoming::Answer(..) => self.change(|state| {
                     if state.phase == Phase::Starting {
                         state.phase = Phase::Running;
@@ -484,7 +557,8 @@ impl Session {
         }
     }
 
-    fn send_marks(&self, sent: &mut Sent, exceptions: bool) {
+    /// Returns what became of the line to run to.
+    fn send_marks(&self, sent: &mut Sent, exceptions: bool) -> Option<Accepted> {
         let marks = self.marks();
         let can = |name: &str| self.state().can(name);
         let conditions = can("supportsConditionalBreakpoints");
@@ -545,6 +619,10 @@ impl Session {
                     wanted.insert("name".into(), name.clone().into());
                     functions.push((breakpoint.id, wanted.into()));
                 }
+                At::Data { session, .. } if *session != self.0.id => {
+                    let message = "It belongs to another program that is being debugged.";
+                    accepted.insert(breakpoint.id, refuse(message));
+                }
                 At::Data { id, .. } if can("supportsDataBreakpoints") => {
                     wanted.insert("dataId".into(), id.clone().into());
                     wanted.insert("accessType".into(), "write".into());
@@ -561,7 +639,7 @@ impl Session {
             }
         }
         if let Some((path, line)) = &sent.once {
-            let once = (0, json!({ "line": line + 1 }));
+            let once = (ONCE, json!({ "line": line + 1 }));
             lines.entry(path.clone()).or_default().push(once);
         }
 
@@ -649,7 +727,9 @@ impl Session {
             }
         }
         accepted.remove(&0);
+        let once = accepted.remove(&ONCE);
         self.change(|state| state.accepted = accepted);
+        once
     }
 
     fn note_output(&self, body: &Value, own_terminal: bool) {
@@ -711,15 +791,45 @@ impl Session {
                 self.change(|state| state.progress = title);
             }
             "progressEnd" => self.change(|state| state.progress = None),
-            "invalidated" | "memory" => self.forget_values(),
+            "memory" => self.forget_values(),
+            "invalidated" => {
+                let areas = body["areas"].as_array().filter(|areas| !areas.is_empty());
+                let calls =
+                    |area: &Value| matches!(area.as_str(), Some("all" | "stacks" | "threads"));
+                if areas.is_none_or(|areas| areas.iter().any(calls)) {
+                    self.read_frames_again();
+                }
+                self.forget_values();
+            }
             _ => {}
         }
     }
 
     /// Has everything read again.
     fn forget_values(&self) {
-        lock(&self.0.values).clear();
-        self.change(|state| state.version += 1);
+        self.change(|state| {
+            lock(&self.0.values).clear();
+            state.version += 1;
+        });
+    }
+
+    /// Reads the calls again, whose numbers may mean nothing any more.
+    fn read_frames_again(&self) {
+        let (thread, stops) = {
+            let state = self.state();
+            if !state.is_stopped() {
+                return;
+            }
+            (state.thread, state.stops)
+        };
+        let (frames, more) = self.read_frames(thread, 0);
+        self.change(|state| {
+            if state.is_stopped() && state.stops == stops && state.thread == thread {
+                state.frame = state.frame.min(frames.len().saturating_sub(1));
+                state.frames = frames;
+                state.more = more;
+            }
+        });
     }
 
     fn note_stop(&self, body: &Value) {
@@ -754,8 +864,8 @@ impl Session {
                 own.or(frames.iter().position(known)).unwrap_or(0)
             }
         };
-        lock(&self.0.values).clear();
         self.change(|state| {
+            lock(&self.0.values).clear();
             state.phase = Phase::Stopped;
             state.threads = threads;
             state.thread = thread;
@@ -776,7 +886,14 @@ impl Session {
         kind: Option<(String, Option<String>)>,
     ) -> Stop {
         if let Some((title, said)) = kind {
-            let text = said.and_then(|said| self.message_after(&said));
+            let text = match said {
+                Some(said) => self.message_after(&said),
+                None => {
+                    let known = text(&body["text"]).or(text(&body["description"]));
+                    let known = known.filter(|known| *known != title);
+                    self.exception_message(thread, &title, known)
+                }
+            };
             return Stop {
                 title,
                 text,
@@ -784,10 +901,8 @@ impl Session {
             };
         }
         let reason = body["reason"].as_str().unwrap_or_default();
-        // Some call every stop after a breakpoint of their own.
-        let useful = |text: &String| !text.to_lowercase().starts_with("breakpoint ");
-        let description = text(&body["description"]).filter(useful);
-        let detail = text(&body["text"]).filter(useful);
+        let description = text(&body["description"]).filter(|text| useful(text));
+        let detail = text(&body["text"]).filter(|text| useful(text));
         let bad = matches!(reason, "exception" | "signal");
         let title = match reason {
             "breakpoint" => "Breakpoint".into(),
@@ -807,24 +922,41 @@ impl Session {
                 }),
         };
         let mut message = detail.or(description).filter(|text| *text != title);
-        if bad && self.state().can("supportsExceptionInfoRequest") {
-            let info = self.ask("exceptionInfo", json!({ "threadId": thread }));
-            let info = info.unwrap_or_default();
-            let details = &info["details"];
-            let kind = text(&details["typeName"]).or(text(&info["exceptionId"]));
-            let words = text(&details["message"]).or(text(&info["description"]));
-            let words = words.filter(useful).filter(|words| *words != title);
-            message = match (kind.filter(|_| words.is_some()), words) {
-                (Some(kind), Some(words)) if !words.contains(&kind) && kind != "signal" => {
-                    Some(format!("{kind}: {words}"))
-                }
-                (_, words) => words.or(message),
-            };
+        if bad {
+            message = self.exception_message(thread, &title, message);
         }
         Stop {
             title,
             text: message,
             bad,
+        }
+    }
+
+    /// What the debugger knows about an exception besides `title`, or else
+    /// `known`.
+    fn exception_message(
+        &self,
+        thread: Option<i64>,
+        title: &str,
+        known: Option<String>,
+    ) -> Option<String> {
+        let known = known.filter(|text| useful(text));
+        if !self.state().can("supportsExceptionInfoRequest") {
+            return known;
+        }
+        let info = self.ask("exceptionInfo", json!({ "threadId": thread }));
+        let info = info.unwrap_or_default();
+        let details = &info["details"];
+        let kind = text(&details["typeName"]).or(text(&info["exceptionId"]));
+        let words = text(&details["message"]).or(text(&info["description"]));
+        let words = words
+            .filter(|text| useful(text))
+            .filter(|words| words != title);
+        match (kind.filter(|_| words.is_some()), words) {
+            (Some(kind), Some(words)) if !words.contains(&kind) && kind != "signal" => {
+                Some(format!("{kind}: {words}"))
+            }
+            (_, words) => words.or(known),
         }
     }
 
@@ -866,7 +998,10 @@ impl Session {
         let wanted = json!({ "threadId": thread, "startFrame": start, "levels": FRAMES });
         let answer = self.ask("stackTrace", wanted).unwrap_or_default();
         let list = answer["stackFrames"].as_array();
-        let project = &self.0.setup.project;
+        let Setup {
+            project, debugger, ..
+        } = &self.0.setup;
+        let own = |path: &PathBuf| is_own(project, &debugger.libraries, path);
         let frames = list.into_iter().flatten().map(|frame| {
             let path = text(&frame["source"]["path"]).map(PathBuf::from);
             let path = path.filter(|path| path.is_file());
@@ -875,7 +1010,7 @@ impl Session {
                 name: text(&frame["name"]).unwrap_or_else(|| "?".into()),
                 line: line(&frame["line"]).filter(|_| path.is_some()),
                 address: text(&frame["instructionPointerReference"]),
-                own: path.as_ref().is_some_and(|path| is_own(project, path)),
+                own: path.as_ref().is_some_and(own),
                 path,
             }
         });
@@ -890,13 +1025,13 @@ impl Session {
 
     /// Reads the calls before those that are known.
     pub fn read_more_frames(&self) {
-        let (thread, start) = {
+        let (thread, start, stops) = {
             let state = self.state();
-            (state.thread, state.frames.len())
+            (state.thread, state.frames.len(), state.stops)
         };
         let (frames, more) = self.read_frames(thread, start);
         self.change(|state| {
-            if state.thread == thread && state.frames.len() == start {
+            if (state.thread, state.frames.len(), state.stops) == (thread, start, stops) {
                 state.frames.extend(frames);
                 state.more = more;
             }
@@ -905,9 +1040,10 @@ impl Session {
 
     /// Shows what another thread does.
     pub fn show_thread(&self, id: i64) {
+        let stops = self.state().stops;
         let (frames, more) = self.read_frames(Some(id), 0);
         self.change(|state| {
-            if !state.is_stopped() {
+            if !state.is_stopped() || state.stops != stops {
                 return;
             }
             let own = frames.iter().position(|frame| frame.own);
@@ -980,7 +1116,15 @@ impl Session {
         {
             let mut sent = lock(&self.0.sent);
             sent.once = Some((path.to_owned(), line));
-            self.send_marks(&mut sent, false);
+            let once = self.send_marks(&mut sent, false);
+            if !once.as_ref().is_some_and(|once| once.good) {
+                // It would run on without an end.
+                sent.once = None;
+                self.send_marks(&mut sent, false);
+                let why = once.and_then(|once| once.message);
+                let why = why.map(|why| format!(" {why}")).unwrap_or_default();
+                return Err(format!("The program cannot stop at this line.{why}"));
+            }
         }
         self.step(Step::Continue, None, false)
     }
@@ -1062,28 +1206,30 @@ impl Session {
     pub(crate) fn variables(
         &self,
         reference: i64,
-        part: Option<(&'static str, usize, usize)>,
+        part: Option<(usize, usize)>,
     ) -> Result<Arc<Vec<Variable>>, String> {
         if let Some(known) = lock(&self.0.values).get(&(reference, part)) {
             return Ok(known.clone());
         }
         let version = self.state().version;
         let mut arguments = json!({ "variablesReference": reference });
-        if let Some((filter, start, count)) = part {
-            arguments["filter"] = filter.into();
-            if count > 0 {
-                arguments["start"] = start.into();
-                arguments["count"] = count.into();
-            }
+        if let Some((start, count)) = part {
+            arguments["filter"] = "indexed".into();
+            arguments["start"] = start.into();
+            arguments["count"] = count.into();
         }
         let mut answer = self.ask("variables", arguments)?;
         let variables = answer["variables"].take();
         let variables = variables.as_array().into_iter().flatten();
+        let variables = variables.take(part.map_or(usize::MAX, |(_, count)| count));
         let variables = Arc::new(variables.map(Variable::read).collect::<Vec<_>>());
-        if self.state().version == version {
+        // Held until it is kept, as what is known is cleared with this.
+        let state = self.state();
+        if state.version == version {
             let known = variables.clone();
             lock(&self.0.values).insert((reference, part), known);
         }
+        drop(state);
         Ok(variables)
     }
 
@@ -1193,13 +1339,20 @@ impl Session {
         Ok(list.collect())
     }
 
-    /// Some bytes from an address on. Fewer if the rest cannot be read.
-    pub fn read_memory(&self, address: &str, offset: i64, count: usize) -> Result<Vec<u8>, String> {
+    /// Some bytes from an address on, and where they are if the debugger says
+    /// so. Fewer if the rest cannot be read.
+    pub fn read_memory(
+        &self,
+        address: &str,
+        offset: i64,
+        count: usize,
+    ) -> Result<(Option<String>, Vec<u8>), String> {
         let answer = self.ask(
             "readMemory",
             json!({ "memoryReference": address, "offset": offset, "count": count }),
         )?;
-        Ok(decode(answer["data"].as_str().unwrap_or_default()))
+        let bytes = decode(answer["data"].as_str().unwrap_or_default());
+        Ok((text(&answer["address"]), bytes))
     }
 
     /// Does what the debugger asks for.
@@ -1232,7 +1385,11 @@ impl Session {
             }
             None => Err("There is nothing to run.".into()),
         };
-        client.answer(&request, started.map(|()| json!({})));
+        let body = |id| match id {
+            Some(id) => json!({ "processId": id }),
+            None => json!({}),
+        };
+        client.answer(&request, started.map(body));
     }
 }
 
@@ -1246,13 +1403,13 @@ fn read_accepted(value: &Value) -> Accepted {
 }
 
 /// Whether a file is part of a project, and not of something it uses.
-fn is_own(project: &Path, path: &Path) -> bool {
+fn is_own(project: &Path, libraries: &[String], path: &Path) -> bool {
     let below = path.strip_prefix(project);
     below.is_ok_and(|below| {
         let mut parts = below.components();
         !parts.any(|part| {
-            let part = part.as_os_str().to_string_lossy();
-            ["node_modules", "site-packages", ".venv", "_deps", ".cargo"].contains(&&*part)
+            let part = part.as_os_str();
+            libraries.iter().any(|library| part == &library[..])
         })
     })
 }
