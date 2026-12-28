@@ -15,4 +15,5 @@ toml = "1"
 verso-core.workspace = true
 
 [dev-dependencies]
+dunce = "1"
 tempfile.workspace = true
