@@ -126,16 +126,16 @@ fn a_commit_has_only_what_was_chosen() {
         RepoPath::new("new [1].txt"),
         RepoPath::new("gone.txt"),
     ]);
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(commit(&root, "main", "Two", &files).unwrap_err(), "no");
-        assert_eq!(git(&root, &["status", "--short"]), status);
-        std::fs::remove_file(&hook).unwrap();
     }
+    assert_eq!(commit(&root, "main", "Two", &files).unwrap_err(), "no");
+    assert_eq!(git(&root, &["status", "--short"]), status);
+    std::fs::remove_file(&hook).unwrap();
     let made = commit(&root, "main", "# Two\n\nText\n", &files).unwrap();
     assert_eq!(git(&root, &["rev-parse", "HEAD"]), made);
     assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "# Two");
