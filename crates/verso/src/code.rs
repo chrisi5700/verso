@@ -6,6 +6,7 @@ use crate::comments::{Note, note_row};
 use crate::debug::stopped_color;
 use crate::document::{Change, Derived, Document};
 use crate::html_view::is_html;
+use crate::media::{MediaView, is_svg};
 use crate::rendered::{Page, is_markdown};
 use crate::reviewed::Reviewed;
 use crate::runs::run_mark;
@@ -15,9 +16,9 @@ use crate::window::{
     icon_segment, list_row, muted, panel_heading, segment, segments,
 };
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, IntoElement, ListHorizontalSizingBehavior,
-    ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window, div, font, point,
-    prelude::*, px, uniform_list,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement,
+    ListHorizontalSizingBehavior, ScrollStrategy, SharedString, StyledText,
+    UniformListScrollHandle, Window, div, font, point, prelude::*, px, uniform_list,
 };
 use gpui_component::scroll::{ScrollableElement, ScrollbarAxis};
 use gpui_component::tooltip::Tooltip;
@@ -82,6 +83,8 @@ enum Content {
         slow: bool,
     },
     Problem(SharedString),
+    /// A file that is not text.
+    Media(Entity<MediaView>),
     Ready(Box<Document>),
 }
 
@@ -430,7 +433,7 @@ impl CodePane {
         let document = self.document().filter(|d| d.after.exists);
         document.is_some_and(|d| {
             let path = d.path().to_string();
-            is_markdown(&path) || is_html(&path)
+            is_markdown(&path) || is_html(&path) || is_svg(&path)
         })
     }
 
@@ -450,6 +453,18 @@ impl CodePane {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn media(&self) -> Option<&Entity<MediaView>> {
+        match &self.content {
+            Content::Media(media) => Some(media),
+            _ => None,
+        }
+    }
+
+    /// Shows a file that is not text.
+    pub fn show_media(&mut self, media: Entity<MediaView>) {
+        self.content = Content::Media(media);
     }
 
     pub fn document_mut(&mut self) -> Option<&mut Document> {
@@ -797,6 +812,7 @@ impl CodePane {
             Content::Problem(problem) => {
                 return focused_notice(problem.clone(), focus).into_any_element();
             }
+            Content::Media(media) => return media.clone().into_any_element(),
             Content::Ready(document) => document,
         };
         if self.is_rendered() {
@@ -810,6 +826,12 @@ impl CodePane {
                     .flex()
                     .flex_col()
                     .children(page)
+                    .into_any_element()
+            } else if self.is_svg() {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .children(self.svg_page(focus, path, cx))
                     .into_any_element()
             } else {
                 self.page(focus, path, root.to_owned(), cx)
