@@ -25,6 +25,9 @@ pub struct Debugger {
     command: Words,
     #[serde(default)]
     args: Vec<String>,
+    /// Variables for the debugger itself, unless they are set already.
+    #[serde(default)]
+    environment: BTreeMap<String, String>,
     /// Where it listens, if it does not talk through its input and output.
     #[serde(default)]
     pub(crate) connect: Option<String>,
@@ -304,6 +307,12 @@ impl Debugger {
             }
         }
         Ok(program.map(|program| (program, fill_words(&self.args, blanks))))
+    }
+
+    /// The variables to start it with that are not set yet.
+    pub(crate) fn own_environment(&self) -> impl Iterator<Item = (&String, &String)> {
+        let all = self.environment.iter();
+        all.filter(|(name, _)| std::env::var_os(name).is_none())
     }
 
     /// Whether the program gets a terminal that Verso made for it.
