@@ -34,7 +34,7 @@ pub(crate) fn stl(bytes: &[u8]) -> Result<Soup, String> {
     });
     Ok(Soup {
         corners: corners.collect(),
-        colors: Vec::new(),
+        ..Soup::default()
     })
 }
 
@@ -54,7 +54,7 @@ fn stl_text(bytes: &[u8]) -> Result<Soup, String> {
     }
     Ok(Soup {
         corners: points.as_chunks::<3>().0.to_vec(),
-        colors: Vec::new(),
+        ..Soup::default()
     })
 }
 

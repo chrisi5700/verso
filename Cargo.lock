@@ -6457,6 +6457,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "robust"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
+
+[[package]]
 name = "ropey"
 version = "2.0.0-beta.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7178,6 +7184,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "spade"
+version = "2.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9699399fd9349b00b184f5635b074f9ec93afffef30c853f8c875b32c0f8c7fa"
+dependencies = [
+ "hashbrown 0.16.1",
+ "num-traits",
+ "robust",
+ "smallvec",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7215,6 +7233,15 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "stepwright"
+version = "0.1.0"
+source = "git+https://github.com/Huckcity/stepwright?rev=fa0e5a8eab54aff17c67a0432ff0ae152bcbe9d4#fa0e5a8eab54aff17c67a0432ff0ae152bcbe9d4"
+dependencies = [
+ "rayon",
+ "spade",
+]
 
 [[package]]
 name = "str_indices"
@@ -8890,6 +8917,7 @@ version = "0.1.0"
 dependencies = [
  "gltf",
  "rayon",
+ "stepwright",
 ]
 
 [[package]]
