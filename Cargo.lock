@@ -8781,6 +8781,7 @@ dependencies = [
 name = "verso-git"
 version = "0.1.0"
 dependencies = [
+ "dunce",
  "ignore",
  "tempfile",
  "thiserror 2.0.24",
