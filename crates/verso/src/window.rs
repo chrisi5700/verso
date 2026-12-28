@@ -31,10 +31,11 @@ use crate::watch::Watch;
 use futures::StreamExt;
 use futures::future::Either;
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EntityId, EventEmitter,
-    FocusHandle, FontWeight, IntoElement, Menu, MenuItem, MouseButton, NavigationDirection,
-    ParentElement, PathPromptOptions, Pixels, PromptLevel, Render, ScrollHandle, SharedString,
-    Stateful, Styled, Subscription, Task, Window, deferred, div, prelude::*, px, svg, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, ElementId, Entity, EntityId,
+    EventEmitter, FocusHandle, FontWeight, IntoElement, Menu, MenuItem, MouseButton,
+    NavigationDirection, ParentElement, PathPromptOptions, Pixels, PromptLevel, Render,
+    ScrollHandle, SharedString, Stateful, Styled, Subscription, Task, Window, canvas, deferred,
+    div, prelude::*, px, svg, uniform_list,
 };
 use gpui_base::{TextSelection, TextSelectionLayer};
 use gpui_component::GlobalState;
@@ -2051,7 +2052,12 @@ impl Render for VersoWindow {
                                 .border_l_1()
                                 .border_color(rgb(theme::BORDER))
                                 .child(self.chat_strip(cx))
-                                .child(div().flex_1().min_h_0().child(self.chats.current().clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .child(sized_first(self.chats.current().clone())),
+                                )
                                 .children(code.then(|| self.edge(Edge::Agent, cx))),
                         )
                     }),
@@ -2387,6 +2393,22 @@ pub(crate) fn notice(text: impl Into<SharedString>) -> impl IntoElement {
         .justify_center()
         .text_color(rgb(theme::MUTED))
         .child(text.into())
+}
+
+/// Fills the space there is, and only then lays out the content in it.
+///
+/// Rows ask what is in them how narrow it can be. A text field that grows wraps
+/// all of its text to find out, which takes most of a second for a long one.
+fn sized_first(content: impl IntoElement) -> impl IntoElement {
+    let mut content = content.into_any_element();
+    let place = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        content.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+        content
+    };
+    canvas(place, |_, mut content, window, cx| {
+        content.paint(window, cx)
+    })
+    .size_full()
 }
 
 /// A notice in place of the code. The code may still have the focus, and what is
