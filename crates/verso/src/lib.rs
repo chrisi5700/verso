@@ -28,6 +28,7 @@ mod map_layout;
 mod markdown;
 mod math;
 mod model_settings;
+mod no_git;
 mod palette;
 mod project;
 mod prompts;

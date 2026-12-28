@@ -178,8 +178,18 @@ impl Workspaces {
 
     fn trees(&self, cx: &App) -> gpui::Task<Result<Vec<Worktree>, String>> {
         let repository = self.current().read(cx).repository.clone();
-        cx.background_executor()
-            .spawn(async move { repository.worktrees().map_err(|error| error.to_string()) })
+        cx.background_executor().spawn(async move {
+            if repository.no_git().is_some() {
+                return Ok(vec![Worktree {
+                    path: repository.root().to_owned(),
+                    head: None,
+                    branch: None,
+                    locked: false,
+                    missing: false,
+                }]);
+            }
+            repository.worktrees().map_err(|error| error.to_string())
+        })
     }
 
     /// Everyone there is, for an agent to read.
@@ -334,7 +344,7 @@ impl Workspaces {
         let path = root.clone();
         let found = cx
             .background_executor()
-            .spawn(async move { Repository::discover(&path) });
+            .spawn(async move { Repository::open(&path) });
         let repository = found.await.map_err(|error| error.to_string())?;
         let root = repository.root().to_owned();
         this.update_in(cx, |this, window, cx| {

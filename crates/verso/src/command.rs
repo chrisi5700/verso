@@ -140,6 +140,7 @@ commands! {
         ShowWorkingTree "Go back from a commit to the working tree",
     }
     Git {
+        MakeRepository "Create Git repository",
         Commit "Commit" "mod-alt-c",
         NewBranch "New branch" "mod-alt-n",
         Fetch "Fetch from all remotes",

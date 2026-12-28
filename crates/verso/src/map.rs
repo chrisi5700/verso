@@ -6,14 +6,15 @@ mod pulls;
 use crate::branches::{Branches, Known, Merge, Node, Tree, ago, short};
 use crate::command::Command;
 use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
+use crate::no_git;
 use crate::project::{Base, Whole, short as short_name};
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, icon, muted, notice, segment, segments};
 use gpui::{
-    Anchor, AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point, PromptLevel, Render,
-    ScrollEvent, SharedString, Stateful, Subscription, Task, WeakEntity, Window, canvas, div,
-    point, prelude::*, px,
+    Anchor, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
+    MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, PinchEvent, Pixels, Point,
+    PromptLevel, Render, ScrollEvent, SharedString, Stateful, Subscription, Task, WeakEntity,
+    Window, canvas, div, point, prelude::*, px,
 };
 use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
@@ -27,7 +28,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use verso_core::RepoPath;
-use verso_git::{Body, Commit, LineOrigin, Oid, Repository};
+use verso_git::{Body, Commit, LineOrigin, NoGit, Oid, Repository};
 use verso_worktree::{Start, Target};
 
 /// How often the repository is read again while the map is on screen.
@@ -64,6 +65,8 @@ pub(crate) enum MapEvent {
     Look(Whole),
     /// Show what a commit changed, and a file in it.
     Commit(Commit, Option<RepoPath>),
+    /// Make a repository of the folder.
+    MakeRepository,
 }
 
 impl EventEmitter<MapEvent> for MapView {}
@@ -106,6 +109,12 @@ struct Message {
     leaving: Option<Task<()>>,
 }
 
+/// Why the branches could not be read.
+enum Trouble {
+    NoGit(NoGit),
+    Other(verso_git::Error),
+}
+
 /// Lines added and removed in a file.
 type FileLines = (RepoPath, Option<(usize, usize)>);
 
@@ -118,6 +127,7 @@ pub(crate) struct MapView {
     /// How much room it had when it was drawn last.
     room: (f32, f32),
     problem: Option<SharedString>,
+    no_git: Option<NoGit>,
     days: Entity<InputState>,
     find: Entity<InputState>,
     pub(crate) pulls: pulls::Pulls,
@@ -204,6 +214,7 @@ impl MapView {
             layout: Layout::default(),
             room: (1000., 600.),
             problem: None,
+            no_git: None,
             days,
             find,
             selected: None,
@@ -262,7 +273,7 @@ impl MapView {
     }
 
     /// Reads the repository now, and regularly while the map is on screen.
-    fn follow(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn follow(&mut self, cx: &mut Context<Self>) {
         self.asleep = false;
         let days = self.days.read(cx).value().trim().parse().unwrap_or(0);
         let (repository, known) = (self.repository.clone(), self.known.clone());
@@ -277,6 +288,9 @@ impl MapView {
                 };
                 let (repository, known) = (repository.clone(), known.clone());
                 let read = cx.background_executor().spawn(async move {
+                    if let Some(why) = repository.no_git() {
+                        return Err(Trouble::NoGit(why));
+                    }
                     let read = Branches::read(&repository, days, &known, &links);
                     read.map(|branches| {
                         let labels: Vec<_> = (0..branches.nodes.len())
@@ -290,10 +304,18 @@ impl MapView {
                         let layout = Layout::new(&branches, &labels, room);
                         (branches, labels, layout)
                     })
+                    .map_err(Trouble::Other)
                 });
                 let read = read.await;
                 let shown = this.update(cx, |this, cx| {
+                    this.no_git = None;
                     match read {
+                        Err(Trouble::NoGit(why)) => {
+                            this.no_git = Some(why);
+                            this.branches = None;
+                            // It would come as a surprise later.
+                            this.pending = None;
+                        }
                         Ok((branches, labels, layout)) => {
                             this.problem = None;
                             this.labels = labels;
@@ -301,7 +323,7 @@ impl MapView {
                             this.show(branches);
                             this.ready = this.pending.take().or(this.ready.take());
                         }
-                        Err(error) => this.problem = Some(error.to_string().into()),
+                        Err(Trouble::Other(error)) => this.problem = Some(error.to_string().into()),
                     }
                     this.ask_hub(false, cx);
                     this.drawn = false;
@@ -346,6 +368,11 @@ impl MapView {
     pub fn has_tree(&self, path: &Path) -> bool {
         let trees = self.branches.iter().flat_map(|branches| &branches.trees);
         trees.into_iter().any(|tree| tree.path == path)
+    }
+
+    #[cfg(test)]
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
     }
 
     fn node(&self) -> Option<(usize, &Node)> {
@@ -1044,11 +1071,17 @@ impl MapView {
                 icon("zoom-in", 15., theme::MUTED).into_any_element(),
                 "Scroll to zoom, double-click to reset",
             ))
+            .child(row(
+                icon("folder", 15., theme::MUTED).into_any_element(),
+                "Double-click a worktree to go there",
+            ))
     }
 
     fn message(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (text, failed, undo) = match &self.message {
             _ if self.busy => ("Working".into(), false, false),
+            // It is said beside the button that was pressed.
+            Some(message) if message.failed && self.has_button() => return None,
             Some(message) => (message.text.clone(), message.failed, message.undo.is_some()),
             None => return None,
         };
@@ -1375,7 +1408,9 @@ impl MapView {
         });
         let clash = node.is_some_and(|node| matches!(node.merge, Merge::Conflicts(_)));
         let path = tree.path.clone();
-        let (target, can) = (path.clone(), tree.missing);
+        let (target, missing) = (path.clone(), tree.missing);
+        let branch = node.map(|node| node.name.clone());
+        let selected = branch.is_some() && branch == self.selected;
         let view = cx.weak_entity();
         let refuse = {
             let view = view.clone();
@@ -1401,13 +1436,14 @@ impl MapView {
             .rounded(px(6.))
             .bg(rgb(theme::PANEL))
             .border_2()
-            .border_color(rgb(if here {
-                theme::TEXT
-            } else {
-                theme::CONTROL_LINE
+            .border_color(rgb(match (here, selected) {
+                (_, true) => theme::ACCENT,
+                (true, false) => theme::TEXT,
+                (false, false) => theme::CONTROL_LINE,
             }))
+            .debug_selector(|| format!("tree-{}", tree.name))
             .when(refused, |tile| tile.opacity(0.45))
-            .when(!can, |tile| {
+            .when(!missing || branch.is_some(), |tile| {
                 tile.cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::HOVERED)))
             })
@@ -1490,9 +1526,14 @@ impl MapView {
                             .child("Conflicts with its base")
                     })),
             )
-            .on_click(cx.listener(move |_, _, _, cx| {
-                if !can {
-                    cx.emit(MapEvent::Go(path.clone(), None));
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                match &branch {
+                    // The panel beside the map tells more about it.
+                    Some(branch) if event.click_count() < 2 => {
+                        this.select(branch, Part::Pull, cx);
+                    }
+                    _ if missing => {}
+                    _ => cx.emit(MapEvent::Go(path.clone(), None)),
                 }
             }));
         self.tile_menu(tile, tree, cx)
@@ -1599,7 +1640,7 @@ impl MapView {
             .border_l_1()
             .border_color(rgb(theme::BORDER));
         let (Some(branches), Some((index, node))) = (&self.branches, self.node()) else {
-            return panel.into_any_element();
+            return panel.children(self.first_commit(cx)).into_any_element();
         };
         let tree = branches.tree_with(&node.name);
         let base = node.base.map(|base| &branches.nodes[base]);
@@ -2024,7 +2065,7 @@ impl MapView {
             Sheet::Write(sheet) => bar.child(self.writing_sheet(node, sheet, cx)),
             Sheet::Merge(method) => bar.child(self.merge_sheet(node, *method, cx)),
             Sheet::Commit(new) => {
-                bar.children(tree.map(|tree| self.commit_sheet(node, tree, new, cx)))
+                bar.children(tree.map(|tree| self.commit_sheet(&node.name, tree, new, cx)))
             }
         }
     }
@@ -2336,6 +2377,10 @@ impl Render for MapView {
             });
         }
         let page = div().size_full().flex().bg(rgb(theme::EDITOR));
+        if let Some(why) = &self.no_git {
+            let make = cx.listener(|_, _, _, cx| cx.emit(MapEvent::MakeRepository));
+            return page.child(no_git::offer(why, make));
+        }
         if let Some(problem) = &self.problem {
             return page.child(notice(problem.clone()));
         }

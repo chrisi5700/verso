@@ -17,6 +17,9 @@ pub struct Watch {
 /// output. Elsewhere one watch covers everything.
 const EACH_FOLDER: bool = cfg!(target_os = "linux");
 
+/// Where commits, staging and switching branches can be noticed.
+const GIT_FOLDERS: [&str; 2] = [".git", ".git/refs/heads"];
+
 impl Watch {
     /// Calls for attention through the returned channel. Several changes may
     /// be reported as one.
@@ -42,9 +45,9 @@ impl Watch {
             watched: HashSet::new(),
         };
         if EACH_FOLDER {
-            // The first is needed for new files, the others for commits,
-            // staging and switching branches.
-            for folder in ["", ".git", ".git/refs/heads"] {
+            // For new files.
+            watch.add(root.to_owned());
+            for folder in GIT_FOLDERS {
                 watch.add(root.join(folder));
             }
         } else {
@@ -76,6 +79,10 @@ impl Watch {
     pub fn follow<'a>(&mut self, files: impl Iterator<Item = &'a RepoPath>) {
         if !EACH_FOLDER {
             return;
+        }
+        // There may be a repository by now that was not there at first.
+        for folder in GIT_FOLDERS {
+            self.add(self.root.join(folder));
         }
         let mut last = Vec::new();
         for file in files {

@@ -47,6 +47,8 @@ repositories with a million lines.
 
 ### See all branches at once
 
+- **No repository yet?** Any folder can be opened, and gets one at the press of a
+  button.
 - **A map of your branches** shows what builds on what, where the worktrees are
   and which branches will conflict.
 - **Drag a branch onto a worktree** to check it out. Every worktree keeps its own
@@ -95,7 +97,7 @@ With a current stable Rust and a C++ compiler:
 
 ```sh
 cargo install --locked --path crates/verso
-verso path/to/repository
+verso path/to/project
 ```
 
 Verso uses what you already have. Everything here is optional and adds a part:
