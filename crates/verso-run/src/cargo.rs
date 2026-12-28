@@ -266,8 +266,9 @@ impl System for Cargo {
 
     fn task_at(&self, folder: &Path, spot: &Spot, mode: Option<&str>) -> Result<Task, String> {
         let profile = Profile::new(folder, mode);
-        // Cargo names files without links in their path.
-        let path = spot.path.canonicalize().unwrap_or(spot.path.clone());
+        // Cargo names files without links in their path, and Windows would add
+        // a prefix that Cargo leaves out.
+        let path = dunce::canonicalize(&spot.path).unwrap_or(spot.path.clone());
         let packages = packages(folder)?;
         let near = packages.iter().filter(|p| path.starts_with(&p.folder));
         let package = near.max_by_key(|package| package.folder.components().count());
@@ -398,7 +399,7 @@ mod tests {
     #[test]
     fn programs_and_tests_are_found() {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         for (path, text) in [
             ("Cargo.toml", "[workspace]\nmembers = [\"one\", \"two\"]"),
             (
@@ -467,7 +468,7 @@ mod tests {
     #[test]
     fn everything_follows_the_chosen_mode() {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let manifest = "[package]\nname = \"one\"\n[profile.small]\ninherits = \"release\"\n";
         fs::write(root.join("Cargo.toml"), manifest).unwrap();
         fs::create_dir(root.join("src")).unwrap();
@@ -519,7 +520,7 @@ mod tests {
     #[test]
     fn what_a_debugger_starts_is_found() {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
         let manifest = "[workspace]\n[package]\nname = \"one\"\nedition = \"2024\"\n\
                         [profile.bare]\ninherits = \"dev\"\ndebug = false\nstrip = true\n";
         fs::write(root.join("Cargo.toml"), manifest).unwrap();
