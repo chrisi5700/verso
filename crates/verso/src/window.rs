@@ -632,6 +632,9 @@ impl VersoWindow {
 
     pub fn move_change(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.tab = Tab::Code;
+        if let Some(media) = self.code().media().cloned() {
+            media.update(cx, |media, cx| media.move_change(forward, cx));
+        }
         self.code_mut().move_change(forward);
         cx.notify();
     }
@@ -662,7 +665,10 @@ impl VersoWindow {
     /// Whether a command would do anything now.
     pub fn can_run(&self, command: Command, cx: &App) -> bool {
         match command {
-            Command::NextChange | Command::PreviousChange => self.code().has_changes(),
+            Command::NextChange | Command::PreviousChange => {
+                let media = self.code().media();
+                self.code().has_changes() || media.is_some_and(|m| m.read(cx).has_changes())
+            }
             Command::ToggleOldCode => self.code().can_compare() && !self.code().is_rendered(),
             Command::OldCodeBelow | Command::OldCodeInPlace | Command::OldCodeUnfolded => {
                 self.code().can_compare()

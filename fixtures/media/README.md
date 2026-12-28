@@ -7,7 +7,7 @@ repository, so there are no rights of others to mind.
 | --- | --- |
 | `pictures` | JPEG, PNG, WebP, GIF, BMP, TIFF, ICO and SVG. Some are there for one difficulty: animation, transparency, 16 bits per colour, a photo stored on its side, 16 pixels, and more pixels in a row than are drawn at once. |
 | `audio` | The same tune as MP3, WAV, FLAC, Ogg Vorbis, Opus and AAC. |
-| `pdf` | Three pages with formulas, drawings, links and a picture, and a page that is turned. |
+| `pdf` | Some pages with formulas, drawings, links and a picture, and a page that is turned. |
 | `models` | STEP, IGES, glTF, OBJ, and STL as binary and as text. The flange has sharp edges and round sides, as parts from CAD programs do. |
 
 `pictures/landscape.jpg`, `pictures/logo.svg`, `models/flange.stl` and

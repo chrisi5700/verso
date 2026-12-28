@@ -1,6 +1,8 @@
 //! Files that are not text. Pictures are shown, with the old version beside or
-//! under the new one, and so are 3D models, which can be turned. Of all others
-//! there is only what to say about them.
+//! under the new one, and so are the pages of PDF files, and 3D models, which can
+//! be turned. Of all others there is only what to say about them.
+
+mod pages;
 
 use crate::agent::relay_program;
 use crate::project::ChangedFile;
@@ -12,18 +14,21 @@ use gpui::{
     SvgRenderer, Task, Window, canvas, checkerboard, div, img, point, prelude::*, px, relative,
     size,
 };
+use gpui_component::scroll::{ScrollableElement, ScrollbarAxis};
 use gpui_component::tooltip::Tooltip;
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::imageops::FilterType;
 use image::{
     AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, RgbaImage,
 };
+use pages::Paper;
 use std::f32::consts::FRAC_PI_2;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 use verso_git::{FileVersion, Repository};
 use verso_mesh::{Mesh, View};
+use verso_pdf::Pdf;
 
 /// Larger files are not read.
 const MAX_BYTES: u64 = 256 << 20;
@@ -286,6 +291,7 @@ fn thousands(number: usize) -> String {
 enum Shown {
     Picture(Picture),
     Model(Arc<Mesh>, String),
+    Pages(Arc<Pdf>),
     /// Why it cannot be shown.
     Problem(SharedString),
     /// Files of this kind never are.
@@ -309,8 +315,9 @@ impl Version {
             Some(path) => std::fs::metadata(path).map_err(|e| text(&e))?.len(),
             None => repository.size(of).map_err(|e| text(&e))?,
         };
-        let is_model = Kind::of(&path) == Kind::Model && is_media(&path);
-        if Kind::of(&path) != Kind::Picture && !is_model {
+        let kind = Kind::of(&path);
+        let is_model = kind == Kind::Model && is_media(&path);
+        if !matches!(kind, Kind::Picture | Kind::Pdf) && !is_model {
             return Ok(Self {
                 bytes,
                 shown: Shown::Nothing,
@@ -333,6 +340,7 @@ impl Version {
                 let model = Mesh::read(&read, &format, helper.as_deref());
                 model.map(|model| Shown::Model(model.into(), format.to_uppercase()))
             }
+            _ if kind == Kind::Pdf => Pdf::read(read).map(|file| Shown::Pages(file.into())),
             _ => Picture::read(&read, &path).map(Shown::Picture),
         };
         let shown = shown.unwrap_or_else(|problem: String| Shown::Problem(problem.into()));
@@ -364,9 +372,26 @@ impl Version {
         }
     }
 
+    fn pdf(&self) -> Option<&Arc<Pdf>> {
+        match &self.shown {
+            Shown::Pages(file) => Some(file),
+            _ => None,
+        }
+    }
+
     fn describe(&self) -> String {
         let size = file_size(self.bytes);
         match &self.shown {
+            Shown::Pages(file) => {
+                let pages = file.pages();
+                let count = match pages.len() {
+                    1 => "1 page".into(),
+                    count => format!("{} pages", thousands(count)),
+                };
+                // An inch has 72 points, or 25.4 millimetres.
+                let [width, height] = pages[0].map(|side| (side * 25.4 / 72.).round());
+                format!("PDF, {count}, {width} \u{d7} {height} mm, {size}")
+            }
             Shown::Picture(picture) => {
                 let Size { width, height } = picture.size;
                 format!("{}, {width} \u{d7} {height}, {size}", picture.format)
@@ -456,6 +481,8 @@ enum Drag {
     Picture(Point<Pixels>),
     /// A model is turned. This is where the mouse was last.
     Turn(Point<Pixels>),
+    /// The pages of a file are moved, and the mouse was here last.
+    Pages(Point<Pixels>),
     Line,
 }
 
@@ -502,6 +529,7 @@ pub(crate) struct MediaView {
     moved: Point<Pixels>,
     side: Side,
     drawn: Drawn,
+    paper: Paper,
     dragged: Option<Drag>,
     bounds: Bounds<Pixels>,
     focus: FocusHandle,
@@ -519,6 +547,7 @@ impl MediaView {
             moved: Point::default(),
             side: SIDES[0].1,
             drawn: Drawn::default(),
+            paper: Paper::default(),
             dragged: None,
             bounds: Bounds::default(),
             focus,
@@ -531,6 +560,7 @@ impl MediaView {
         self.drawn.look = None;
         // It would be of the earlier version.
         self.drawn.drawing = None;
+        self.paper.is_current = false;
         cx.notify();
     }
 
@@ -590,6 +620,9 @@ impl MediaView {
 
     /// The zoom at which all of every version can be seen, but none is blurred.
     fn fitting(&self, scale: f32) -> f32 {
+        if let Some(fitting) = self.fitting_pages() {
+            return fitting;
+        }
         let room = self.room();
         if let Some([low, high]) = self.media.as_ref().and_then(Media::model_bounds) {
             // It fits in however it is turned.
@@ -634,6 +667,10 @@ impl MediaView {
             // One that fits in may be smaller than one can zoom out to.
             false => (old * factor).clamp(ZOOM.start().min(old), *ZOOM.end()),
         };
+        if self.shows_pages() {
+            self.zoom_pages(Some(new), mouse, cx);
+            return;
+        }
         if let Some(mouse) = mouse {
             let room = self.room();
             let mut inside = mouse - self.bounds.origin;
@@ -651,6 +688,10 @@ impl MediaView {
     }
 
     fn fit(&mut self, cx: &mut Context<Self>) {
+        if self.shows_pages() {
+            self.zoom_pages(None, None, cx);
+            return;
+        }
         (self.zoom, self.moved) = (None, Point::default());
         cx.notify();
     }
@@ -727,6 +768,10 @@ impl MediaView {
     }
 
     fn full_size(&mut self, cx: &mut Context<Self>) {
+        if self.shows_pages() {
+            self.zoom_pages(Some(1.), None, cx);
+            return;
+        }
         (self.zoom, self.moved) = (Some(1.), Point::default());
         cx.notify();
     }
@@ -735,6 +780,10 @@ impl MediaView {
         let keys = &event.keystroke;
         let modifiers = keys.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        if self.shows_pages() && self.page_key(&keys.key, modifiers.shift, cx) {
+            cx.stop_propagation();
             return;
         }
         let step = ui(40.);
@@ -773,6 +822,7 @@ impl MediaView {
         let turns = event.button == MouseButton::Left && !event.modifiers.shift;
         self.dragged = Some(match turns && self.shows_model() {
             true => Drag::Turn(event.position),
+            false if self.shows_pages() => Drag::Pages(event.position),
             false => Drag::Picture(event.position - self.moved),
         });
     }
@@ -795,6 +845,7 @@ impl MediaView {
                 self.side.1 = (self.side.1 + turn(by.y)).clamp(-FRAC_PI_2, FRAC_PI_2);
                 self.dragged = Some(Drag::Turn(event.position));
             }
+            Drag::Pages(last) => self.drag_pages(last, event.position, cx),
             Drag::Line => {
                 let along = event.position.x - self.bounds.origin.x;
                 self.split = (along / self.bounds.size.width).clamp(0., 1.);
@@ -849,6 +900,11 @@ impl MediaView {
                         picture.object_fit(ObjectFit::Fill)
                     }))
                     .children(warning);
+            }
+            Shown::Pages(file) => {
+                return area
+                    .overflow_hidden()
+                    .children(self.pages(is_new, file, scale));
             }
             Shown::Problem(problem) => {
                 return area
@@ -973,6 +1029,12 @@ impl MediaView {
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| this.release(cx)))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 let delta = event.delta.pixel_delta(ui(18.));
+                let modifiers = event.modifiers;
+                if this.shows_pages() && !modifiers.control && !modifiers.platform {
+                    // One notch is three lines.
+                    this.scroll_pages(event.delta.pixel_delta(ui(24.)), cx);
+                    return;
+                }
                 if delta.x.abs() > delta.y.abs() {
                     this.moved.x += delta.x;
                     cx.notify();
@@ -996,11 +1058,15 @@ impl MediaView {
             )
             // Nothing can be placed before the room for it is known.
             .when(!self.bounds.is_empty(), |stage| stage.children(shown))
+            .when(self.shows_pages(), |stage| {
+                stage.scrollbar(self.page_bar(), ScrollbarAxis::Vertical)
+            })
     }
 
     fn bar(&self, media: &Media, scale: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let turns = self.shows_model();
-        let shows = turns || media.versions().any(|version| version.picture().is_some());
+        let pages = self.shows_pages();
+        let shows = turns || pages || media.versions().any(|version| version.picture().is_some());
         let compares = self.compares() && shows;
         // Each version says it itself otherwise.
         let about = if compares {
@@ -1027,6 +1093,7 @@ impl MediaView {
             .border_b_1()
             .border_color(rgb(theme::BORDER))
             .child(crate::window::ellipsis(about).text_color(rgb(theme::MUTED)))
+            .children(pages.then(|| self.page_controls(cx)).into_iter().flatten())
             .children(compares.then(|| {
                 let choose = |swipes| {
                     cx.listener(move |this: &mut Self, _: &_, _: &mut _, cx| {
@@ -1062,7 +1129,10 @@ impl MediaView {
                     )
                     .child(
                         segment("Fit", self.zoom.is_none())
-                            .tooltip(hint("Show all of it (0)"))
+                            .tooltip(hint(match pages {
+                                true => "Fill the width (0)",
+                                false => "Show all of it (0)",
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
                     )
                     .when(!turns, |zooms| {
@@ -1097,6 +1167,7 @@ impl Render for MediaView {
             .flex_col()
             .bg(rgb(theme::EDITOR));
         self.draw_models(window, cx);
+        self.draw_pages(window, cx);
         let Some(media) = &self.media else {
             return view;
         };
@@ -1130,7 +1201,7 @@ impl Render for MediaView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::code::tests::{git, open, settle};
     use crate::window::VersoWindow;
@@ -1150,17 +1221,20 @@ mod tests {
         bytes.into_inner()
     }
 
-    fn show(view: &Entity<VersoWindow>, path: &str, cx: &mut VisualTestContext) {
+    pub(crate) fn show(view: &Entity<VersoWindow>, path: &str, cx: &mut VisualTestContext) {
         view.update(cx, |view, cx| view.open_path(&RepoPath::new(path), cx));
         settle(cx);
         settle(cx);
     }
 
-    fn media(view: &Entity<VersoWindow>, cx: &mut VisualTestContext) -> Entity<MediaView> {
+    pub(crate) fn media(
+        view: &Entity<VersoWindow>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<MediaView> {
         view.read_with(cx, |view, _| view.code().media().unwrap().clone())
     }
 
-    fn write(directory: &Path, name: &str, bytes: &[u8]) {
+    pub(crate) fn write(directory: &Path, name: &str, bytes: &[u8]) {
         std::fs::write(directory.join(name), bytes).unwrap();
     }
 
