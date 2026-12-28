@@ -288,7 +288,7 @@ mod tests {
 
     #[test]
     fn each_side_is_seen_from_where_it_is() {
-        let mesh = Mesh::read(cuboid([10., 20., 30.]).as_bytes(), "stl").unwrap();
+        let mesh = Mesh::read(cuboid([10., 20., 30.]).as_bytes(), "stl", None).unwrap();
         let near = |a: [usize; 2], b: [usize; 2]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
         for (around, above, seen) in [
             (0., 0., [20, 60]),
@@ -320,6 +320,7 @@ mod tests {
         let mesh = Mesh::new(crate::Soup {
             corners: vec![sheet(5.), sheet(1.)],
             colors: vec![[0, 0, 200], [200, 0, 0]],
+            ..Default::default()
         });
         let mesh = mesh.unwrap();
         let view = |around| View {
@@ -337,7 +338,7 @@ mod tests {
 
     #[test]
     fn nothing_breaks_far_outside() {
-        let mesh = Mesh::read(cuboid([1e6, 1e-6, 1.]).as_bytes(), "stl").unwrap();
+        let mesh = Mesh::read(cuboid([1e6, 1e-6, 1.]).as_bytes(), "stl", None).unwrap();
         for scale in [1e-6, 1., 1e6] {
             let view = View {
                 around: 0.6,

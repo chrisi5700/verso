@@ -13,6 +13,14 @@ fn main() -> ExitCode {
         verso_agent::relay();
         return ExitCode::SUCCESS;
     }
+    // It starts itself for files that might be its end.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == verso_mesh::READ_CAD)
+    {
+        verso_mesh::serve();
+        return ExitCode::SUCCESS;
+    }
     let path = std::env::args_os()
         .nth(1)
         .map_or_else(|| PathBuf::from("."), PathBuf::from);

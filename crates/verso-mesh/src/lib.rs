@@ -4,13 +4,16 @@
 //! CAD programs do: in parallel projection, with the sharp edges as lines. It
 //! needs no graphics card, so it looks the same everywhere.
 
+mod cad;
 mod draw;
 mod read;
 
+pub use cad::{READ_CAD, serve};
 pub use draw::{View, draw};
 
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::path::Path;
 
 pub type Vector = [f32; 3];
 
@@ -31,6 +34,10 @@ pub struct Mesh {
     colors: Vec<[u8; 3]>,
     /// Where the surface turns sharply or ends.
     edges: Vec<[u32; 2]>,
+    /// The surface each triangle is a part of, if the file says so.
+    faces: Vec<u32>,
+    missing: [u32; 2],
+    is_exact: bool,
     low: Vector,
     high: Vector,
 }
@@ -72,20 +79,35 @@ struct Soup {
     corners: Vec<[Vector; 3]>,
     /// Empty if there are none.
     colors: Vec<[u8; 3]>,
+    /// The surface each is a part of. Empty if that is not known.
+    faces: Vec<u32>,
+    /// How many surfaces could not be read, and how many there are.
+    missing: [u32; 2],
+    /// Whether it was made from exact surfaces, in millimetres.
+    is_exact: bool,
+}
+
+/// Files from CAD programs, which have exact surfaces.
+fn is_cad(extension: &str) -> bool {
+    ["step", "stp", "iges", "igs"].contains(&extension)
 }
 
 impl Mesh {
     /// Whether a file with this extension, in lower case, can be read.
     pub fn can_read(extension: &str) -> bool {
-        ["stl", "obj", "glb", "gltf"].contains(&extension)
+        ["stl", "obj", "glb", "gltf"].contains(&extension) || is_cad(extension)
     }
 
+    /// Reads a file. `helper` is a program that calls [`serve`] if it is started
+    /// with [`READ_CAD`]. Without one, a damaged CAD file may end this program.
+    ///
     /// Fails with a message for the reader.
-    pub fn read(bytes: &[u8], extension: &str) -> Result<Self, String> {
+    pub fn read(bytes: &[u8], extension: &str, helper: Option<&Path>) -> Result<Self, String> {
         let soup = match extension {
             "stl" => read::stl(bytes)?,
             "obj" => read::obj(bytes)?,
             "glb" | "gltf" => read::gltf(bytes)?,
+            _ if is_cad(extension) => cad::read(bytes, helper)?,
             _ => return Err("This is not a known 3D model.".into()),
         };
         Self::new(soup)
@@ -111,6 +133,7 @@ impl Mesh {
         let mut points = Vec::new();
         let mut triangles = Vec::with_capacity(soup.corners.len());
         let mut colors = Vec::with_capacity(soup.corners.len());
+        let mut faces = Vec::with_capacity(soup.faces.len());
         for (index, corners) in soup.corners.iter().enumerate() {
             let triangle = corners.map(|corner| {
                 // Zero has two signs, which are the same place.
@@ -124,6 +147,7 @@ impl Mesh {
             if a != b && b != c && c != a {
                 triangles.push(triangle);
                 colors.push(soup.colors.get(index).copied().unwrap_or(PLAIN));
+                faces.extend(soup.faces.get(index));
             }
         }
         drop(known);
@@ -141,6 +165,9 @@ impl Mesh {
             normals: Vec::new(),
             colors,
             edges: Vec::new(),
+            faces,
+            missing: soup.missing,
+            is_exact: soup.is_exact,
             low,
             high,
         };
@@ -151,6 +178,9 @@ impl Mesh {
     /// Finds the edges, and what is round between them.
     fn find_edges(&mut self) {
         let (points, triangles) = (&self.points, &self.triangles);
+        // If the file says what belongs together, that is better than a guess.
+        let surface = |triangle: usize| self.faces.get(triangle);
+        let is_same = |a: usize, b: usize| surface(a).is_some() && surface(a) == surface(b);
         // As long as the triangle is large, so that slivers count for little.
         let faces: Vec<Vector> = triangles
             .par_iter()
@@ -193,7 +223,8 @@ impl Mesh {
                 corners.map(|corner| {
                     let near = around(corner).iter().take(MOST);
                     let near = near.map(|&other| other as usize);
-                    let round = near.filter(|&other| dot(units[other], own) > SHARP);
+                    let round = near
+                        .filter(|&other| is_same(index, other) || dot(units[other], own) > SHARP);
                     let sum = round.fold(faces[index], |sum, other| add(sum, faces[other]));
                     unit(sum)
                 })
@@ -204,7 +235,7 @@ impl Mesh {
             .par_iter()
             .enumerate()
             .flat_map_iter(|(index, &[a, b, c])| {
-                let units = &units;
+                let (units, is_same, surface) = (&units, &is_same, &surface);
                 [[a, b], [b, c], [c, a]]
                     .into_iter()
                     .filter(move |&[from, to]| {
@@ -214,7 +245,11 @@ impl Mesh {
                         match (shared.next(), shared.next()) {
                             (Some(other), None) => {
                                 // Each is seen from both sides, and drawn once.
-                                index < other && dot(units[index], units[other]) < SHARP
+                                let is_edge = match surface(index) {
+                                    Some(_) => !is_same(index, other),
+                                    None => dot(units[index], units[other]) < SHARP,
+                                };
+                                index < other && is_edge
                             }
                             // The surface ends here, or several meet.
                             _ => true,
@@ -226,6 +261,16 @@ impl Mesh {
 
     pub fn triangles(&self) -> usize {
         self.triangles.len()
+    }
+
+    /// How many surfaces of a CAD file could not be read, and how many it has.
+    pub fn missing(&self) -> [u32; 2] {
+        self.missing
+    }
+
+    /// What lengths are in, if the file says so.
+    pub fn unit(&self) -> Option<&'static str> {
+        self.is_exact.then_some("mm")
     }
 
     /// The corners of the box around it.
@@ -272,7 +317,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_box_has_twelve_edges() {
-        let mesh = Mesh::read(cuboid([1., 2., 3.]).as_bytes(), "stl").unwrap();
+        let mesh = Mesh::read(cuboid([1., 2., 3.]).as_bytes(), "stl", None).unwrap();
         assert_eq!((mesh.triangles(), mesh.points.len()), (12, 8));
         assert_eq!(mesh.edges.len(), 12);
         assert_eq!(mesh.size(), [1., 2., 3.]);
@@ -286,7 +331,7 @@ pub(crate) mod tests {
         let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/media/models/");
         let read = |name: &str| {
             let bytes = std::fs::read(format!("{folder}{name}")).unwrap();
-            Mesh::read(&bytes, name.rsplit_once('.').unwrap().1).unwrap()
+            Mesh::read(&bytes, name.rsplit_once('.').unwrap().1, None).unwrap()
         };
         let ring = read("ring-binary.stl");
         for other in [read("ring.obj"), read("ring.glb")] {
@@ -304,6 +349,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn exact_surfaces_become_triangles() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/media/models/");
+        for name in ["flange.step", "flange.iges"] {
+            let bytes = std::fs::read(format!("{folder}{name}")).unwrap();
+            let mesh = Mesh::read(&bytes, name.rsplit_once('.').unwrap().1, None).unwrap();
+            for (is, should) in mesh.size().into_iter().zip([80., 80., 30.]) {
+                assert!((is - should).abs() < 0.2, "{name}: {:?}", mesh.size());
+            }
+            assert_eq!((mesh.missing(), mesh.unit()), ([0, 13], Some("mm")));
+            let volume: f32 = mesh
+                .triangles
+                .iter()
+                .map(|corners| {
+                    let [a, b, c] = corners.map(|corner| mesh.points[corner as usize]);
+                    dot(a, cross(b, c)) / 6.
+                })
+                .sum();
+            // Only a solid has an inside. FreeCAD says how large it is.
+            if name.ends_with("step") {
+                assert!((volume / 57440.8 - 1.).abs() < 0.01, "{volume}");
+                let end = |edge: &[u32; 2]| edge.map(|end| mesh.points[end as usize]);
+                // Lines go around the holes, but not down their sides.
+                let down = mesh
+                    .edges
+                    .iter()
+                    .map(end)
+                    .filter(|[a, b]| a[0] == b[0] && a[1] == b[1]);
+                assert_eq!(down.count(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn broken_files_say_so() {
         for (bytes, extension) in [
             (&b""[..], "stl"),
@@ -313,11 +391,11 @@ pub(crate) mod tests {
             (b"glTF", "glb"),
             (b"v 0 0 nan\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", "obj"),
         ] {
-            assert!(Mesh::read(bytes, extension).is_err(), "{bytes:?}");
+            assert!(Mesh::read(bytes, extension, None).is_err(), "{bytes:?}");
         }
         // Fewer triangles than it claims to have.
         let mut short = vec![0; 84 + 50];
         short[80] = 9;
-        assert!(Mesh::read(&short, "stl").is_err());
+        assert!(Mesh::read(&short, "stl", None).is_err());
     }
 }

@@ -2,6 +2,7 @@
 //! under the new one, and so are 3D models, which can be turned. Of all others
 //! there is only what to say about them.
 
+use crate::agent::relay_program;
 use crate::project::ChangedFile;
 use crate::theme::{self, rgb, ui};
 use crate::window::{icon, icon_segment, muted, segment, segments};
@@ -60,7 +61,8 @@ impl Kind {
             "pdf" => Self::Pdf,
             "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "aiff" => Self::Sound,
             "mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v" => Self::Video,
-            "stl" | "obj" | "glb" | "gltf" | "ply" | "3mf" | "fbx" | "step" | "stp" => Self::Model,
+            "stl" | "obj" | "glb" | "gltf" | "ply" | "3mf" | "fbx" | "step" | "stp" | "iges"
+            | "igs" => Self::Model,
             _ => Self::Other,
         }
     }
@@ -256,6 +258,18 @@ fn length(value: f32) -> String {
     }
 }
 
+/// A length that is not known exactly, with three digits.
+fn rough(value: f32) -> String {
+    let digits = match value.abs() {
+        100.0.. => 0,
+        10.0.. => 1,
+        1.0.. => 2,
+        _ => 3,
+    };
+    let text = format!("{value:.digits$}");
+    text.parse().map_or(text, length)
+}
+
 /// A number with its thousands apart.
 fn thousands(number: usize) -> String {
     let digits = number.to_string();
@@ -314,7 +328,9 @@ impl Version {
             (true, _) => Err("This file is kept in Git LFS and was not downloaded.".into()),
             (_, true) => {
                 let format = extension(&path);
-                let model = Mesh::read(&read, &format);
+                // Tests are programs that cannot help.
+                let helper = relay_program().filter(|_| !cfg!(test));
+                let model = Mesh::read(&read, &format, helper.as_deref());
                 model.map(|model| Shown::Model(model.into(), format.to_uppercase()))
             }
             _ => Picture::read(&read, &path).map(Shown::Picture),
@@ -356,9 +372,16 @@ impl Version {
                 format!("{}, {width} \u{d7} {height}, {size}", picture.format)
             }
             Shown::Model(model, format) => {
-                let sides = model.size().map(length).join(" \u{d7} ");
+                // Round sides were measured between the corners of triangles.
+                let (about, side) = match model.unit() {
+                    Some(_) => ("about ", rough as fn(f32) -> String),
+                    None => ("", length as fn(f32) -> String),
+                };
+                let sides = model.size().map(side).join(" \u{d7} ");
                 let count = thousands(model.triangles());
-                format!("{format}, {sides}, {count} triangles, {size}")
+                let unit = model.unit().map(|unit| format!(" {unit}"));
+                let unit = unit.unwrap_or_default();
+                format!("{format}, {about}{sides}{unit}, {count} triangles, {size}")
             }
             Shown::Problem(_) | Shown::Nothing => size,
         }
@@ -801,12 +824,31 @@ impl MediaView {
         let area = div().absolute().top_0().w(room.width).h(room.height);
         let picture = match &version.shown {
             Shown::Picture(picture) => picture,
-            Shown::Model(..) => {
+            Shown::Model(model, _) => {
+                let [missing, all] = model.missing();
+                let warning = (missing > 0).then(|| {
+                    div()
+                        .absolute()
+                        .bottom(ui(8.))
+                        .left(ui(8.))
+                        .px(ui(8.))
+                        .py(ui(2.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme::PANEL))
+                        .border_1()
+                        .border_color(rgb(theme::REMOVED))
+                        .text_color(rgb(theme::REMOVED))
+                        .child(format!(
+                            "Not complete: {missing} of {all} surfaces could not be read"
+                        ))
+                });
                 let picture = self.drawn.pictures[usize::from(is_new)].clone();
-                return area.children(picture.map(|picture| {
-                    let picture = img(picture).absolute().size_full();
-                    picture.object_fit(ObjectFit::Fill)
-                }));
+                return area
+                    .children(picture.map(|picture| {
+                        let picture = img(picture).absolute().size_full();
+                        picture.object_fit(ObjectFit::Fill)
+                    }))
+                    .children(warning);
             }
             Shown::Problem(problem) => {
                 return area
@@ -859,6 +901,8 @@ impl MediaView {
             div()
                 .absolute()
                 .top(ui(8.))
+                .max_w(relative(0.96))
+                .truncate()
                 .px(ui(8.))
                 .py(ui(2.))
                 .rounded(px(4.))
@@ -1282,6 +1326,8 @@ mod tests {
             lengths.map(length),
             ["0", "0.0125", "2", "12.35", "120", "25400"]
         );
+        let sizes = [79.94, 30.004, 1312.9, 5.0203, 0.10098].map(rough);
+        assert_eq!(sizes, ["79.9", "30", "1313", "5.02", "0.101"]);
         let shown = [7, 1856, 1_234_567].map(thousands);
         assert_eq!(shown, ["7", "1\u{202f}856", "1\u{202f}234\u{202f}567"]);
     }

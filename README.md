@@ -63,8 +63,8 @@ repositories with a million lines.
 - **An editor** with tabs, find and replace, highlighting for about 30 languages,
   and search for files, symbols and text. Markdown and HTML can be shown as
   pages.
-- **Pictures and 3D models** (STL, OBJ, glTF), with the old version beside or
-  under the new one.
+- **Pictures and 3D models** (STEP, IGES, STL, OBJ, glTF), with the old version
+  beside or under the new one.
 - **Go to definition, references and callers.** Results by name fill in for the
   first two while a language server is still loading.
 - **Run a test or program from its line**, with Cargo, CMake (including presets)
