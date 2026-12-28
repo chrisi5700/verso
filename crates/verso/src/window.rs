@@ -1989,8 +1989,12 @@ impl Render for VersoWindow {
             .text_size(ui(13.))
             .line_height(ui(18.))
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, Run(command): &Run, window, cx| {
-                this.run(*command, window, cx);
+            .on_action(cx.listener(|_, Run(command): &Run, window, cx| {
+                // A menu gives the focus back when it closes, so this comes after.
+                let command = *command;
+                cx.defer_in(window, move |this, window, cx| {
+                    this.run(command, window, cx)
+                });
             }))
             .on_action(cx.listener(|this, choose: &ChooseMode, window, cx| {
                 this.choose_mode(choose, window, cx);
@@ -2662,6 +2666,36 @@ mod tests {
         view.read_with(cx, |view, _| assert!(view.palette.is_none()));
         cx.simulate_keystrokes("ctrl-b");
         view.read_with(cx, |view, _| assert!(!view.sidebar));
+    }
+
+    #[gpui::test]
+    fn the_popup_keeps_the_focus_when_a_menu_opened_it(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("other.rs"), "").unwrap();
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        view.update_in(cx, |view, window, cx| {
+            view.run(Command::LayoutBoth, window, cx);
+            let agent = view.agent().clone();
+            agent.update(cx, |agent, cx| agent.focus(window, cx));
+        });
+        settle(cx);
+        let menu = gpui::point(gpui::px(24.), gpui::px(18.));
+        cx.simulate_click(menu, gpui::Modifiers::default());
+        settle(cx);
+        // The last menu, which is about going somewhere, is before the first.
+        cx.simulate_keystrokes("left");
+        settle(cx);
+        cx.simulate_keystrokes("down enter");
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.palette.is_some()));
+        cx.simulate_input("other");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.palette.is_none());
+            assert_eq!(view.file().unwrap().path.to_string(), "other.rs");
+        });
     }
 
     #[gpui::test]
