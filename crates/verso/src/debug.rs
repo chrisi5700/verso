@@ -2043,7 +2043,9 @@ mod tests {
                 settle(cx);
                 let found = view.read_with(cx, |view, cx| {
                     let rows = rows(view, cx);
-                    let row = rows.iter().find(|row| row.variable.name == name);
+                    // Something watched can still be there from the stop before.
+                    let mut own = rows.iter().filter(|row| !row.path.starts_with("watch/"));
+                    let row = own.find(|row| row.variable.name == name);
                     row.map(|row| row.variable.value.clone())
                 });
                 if let Some(found) = found {
@@ -2090,7 +2092,11 @@ mod tests {
             cx.simulate_keystrokes("f10");
             wait(&view, cx, |view| line_of(view) == Some(1));
         }
-        assert_eq!(value("a", &view, cx), "41");
+        // What was there a line earlier is shown until this is read.
+        let until = Instant::now() + Duration::from_secs(10);
+        while value("a", &view, cx) != "41" {
+            assert!(Instant::now() < until);
+        }
         cx.simulate_keystrokes("shift-f11");
         wait(&view, cx, |view| line_of(view).is_some_and(|line| line > 4));
 
