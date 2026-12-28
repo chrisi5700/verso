@@ -39,14 +39,15 @@ impl Lines {
 /// Windows writes that instead of the end of a line.
 fn jump(bytes: &[u8]) -> Option<usize> {
     let bytes = bytes.strip_suffix(b"H")?;
-    let start = bytes.iter().rposition(|&byte| byte == b'\x1b')?;
-    let place = bytes[start..].strip_prefix(b"\x1b[")?;
-    let (row, column) = match place.iter().position(|&byte| byte == b';') {
-        Some(end) => (&place[..end], &place[end + 1..]),
-        None => (place, &b""[..]),
-    };
+    // Only looks back over the numbers, as a line can have many of this letter.
+    let number = |byte: &u8| byte.is_ascii_digit() || *byte == b';';
+    let place = bytes.iter().rposition(|byte| !number(byte))? + 1;
+    let start = bytes[..place].strip_suffix(b"\x1b[")?.len();
+    let place = &bytes[place..];
+    let column = place.iter().position(|&byte| byte == b';');
+    let column = column.map_or(&b""[..], |end| &place[end + 1..]);
     let first = matches!(column, b"" | b"0" | b"1");
-    (first && row.iter().all(u8::is_ascii_digit)).then_some(start)
+    first.then_some(start)
 }
 
 /// Takes out colours, and what a line shows only until it is written over.
