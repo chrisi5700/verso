@@ -386,6 +386,7 @@ impl Session {
         let command = command.map(|(program, args)| {
             let mut command = background_command(program);
             command.args(args).current_dir(project);
+            command.envs(debugger.own_environment());
             command
         });
         if self.is_stopping() {
