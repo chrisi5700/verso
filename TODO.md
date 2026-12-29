@@ -230,7 +230,7 @@ Found by an agent by reading. The serious ones are fixed. These are likely:
 - [ ] A held message from an agent also holds the user's messages behind it.
 - [ ] An agent is told that a message is read after the current turn, also if
       the other one is idle and its queue waits.
-- [ ] A chat is not saved while its agent writes without a pause.
+- [x] A chat is not saved while its agent writes without a pause.
 - [ ] The time shown is wrong for turns that an agent begins by itself.
 - [ ] An action on the map is dropped without a word while another one runs.
 - [ ] Chats are read on the UI thread when a worktree opens.

@@ -36,6 +36,8 @@ use verso_agent::{
 const MAX_BATCH: usize = 512;
 /// A draft is saved this long after the last change.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// While changes go on without a pause, the chat is saved this often.
+const LONGEST_UNSAVED: Duration = Duration::from_secs(10);
 /// Items above and below the visible ones that are kept laid out.
 const OVERDRAW: f32 = 600.;
 /// Lines of an answer longer than this are hard to follow, however wide the
@@ -80,6 +82,10 @@ pub(crate) struct AgentPane {
     since: Instant,
     clock: Task<()>,
     saving: Task<()>,
+    /// When the first and the last change was made that is not saved yet.
+    unsaved: Option<(Instant, Instant)>,
+    /// Whether `saving` still goes on.
+    is_saving: bool,
     /// Set if it shows a subagent, which nobody can write to.
     helper: Option<Beside>,
     /// Has the focus where there is no message to write.
@@ -210,6 +216,8 @@ impl AgentPane {
             since: Instant::now(),
             clock: Task::ready(()),
             saving: Task::ready(()),
+            unsaved: None,
+            is_saving: false,
             helper: None,
             reading: cx.focus_handle(),
             _events: events,
@@ -296,15 +304,45 @@ impl AgentPane {
         let Some(file) = self.file.clone() else {
             return;
         };
+        let now = cx.background_executor().now();
+        let first = self.unsaved.map_or(now, |(first, _)| first);
+        self.unsaved = Some((first, now));
+        // Only one task writes, so nothing old can replace what is newer.
+        if std::mem::replace(&mut self.is_saving, true) {
+            return;
+        }
         self.saving = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_DELAY).await;
-            if let Ok(talk) = this.update(cx, |this, _| this.talk.clone()) {
-                let saved = cx
-                    .background_executor()
-                    .spawn(async move { write(&file, &talk) });
-                let _ = saved.await;
+            let executor = cx.background_executor().clone();
+            // Fails only if the chat has closed.
+            while let Ok(Some(due)) = this.update(cx, |this, _| this.save_due()) {
+                let wait = due.saturating_duration_since(executor.now());
+                if !wait.is_zero() {
+                    executor.timer(wait).await;
+                    // There may have been changes since.
+                    continue;
+                }
+                let talk = this.update(cx, |this, _| {
+                    this.unsaved = None;
+                    this.talk.clone()
+                });
+                let Ok(talk) = talk else {
+                    return;
+                };
+                let file = file.clone();
+                // Without a place to save, the conversation still goes on.
+                let _ = executor.spawn(async move { write(&file, &talk) }).await;
             }
         });
+    }
+
+    /// When to save, or `None` if everything is saved.
+    fn save_due(&mut self) -> Option<Instant> {
+        let due = self.unsaved.map(|(first, last)| {
+            let quiet = last + SAVE_DELAY;
+            quiet.min(first + LONGEST_UNSAVED)
+        });
+        self.is_saving = due.is_some();
+        due
     }
 
     pub fn is_working(&self) -> bool {
@@ -672,6 +710,7 @@ impl AgentPane {
         self.reports = Task::ready(());
         self.session = None;
         self.saving = Task::ready(());
+        self.is_saving = false;
         if let Some(file) = self.file.take() {
             let images = self.images.clone();
             let delete = move || {
@@ -1515,6 +1554,40 @@ mod tests {
             cost: Some(0.5),
             window: None,
         }]
+    }
+
+    #[gpui::test]
+    fn a_chat_is_saved_while_its_agent_keeps_writing(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
+        let kept = tempfile::tempdir().unwrap();
+        let file = kept.path().join("chat.json");
+        let agent = view.read_with(cx, |view, _| view.agent().clone());
+        agent.update(cx, |agent, _| agent.file = Some(file.clone()));
+        let kept = || read(&file).map(|talk| talk.draft);
+        let write = |text: String, cx: &mut gpui::VisualTestContext| {
+            agent.update(cx, |agent, cx| {
+                agent.talk.draft = text;
+                agent.save_soon(cx);
+            });
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        };
+        // Many changes in a row are saved together.
+        (0..20).for_each(|index| write(index.to_string(), cx));
+        assert_eq!(kept(), None);
+        (20..150).for_each(|index| write(index.to_string(), cx));
+        assert!(kept().unwrap().parse::<u32>().unwrap() >= 90);
+        cx.executor().advance_clock(SAVE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(kept().as_deref(), Some("149"));
+
+        // A chat that was closed does not come back.
+        write("more".into(), cx);
+        agent.update(cx, |agent, cx| agent.discard(cx));
+        cx.executor().advance_clock(SAVE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(kept(), None);
     }
 
     #[gpui::test]
