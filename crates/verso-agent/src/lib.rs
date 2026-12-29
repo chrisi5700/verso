@@ -261,6 +261,22 @@ pub struct Ask {
     step: String,
 }
 
+impl Ask {
+    /// Whether it asks for the consent to a plan, which is Markdown.
+    pub fn is_plan(&self) -> bool {
+        self.tool == "ExitPlanMode"
+    }
+
+    pub fn title(&self) -> String {
+        match &*self.tool {
+            _ if !self.questions.is_empty() => "The agent has a question".into(),
+            _ if self.is_plan() => "Go ahead with this plan?".into(),
+            tool if starts(tool) => "Start another agent?".into(),
+            tool => format!("Allow {tool}?"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
     pub text: String,

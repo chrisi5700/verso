@@ -46,6 +46,7 @@ futures = "0.3"
 image = "0.25"
 jiff = "1"
 notify = "9"
+qrcodegen = "1.8"
 ratex-layout = "0.1.16"
 ratex-parser = "0.1.16"
 ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
@@ -65,6 +66,7 @@ verso-lang.workspace = true
 verso-mesh.workspace = true
 verso-model.workspace = true
 verso-pdf.workspace = true
+verso-remote.workspace = true
 verso-review.workspace = true
 verso-run.workspace = true
 verso-syntax.workspace = true

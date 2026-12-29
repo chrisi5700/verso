@@ -20,6 +20,7 @@ verso-lang = { path = "crates/verso-lang" }
 verso-mesh = { path = "crates/verso-mesh" }
 verso-model = { path = "crates/verso-model" }
 verso-pdf = { path = "crates/verso-pdf" }
+verso-remote = { path = "crates/verso-remote" }
 verso-review = { path = "crates/verso-review" }
 verso-run = { path = "crates/verso-run" }
 verso-syntax = { path = "crates/verso-syntax" }

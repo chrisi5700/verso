@@ -134,6 +134,21 @@ OpenRouter. Everything must also work without a model.
       the other sorts the changes into them (US01).
 - [x] Rank changes by relevance and role (US01). Sorting them by purpose does it.
 
+## Remote control
+
+A phone follows the chats over the user's Tailscale network
+(`crates/verso-remote`, `remote.rs`, `workspaces/phone.rs`).
+
+- [x] Pair a phone with a code, and remove it again.
+- [x] A page with all chats: read, write, queue, stop, begin new ones, and
+      answer questions. What is written without a connection is sent later, once.
+- [ ] Try it with the screen of the computer locked, and on a real phone.
+- [ ] Tell the phone when an agent stops or asks. This needs HTTPS, for which
+      `tailscale serve` can get a certificate, and an icon and manifest.
+- [ ] Show the changes of a worktree as diffs.
+- [ ] Pictures from the phone.
+- [ ] Wake the computer. Something else at home has to do that.
+
 ## Queue for heavy commands (US12)
 
 - [x] Builds and tests of all agents run one after the other, also across

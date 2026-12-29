@@ -198,6 +198,7 @@ commands! {
         NewClaudeChat "Start a conversation with Claude",
         NewCodexChat "Start a conversation with Codex",
         ShowStatistics "Show tokens and costs",
+        ShowRemote "Remote control",
     }
     Go {
         GoToFile "Go to file" "mod-p",

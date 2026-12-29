@@ -35,7 +35,7 @@ fn chat_title(pane: &AgentPane) -> String {
     title.chars().take(80).collect()
 }
 
-fn file_name(path: &Path) -> String {
+pub(super) fn file_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
 }
@@ -65,7 +65,7 @@ struct Order {
 }
 
 impl Workspaces {
-    fn panes(&self, cx: &App) -> Vec<(PathBuf, Entity<AgentPane>)> {
+    pub(super) fn panes(&self, cx: &App) -> Vec<(PathBuf, Entity<AgentPane>)> {
         let panes = self.open.iter().flat_map(|open| {
             let chats = &open.view.read(cx).chats;
             (0..chats.len()).map(|index| (open.root.clone(), chats.pane(index).clone()))
@@ -91,7 +91,7 @@ impl Workspaces {
         }
     }
 
-    fn at(&self, address: &str, cx: &App) -> Option<(PathBuf, Entity<AgentPane>)> {
+    pub(super) fn at(&self, address: &str, cx: &App) -> Option<(PathBuf, Entity<AgentPane>)> {
         let mut panes = self.panes(cx).into_iter();
         panes.find(|(_, pane)| pane.read(cx).talk.address == address)
     }

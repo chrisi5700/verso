@@ -2,6 +2,7 @@
 //! and goes on working while another one is shown.
 
 mod calls;
+mod phone;
 
 pub(crate) use calls::agent_called;
 
@@ -11,6 +12,7 @@ use crate::command::Command;
 use crate::map::{MapEvent, MapView};
 use crate::project::Base;
 use crate::recent;
+use crate::remote;
 use crate::settings;
 use crate::window::{Place, VersoWindow, WindowEvent, title, warn};
 use gpui::{
@@ -38,6 +40,8 @@ pub struct Workspaces {
     _activation: Subscription,
     /// Follows the queue of heavy commands.
     _queue: Task<()>,
+    /// Follows what paired phones want.
+    _phones: Task<()>,
     going: Task<()>,
 }
 
@@ -143,6 +147,7 @@ impl Workspaces {
             _map_events: events,
             _activation: activation,
             _queue: builds::follow(window, cx, Self::note_queue),
+            _phones: remote::follow(window, cx, Self::phone_called),
             going: Task::ready(()),
         }
     }
@@ -270,6 +275,7 @@ impl Workspaces {
     fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tell_news(window, cx);
         self.note_agents(cx);
+        remote::changed(cx);
         let occupied = self.open.iter().filter_map(|open| {
             let why = open.view.read(cx).is_occupied(cx)?;
             Some((open.root.clone(), why))

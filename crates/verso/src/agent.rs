@@ -510,6 +510,18 @@ impl AgentPane {
         cx.notify();
     }
 
+    /// Goes on with the queue after it was paused.
+    pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
+        self.talk.resume();
+        self.go_on(cx);
+    }
+
+    pub(crate) fn unqueue(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.talk.remove(id);
+        self.save_soon(cx);
+        cx.notify();
+    }
+
     /// Sends the next queued message if it is time for it.
     fn go_on(&mut self, cx: &mut Context<Self>) {
         let edited = self.editing.as_ref().map(|(id, ..)| *id);
@@ -555,6 +567,11 @@ impl AgentPane {
     }
 
     pub(crate) fn switch_to(&mut self, agent: Agent, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_agent(agent, cx);
+        self.focus(window, cx);
+    }
+
+    pub(crate) fn change_agent(&mut self, agent: Agent, cx: &mut Context<Self>) {
         if self.can_switch() && agent != self.talk.agent {
             self.reports = Task::ready(());
             self.session = None;
@@ -563,7 +580,6 @@ impl AgentPane {
             self.prepare(cx);
             self.save_soon(cx);
         }
-        self.focus(window, cx);
         cx.notify();
     }
 
@@ -671,13 +687,18 @@ impl AgentPane {
     }
 
     fn answer(&mut self, id: &str, reply: Reply, window: &mut Window, cx: &mut Context<Self>) {
+        self.reply(id, reply, cx);
+        self.focus(window, cx);
+    }
+
+    /// Answers a question of the agent, unless that has happened already.
+    pub(crate) fn reply(&mut self, id: &str, reply: Reply, cx: &mut Context<Self>) {
         if let Some(ask) = self.talk.answered(id) {
             if let Some(session) = &self.session {
                 session.reply(&ask, &reply);
             }
             self.note_question(Some(ask.id));
         }
-        self.focus(window, cx);
         cx.notify();
     }
 
@@ -1083,12 +1104,6 @@ impl AgentPane {
                 this.answer(&id, reply.clone(), window, cx);
             }))
         };
-        let title = match (ask.questions.is_empty(), ask.tool.as_str()) {
-            (false, _) => "The agent has a question".to_owned(),
-            (true, "ExitPlanMode") => "Go ahead with this plan?".to_owned(),
-            (true, tool) if verso_agent::starts(tool) => "Start another agent?".to_owned(),
-            (true, tool) => format!("Allow {tool}?"),
-        };
         let mut buttons = div().flex().flex_wrap().gap_2();
         if ask.questions.is_empty() {
             buttons = buttons.child(button("Allow".into(), true, Reply::Allow, cx));
@@ -1103,7 +1118,7 @@ impl AgentPane {
             .child(button("Decline".into(), false, Reply::Deny, cx))
             .children(always);
         let detail = (ask.questions.is_empty() && !ask.detail.is_empty()).then(|| {
-            if ask.tool == "ExitPlanMode" {
+            if ask.is_plan() {
                 let plan = markdown::prepare(&ask.detail).into_owned();
                 let plan = div()
                     .id("plan-frame")
@@ -1128,7 +1143,7 @@ impl AgentPane {
             .border_t_1()
             .border_color(rgb(theme::ACCENT))
             .bg(rgb(theme::CHROME))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(ask.title()))
             .children(detail)
             .children(questions)
             .child(buttons)
@@ -1210,8 +1225,7 @@ impl AgentPane {
         let resume = paused.then(|| {
             framed(segment("Send next", true)).on_click(cx.listener(|this, _, window, cx| {
                 this.focus(window, cx);
-                this.talk.resume();
-                this.go_on(cx);
+                this.resume(cx);
             }))
         });
         let rows = queue.iter().enumerate().map(|(index, queued)| {
@@ -1247,11 +1261,7 @@ impl AgentPane {
             );
             let remove = segment("Remove", false)
                 .id(("remove", id as usize))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.talk.remove(id);
-                    this.save_soon(cx);
-                    cx.notify();
-                }));
+                .on_click(cx.listener(move |this, _, _, cx| this.unqueue(id, cx)));
             row.child(ellipsis(line))
                 .children(sooner)
                 .children(own.then_some(edit))

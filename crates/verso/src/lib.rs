@@ -36,6 +36,7 @@ mod project;
 mod prompts;
 mod purpose;
 mod recent;
+mod remote;
 mod rendered;
 mod review;
 mod reviewed;
@@ -146,6 +147,7 @@ pub fn init(settings: Option<PathBuf>, cx: &mut App) {
     settings::init(settings, cx);
     recent::init(cx);
     builds::init(cx);
+    remote::init(cx);
     palette::bind_keys(cx);
     choices::bind_keys(cx);
     edit::bind_keys(cx);

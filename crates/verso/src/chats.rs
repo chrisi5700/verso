@@ -407,6 +407,31 @@ impl VersoWindow {
         }
     }
 
+    /// Begins a chat for somebody who is not here, so what is shown stays.
+    /// Returns its address.
+    pub(crate) fn begin_chat(
+        &mut self,
+        agent: Agent,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let free = |pane: &AgentPane| pane.can_switch() && pane.talk.is_blank();
+        let empty = self.chats.panes(cx).position(free);
+        let index = empty.unwrap_or_else(|| {
+            let talk = self.agent().read(cx).talk.with_same_choices();
+            self.chats.add(self.repository.root(), talk, window, cx);
+            self.chats.len() - 1
+        });
+        let pane = self.chats.pane(index).clone();
+        cx.notify();
+        pane.update(cx, |pane, cx| {
+            pane.change_agent(agent, cx);
+            pane.send_text(text, cx);
+            pane.talk.address.clone()
+        })
+    }
+
     /// Offers the agents that a new chat can be with.
     fn new_chat_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.weak_entity();

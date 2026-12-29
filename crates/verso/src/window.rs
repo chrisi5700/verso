@@ -19,6 +19,7 @@ use crate::model_settings::ModelSettings;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
 use crate::project::{Base, ChangedFile, Snapshot, short};
 use crate::recent;
+use crate::remote::{self, RemotePage};
 use crate::review::Progress;
 use crate::reviewed::Reviewed;
 use crate::runs::{Runs, Way};
@@ -70,6 +71,7 @@ pub enum Tab {
     Status,
     Settings,
     Statistics,
+    Remote,
 }
 
 /// How the panel on the left shows files.
@@ -208,6 +210,7 @@ pub struct VersoWindow {
     palette: Option<(Entity<Palette>, Subscription)>,
     settings: Option<Entity<SettingsPage>>,
     pub(crate) statistics: Option<Entity<StatisticsPage>>,
+    remote: Option<Entity<RemotePage>>,
     /// The settings that decide the colours in the open document.
     colors: theme::file::Palette,
     servers: String,
@@ -296,6 +299,7 @@ impl VersoWindow {
             palette: None,
             settings: None,
             statistics: None,
+            remote: None,
             colors: theme::current(),
             closed: HashSet::new(),
             opened: HashSet::new(),
@@ -741,7 +745,7 @@ impl VersoWindow {
             Command::CloseTab => match self.tab {
                 Tab::Code => !self.tabs.is_empty(),
                 Tab::Status => false,
-                Tab::Settings | Tab::Statistics => true,
+                Tab::Settings | Tab::Statistics | Tab::Remote => true,
             },
             Command::OpenSettingsFile => settings::path(cx).is_some(),
             Command::SortChanges | Command::ProposePurposes => !self.changes().is_empty(),
@@ -800,6 +804,7 @@ impl VersoWindow {
             | Command::NewClaudeChat
             | Command::NewCodexChat
             | Command::ShowStatistics
+            | Command::ShowRemote
             | Command::LayoutCode
             | Command::LayoutBoth
             | Command::LayoutAgent => true,
@@ -930,8 +935,13 @@ impl VersoWindow {
                 }
                 self.set_tab(Tab::Statistics, cx);
             }
+            Command::ShowRemote => {
+                self.remote.get_or_insert_with(|| cx.new(RemotePage::new));
+                self.set_tab(Tab::Remote, cx);
+            }
             Command::OpenSettingsFile => self.open_settings_file(window, cx),
             Command::CloseTab if self.tab == Tab::Statistics => self.close_statistics(cx),
+            Command::CloseTab if self.tab == Tab::Remote => self.close_remote(cx),
             Command::CloseTab => self.close_settings(cx),
             Command::CopyPath => self.copy_path(false, cx),
             Command::CopyFullPath => self.copy_path(true, cx),
@@ -1074,6 +1084,12 @@ impl VersoWindow {
 
     fn close_statistics(&mut self, cx: &mut Context<Self>) {
         self.statistics = None;
+        self.set_tab(Tab::Code, cx);
+    }
+
+    /// Closes the page. Remote control stays on.
+    fn close_remote(&mut self, cx: &mut Context<Self>) {
+        self.remote = None;
         self.set_tab(Tab::Code, cx);
     }
 
@@ -1841,6 +1857,7 @@ impl VersoWindow {
             .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Settings, cx)));
             tabs.push(settings.into_any_element());
         }
+        let statistics = tabs.len();
         if self.statistics.is_some() {
             let close = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
@@ -1853,12 +1870,25 @@ impl VersoWindow {
                 .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Statistics, cx)));
             tabs.push(statistics.into_any_element());
         }
+        if self.remote.is_some() {
+            let close = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.close_remote(cx);
+            });
+            let on = self.tab == Tab::Remote;
+            let icon = tab_icon("smartphone");
+            let remote = tab("remote".into(), "Remote control", icon, on)
+                .child(close_button(on, false).on_click(close))
+                .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Remote, cx)));
+            tabs.push(remote.into_any_element());
+        }
         let shown = match self.tab {
             Tab::Code => self.current,
             Tab::Status => self.tabs.len(),
             Tab::Settings => self.tabs.len() + 1,
+            Tab::Statistics => statistics,
             // The last one.
-            Tab::Statistics => tabs.len() - 1,
+            Tab::Remote => tabs.len() - 1,
         };
         let count = tabs.len();
         self.strip.draw("tabs", (shown, count), self.room, tabs)
@@ -1904,6 +1934,9 @@ impl VersoWindow {
         if let (Tab::Statistics, Some(statistics)) = (self.tab, &self.statistics) {
             return statistics.clone().into_any_element();
         }
+        if let (Tab::Remote, Some(remote)) = (self.tab, &self.remote) {
+            return remote.clone().into_any_element();
+        }
         if let Some(problem) = &self.problem {
             return focused_notice(problem.clone(), &self.code_focus).into_any_element();
         }
@@ -1932,7 +1965,7 @@ impl VersoWindow {
             _ if self.tabs.is_empty() => {
                 focused_notice("No file is open", &self.code_focus).into_any_element()
             }
-            (_, Tab::Code | Tab::Settings | Tab::Statistics) => {
+            (_, Tab::Code | Tab::Settings | Tab::Statistics | Tab::Remote) => {
                 if std::mem::take(&mut self.wants_focus) {
                     self.code_focus.focus(window, cx);
                 }
@@ -2011,6 +2044,15 @@ impl VersoWindow {
                 format!("{branch}, compared with {base}")
             }))
             .child(div().flex_1())
+            .children(remote::is_on(cx).then(|| {
+                div()
+                    .id("remote-on")
+                    .cursor_pointer()
+                    .child("Remote control is on")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run(Command::ShowRemote, window, cx);
+                    }))
+            }))
             .children(self.run_status(cx))
             .children(crate::builds::status(cx).map(|(step, what)| {
                 div()
