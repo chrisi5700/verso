@@ -197,6 +197,7 @@ commands! {
         NewConversation "Start a new conversation",
         NewClaudeChat "Start a conversation with Claude",
         NewCodexChat "Start a conversation with Codex",
+        ShowStatistics "Show tokens and costs",
     }
     Go {
         GoToFile "Go to file" "mod-p",
@@ -286,6 +287,7 @@ impl Command {
                 | Self::NewTerminal
                 | Self::ChooseModel
                 | Self::OpenChat
+                | Self::ShowStatistics
                 | Self::GoToDefinition
                 | Self::Back
                 | Self::NextTab

@@ -1264,11 +1264,12 @@ fn duration(since: Instant) -> String {
     }
 }
 
-fn thousands(tokens: u64) -> String {
+pub(crate) fn thousands(tokens: u64) -> String {
     match tokens {
         0..1000 => tokens.to_string(),
         1000..1_000_000 => format!("{}k", tokens / 1000),
-        _ => format!("{:.1}M", tokens as f64 / 1e6),
+        1_000_000..1_000_000_000 => format!("{:.1}M", tokens as f64 / 1e6),
+        _ => format!("{:.2}B", tokens as f64 / 1e9),
     }
 }
 

@@ -167,7 +167,7 @@ pub(crate) fn problem(error: Error) -> Problem {
     }
 }
 
-fn dollars(cost: f64) -> String {
+pub(crate) fn dollars(cost: f64) -> String {
     match cost {
         ..0.0001 => "less than $0.0001".into(),
         ..0.01 => format!("${cost:.4}"),

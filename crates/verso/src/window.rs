@@ -25,6 +25,7 @@ use crate::runs::{Runs, Way};
 use crate::search::Search;
 use crate::settings;
 use crate::settings_page::SettingsPage;
+use crate::statistics::StatisticsPage;
 use crate::tabs::{FileTab, full_path};
 use crate::theme::{self, rgb, ui};
 use crate::tree::TreeRow;
@@ -68,6 +69,7 @@ pub enum Tab {
     Code,
     Status,
     Settings,
+    Statistics,
 }
 
 /// How the panel on the left shows files.
@@ -205,6 +207,7 @@ pub struct VersoWindow {
     menu_state: MenuState,
     palette: Option<(Entity<Palette>, Subscription)>,
     settings: Option<Entity<SettingsPage>>,
+    pub(crate) statistics: Option<Entity<StatisticsPage>>,
     /// The settings that decide the colours in the open document.
     colors: theme::file::Palette,
     servers: String,
@@ -292,6 +295,7 @@ impl VersoWindow {
             menu_state: Default::default(),
             palette: None,
             settings: None,
+            statistics: None,
             colors: theme::current(),
             closed: HashSet::new(),
             opened: HashSet::new(),
@@ -737,7 +741,7 @@ impl VersoWindow {
             Command::CloseTab => match self.tab {
                 Tab::Code => !self.tabs.is_empty(),
                 Tab::Status => false,
-                Tab::Settings => true,
+                Tab::Settings | Tab::Statistics => true,
             },
             Command::OpenSettingsFile => settings::path(cx).is_some(),
             Command::SortChanges | Command::ProposePurposes => !self.changes().is_empty(),
@@ -795,6 +799,7 @@ impl VersoWindow {
             | Command::NewConversation
             | Command::NewClaudeChat
             | Command::NewCodexChat
+            | Command::ShowStatistics
             | Command::LayoutCode
             | Command::LayoutBoth
             | Command::LayoutAgent => true,
@@ -918,7 +923,15 @@ impl VersoWindow {
                     .get_or_insert_with(|| cx.new(|cx| SettingsPage::new(root, window, cx)));
                 self.set_tab(Tab::Settings, cx);
             }
+            Command::ShowStatistics => {
+                match &self.statistics {
+                    Some(page) => page.update(cx, |page, cx| page.read_again(cx)),
+                    None => self.statistics = Some(cx.new(StatisticsPage::new)),
+                }
+                self.set_tab(Tab::Statistics, cx);
+            }
             Command::OpenSettingsFile => self.open_settings_file(window, cx),
+            Command::CloseTab if self.tab == Tab::Statistics => self.close_statistics(cx),
             Command::CloseTab => self.close_settings(cx),
             Command::CopyPath => self.copy_path(false, cx),
             Command::CopyFullPath => self.copy_path(true, cx),
@@ -1056,6 +1069,11 @@ impl VersoWindow {
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = None;
+        self.set_tab(Tab::Code, cx);
+    }
+
+    fn close_statistics(&mut self, cx: &mut Context<Self>) {
+        self.statistics = None;
         self.set_tab(Tab::Code, cx);
     }
 
@@ -1823,10 +1841,24 @@ impl VersoWindow {
             .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Settings, cx)));
             tabs.push(settings.into_any_element());
         }
+        if self.statistics.is_some() {
+            let close = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.close_statistics(cx);
+            });
+            let on = self.tab == Tab::Statistics;
+            let icon = tab_icon("chart-column");
+            let statistics = tab("statistics".into(), "Tokens and costs", icon, on)
+                .child(close_button(on, false).on_click(close))
+                .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Statistics, cx)));
+            tabs.push(statistics.into_any_element());
+        }
         let shown = match self.tab {
             Tab::Code => self.current,
             Tab::Status => self.tabs.len(),
             Tab::Settings => self.tabs.len() + 1,
+            // The last one.
+            Tab::Statistics => tabs.len() - 1,
         };
         let count = tabs.len();
         self.strip.draw("tabs", (shown, count), self.room, tabs)
@@ -1869,6 +1901,9 @@ impl VersoWindow {
         if let (Tab::Settings, Some(settings)) = (self.tab, &self.settings) {
             return settings.clone().into_any_element();
         }
+        if let (Tab::Statistics, Some(statistics)) = (self.tab, &self.statistics) {
+            return statistics.clone().into_any_element();
+        }
         if let Some(problem) = &self.problem {
             return focused_notice(problem.clone(), &self.code_focus).into_any_element();
         }
@@ -1897,7 +1932,7 @@ impl VersoWindow {
             _ if self.tabs.is_empty() => {
                 focused_notice("No file is open", &self.code_focus).into_any_element()
             }
-            (_, Tab::Code | Tab::Settings) => {
+            (_, Tab::Code | Tab::Settings | Tab::Statistics) => {
                 if std::mem::take(&mut self.wants_focus) {
                     self.code_focus.focus(window, cx);
                 }

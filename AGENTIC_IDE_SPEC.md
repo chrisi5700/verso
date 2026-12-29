@@ -101,6 +101,7 @@ As a developer, I want the agent, code and running work accessible together.
 - Stream the main conversation. Allow interruption and a separate queue of follow-up messages that can be reordered, edited or removed until dispatched. Send the next message when the current turn finishes. Pause after interruption or error.
 - Claude Code and Codex can both be the agent of a chat, each run as the program that the user installed and signed in to. The button for a new chat opens a menu of the agents. Chat, models, permissions, skills, side chats, earlier chats, pictures and the build queue work the same with both.
 - Support scratch buffers for pseudocode, direct attachments and per-agent usage/cost statistics where available. Mark estimates and missing data explicitly.
+- A page shows the tokens of every model and what they would cost at API prices, for a day, a week, a month or everything that Claude Code and Codex still keep. A request counts once, however often it was written down. Models without a known price are named and left out of the sum.
 
 **Acceptance.** Monitor a running command and queue a follow-up without losing the main reply. Return to the same code and draft after switching tasks.
 

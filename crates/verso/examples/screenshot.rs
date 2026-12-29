@@ -91,6 +91,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             view.run(Command::ToggleBreakpoint, window, cx);
         })?;
     }
+    window.update(&mut cx, |view, window, cx| {
+        view.run(Command::ShowStatistics, window, cx);
+    })?;
+    // The chats of a month take a moment to read.
+    for _ in 0..10 {
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+    let image = cx.capture_screenshot(window.into())?;
+    image.save(output.join("18-statistics.png"))?;
+    window.update(&mut cx, |view, window, cx| {
+        view.run(Command::CloseTab, window, cx);
+    })?;
     let steps: [(&str, Command); 13] = [
         ("1-start", Command::LayoutCode),
         ("2-next", Command::NextChange),
