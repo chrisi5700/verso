@@ -494,10 +494,17 @@ impl VersoWindow {
 
     fn show_file(&mut self, path: RepoPath, outside: bool, cx: &mut Context<Self>) {
         let file = match outside {
-            true => Some(ChangedFile::outside(path)),
+            true => Some(ChangedFile::outside(path.clone())),
             false => self.snapshot.as_ref().and_then(|s| s.file(&path)),
         };
-        if let Some(file) = file {
+        // Git ignores some files, which are only on disk.
+        let ignored = || {
+            let path = self.repository.root().join(path.to_path()?);
+            let path = path.is_file().then_some(path)?;
+            let path = RepoPath::new(path.as_os_str().as_encoded_bytes());
+            Some(ChangedFile::outside(path))
+        };
+        if let Some(file) = file.or_else(ignored) {
             self.open(file, cx);
         }
     }

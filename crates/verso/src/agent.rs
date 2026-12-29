@@ -16,8 +16,8 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, FollowMode,
-    FontWeight, ListAlignment, ListState, SharedString, Subscription, Task, Window, div, list,
-    prelude::*, px,
+    FontWeight, ListAlignment, ListState, RenderImage, SharedString, Subscription, Task, Window,
+    div, list, prelude::*, px,
 };
 use gpui_base::SelectableText;
 use gpui_component::input::{Enter, InputEvent, Paste, Textarea, TextareaState};
@@ -25,8 +25,8 @@ use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use verso_agent::{
     Agent, Ask, Call, Conversation, Entry, Event, Helper, Item, Launch, Letter, Question, Queued,
@@ -74,6 +74,9 @@ pub(crate) struct AgentPane {
     pub(crate) unfolded: HashSet<usize>,
     /// Steps that a model is explaining, or could not explain.
     pub(crate) explaining: HashMap<String, Explaining>,
+    /// Small versions of the pictures that the agent looked at, by step. `None`
+    /// if there is none, or not yet.
+    pub(crate) looked_at: HashMap<String, Option<Arc<RenderImage>>>,
     pub(crate) message: Entity<TextareaState>,
     pub(crate) editing: Option<(u64, Entity<TextareaState>, Subscription)>,
     /// The options chosen so far for each question asked.
@@ -194,6 +197,12 @@ impl AgentPane {
             Some(file) => file.with_extension("images"),
             None => std::env::temp_dir().join("verso-images"),
         };
+        cx.on_release(|this, cx| {
+            for picture in this.looked_at.drain().filter_map(|(_, picture)| picture) {
+                cx.drop_image(picture, None);
+            }
+        })
+        .detach();
         let (folder, kept) = (images.clone(), talk.images().to_vec());
         cx.background_executor()
             .spawn(async move { images::tidy(&folder, &kept) })
@@ -212,6 +221,7 @@ impl AgentPane {
             list,
             unfolded: HashSet::new(),
             explaining: HashMap::new(),
+            looked_at: HashMap::new(),
             message,
             editing: None,
             chosen: Vec::new(),
@@ -656,6 +666,10 @@ impl AgentPane {
             self.list.splice(changed..old, new - changed);
         }
         self.unfolded.retain(|index| *index < new);
+        // Also if nobody sees it now, as the file may be another one later.
+        for index in changed..new {
+            self.look_at(index, cx);
+        }
         if let Some((to, text)) = self.talk.take_report() {
             cx.emit(AgentEvent::Report(to, text));
         }
@@ -885,6 +899,7 @@ impl AgentPane {
     }
 
     fn item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.look_at(index, cx);
         let Some(item) = self.talk.items().get(index) else {
             return div().into_any_element();
         };
@@ -985,7 +1000,14 @@ impl AgentPane {
                 let doing = doing.map_or(String::new(), |doing| format!(": {doing}"));
                 format!("{}{doing}", helper.about)
             }
-            None => without_folder(&tool.summary, &self.root).to_owned(),
+            None => match (self.looked_at.get(&tool.id), &tool.path) {
+                (Some(Some(_)), Some(path)) => path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                _ => without_folder(&tool.summary, &self.root).to_owned(),
+            },
         };
         let has_helper = helper.is_some();
         let id = tool.id.clone();
@@ -1019,13 +1041,18 @@ impl AgentPane {
                     cx.emit(AgentEvent::Open(path.clone()));
                 }))
         });
+        let picture = self.picture(tool, cx);
+        let has_picture = picture.is_some();
         let line = div()
             .id(("step", index))
             .group(STEP)
             // Its icon, not its background, lines up with the text around it.
             .mx(ui(-8.))
             .px(ui(8.))
-            .h(ui(26.))
+            .map(|line| match has_picture {
+                true => line.py(ui(4.)),
+                false => line.h(ui(26.)),
+            })
             .flex()
             .items_center()
             .gap(ui(STEP_GAP))
@@ -1034,7 +1061,9 @@ impl AgentPane {
             .text_size(ui(12.5))
             .hover(|style| style.bg(rgb(theme::HOVERED)))
             .child(icon(step_icon(&tool.name), STEP_ICON, sign))
-            .child(
+            .children(picture)
+            // The picture says that it was looked at.
+            .children((!has_picture).then(|| {
                 div()
                     .flex_none()
                     .font_weight(FontWeight::MEDIUM)
@@ -1043,8 +1072,8 @@ impl AgentPane {
                     } else {
                         theme::MUTED
                     }))
-                    .child(step_name(&tool.name)),
-            )
+                    .child(step_name(&tool.name))
+            }))
             .child(
                 ellipsis(summary)
                     .font_family(theme::code_font())

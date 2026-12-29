@@ -1,20 +1,21 @@
 //! Pictures in messages to the agent: pasted or dropped, kept as files, and
 //! shown small.
 
-use crate::agent::AgentPane;
+use crate::agent::{AgentEvent, AgentPane};
 use crate::theme::{self, rgb, ui};
 use crate::window::warn;
 use gpui::{
-    AnyElement, ClipboardEntry, Context, Entity, ExternalPaths, Focusable, ObjectFit, SharedString,
-    Window, div, img, prelude::*, px,
+    AnyElement, ClipboardEntry, Context, Entity, ExternalPaths, Focusable, ObjectFit, RenderImage,
+    SharedString, Window, div, img, prelude::*, px,
 };
 use gpui_component::input::{InlineToken, InputContent, TextareaState};
 use gpui_component::tooltip::Tooltip;
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use verso_agent::{Image, image_names};
+use verso_agent::{Image, Item, Tool, ToolState, image_names};
 
 /// Larger pictures are scaled down, as the agent would do it anyway.
 const MAX_SIDE: u32 = 2000;
@@ -127,7 +128,101 @@ pub(crate) fn mark_names(
     let _ = field.set_tokens(content, cx);
 }
 
+/// How high and wide a picture that the agent looked at is shown.
+const SEEN: [f32; 2] = [110., 330.];
+
+/// Reads a picture as large as a sharp screen needs it for [`SEEN`].
+fn seen(file: &Path) -> Option<RenderImage> {
+    let reader = ImageReader::open(file).ok()?.with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let turned = decoder.orientation().ok()?;
+    let mut picture = DynamicImage::from_decoder(decoder).ok()?;
+    picture.apply_orientation(turned);
+    let [height, width] = SEEN.map(|side| side as u32 * 2);
+    if picture.height() > height || picture.width() > width {
+        picture = picture.thumbnail(width, height);
+    }
+    let mut picture = picture.into_rgba8();
+    for pixel in picture.pixels_mut() {
+        // The library wants blue first.
+        pixel.0.swap(0, 2);
+    }
+    Some(RenderImage::new(vec![Frame::new(picture)]))
+}
+
+/// The picture that the agent has looked at in this step.
+fn looks_at(tool: &Tool) -> Option<&Path> {
+    let looks = tool.name == "Read" && tool.state == ToolState::Done;
+    tool.path
+        .as_deref()
+        .filter(|path| looks && is_picture(path))
+}
+
 impl AgentPane {
+    /// Reads the picture that a step is about, once. Agents often replace theirs
+    /// with the next one, and this keeps the one that was there at that time.
+    pub(crate) fn look_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(Item::Tool(tool)) = self.talk.items().get(index) else {
+            return;
+        };
+        let Some(path) = looks_at(tool) else {
+            return;
+        };
+        if self.looked_at.contains_key(&tool.id) {
+            return;
+        }
+        let (id, path) = (tool.id.clone(), path.to_owned());
+        self.looked_at.insert(id.clone(), None);
+        let picture = cx.background_spawn(async move { seen(&path) });
+        cx.spawn(async move |this, cx| {
+            let Some(picture) = picture.await else {
+                return;
+            };
+            // Fails only if the chat has been closed.
+            let _ = this.update(cx, |this, cx| {
+                this.looked_at.insert(id.clone(), Some(Arc::new(picture)));
+                let step = |item: &Item| matches!(item, Item::Tool(tool) if tool.id == id);
+                if let Some(index) = this.talk.items().iter().rposition(step) {
+                    this.step_changed(index, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The picture that the agent has looked at in a step, if it was still there.
+    pub(crate) fn picture(
+        &self,
+        tool: &Tool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let picture = self.looked_at.get(&tool.id)?.clone()?;
+        let path = tool.path.clone()?;
+        let [width, height] = [picture.size(0).width.0, picture.size(0).height.0];
+        // Small ones are not blown up.
+        let scale = (SEEN[0] / height as f32)
+            .min(SEEN[1] / width as f32)
+            .min(1.);
+        let [width, height] = [width, height].map(|side| ui(side as f32 * scale));
+        let shown = img(picture).w(width).h(height);
+        Some(
+            div()
+                .id("picture")
+                .flex_none()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(theme::CONTROL_LINE))
+                .overflow_hidden()
+                .hover(|style| style.border_color(rgb(theme::ACCENT)))
+                .tooltip(|window, cx| Tooltip::new("Open the picture").build(window, cx))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(AgentEvent::Open(path.clone()));
+                }))
+                .child(shown),
+        )
+    }
+
     /// Takes pictures from the clipboard. Returns whether there were any.
     pub(crate) fn paste_images(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(clipboard) = cx.read_from_clipboard() else {
@@ -349,6 +444,7 @@ mod tests {
     use super::*;
     use crate::code::tests::{open, settle};
     use gpui::{ClipboardItem, TestAppContext};
+    use verso_agent::Event;
 
     fn picture(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
         encode(&DynamicImage::new_rgb8(width, height), format).unwrap()
@@ -377,6 +473,57 @@ mod tests {
         // They are too new to be deleted.
         tidy(folder.path(), &[]);
         assert!(file.exists());
+    }
+
+    #[gpui::test]
+    fn pictures_that_the_agent_looked_at_are_shown(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
+        let agent = view.read_with(cx, |view, _| view.agent().clone());
+        let file = directory.path().join("shot.png");
+        let look = |id: &str, path: &Path, cx: &mut gpui::VisualTestContext| {
+            let step = Tool {
+                id: id.into(),
+                name: "Read".into(),
+                path: Some(path.to_owned()),
+                ..Tool::default()
+            };
+            let done = Event::ToolDone {
+                id: id.into(),
+                failed: false,
+                output: String::new(),
+            };
+            agent.update(cx, |agent, cx| {
+                agent.apply(vec![Event::Tool(step), done], cx);
+            });
+            settle(cx);
+        };
+        let shown = |id: &str, cx: &mut gpui::VisualTestContext| {
+            agent.read_with(cx, |agent, _| {
+                let picture = agent.looked_at.get(id).cloned().flatten();
+                picture.map(|picture| {
+                    let size = picture.size(0);
+                    (size.width.0, size.height.0)
+                })
+            })
+        };
+        agent.update(cx, |agent, cx| agent.send_text("Look".into(), cx));
+        std::fs::write(&file, picture(30, 20, ImageFormat::Png)).unwrap();
+        look("a", &file, cx);
+        // The next one has the same name.
+        std::fs::write(&file, picture(4000, 1000, ImageFormat::Png)).unwrap();
+        look("b", &file, cx);
+        look("gone", &directory.path().join("gone.png"), cx);
+        look("text", &directory.path().join("file.txt"), cx);
+        assert_eq!(shown("a", cx), Some((30, 20)));
+        assert_eq!(shown("b", cx), Some((660, 165)));
+        assert_eq!((shown("gone", cx), shown("text", cx)), (None, None));
+
+        agent.update(cx, |_, cx| cx.emit(AgentEvent::Open(file)));
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.file().unwrap().path.to_string().ends_with("shot.png"));
+        });
     }
 
     #[gpui::test]

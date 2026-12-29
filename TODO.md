@@ -87,6 +87,7 @@ Everything below hangs off this, so it comes first.
 - [x] Formulas in LaTeX, in answers, plans and Markdown files.
 - [x] Select text across messages with the mouse.
 - [x] Pictures in messages, pasted or dropped, shown small above the text.
+- [x] Pictures that the agent looked at, shown small in their step.
 - [x] Several chats at once, each in a tab apart from the files.
 - [ ] Ctrl+S in the message box puts the text aside as a draft, and Ctrl+S
       again brings it back, as in Claude Code's terminal interface. Elsewhere
