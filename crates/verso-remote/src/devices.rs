@@ -2,8 +2,11 @@
 //! fingerprint is kept here.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,11 +37,19 @@ pub struct Devices {
     /// `None` in tests.
     file: Option<PathBuf>,
     state: Mutex<State>,
+    /// What they did, by the names that they gave it. If the answer is lost on
+    /// the way, they ask again, and that must not do it twice. It is kept here
+    /// as remote control can be turned off and on in between.
+    pub(crate) done: Mutex<VecDeque<(String, Value)>>,
 }
 
 #[derive(Default)]
 struct State {
+    /// As far as known. Another Verso can change the file.
     all: Vec<Device>,
+    /// The keys of those removed here. They must not come in again, even if
+    /// that could not be saved.
+    removed: Vec<String>,
     /// For the next device, and until when.
     code: Option<(String, Instant)>,
 }
@@ -60,15 +71,9 @@ fn fingerprint(key: &str) -> String {
 
 impl Devices {
     pub fn open(file: Option<PathBuf>) -> Self {
-        let text = file.as_ref().and_then(|file| std::fs::read(file).ok());
-        let all = text.and_then(|text| serde_json::from_slice(&text).ok());
-        let state = State {
-            all: all.unwrap_or_default(),
-            code: None,
-        };
         Self {
             file,
-            state: Mutex::new(state),
+            ..Self::default()
         }
     }
 
@@ -76,8 +81,46 @@ impl Devices {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The devices as they are now, also if another Verso has changed them.
+    fn latest(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state();
+        let State { all, removed, .. } = &mut *state;
+        all.retain(|device| !removed.contains(&device.key));
+        let Some(file) = &self.file else {
+            return state;
+        };
+        let mut all: Vec<Device> = match std::fs::read(file) {
+            Ok(text) => match serde_json::from_slice(&text) {
+                Ok(all) => all,
+                Err(_) => return state,
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+            Err(_) => return state,
+        };
+        all.retain(|device| !state.removed.contains(&device.key));
+        for device in &mut all {
+            let known = state.all.iter().find(|known| known.key == device.key);
+            device.seen = known.and_then(|known| known.seen);
+        }
+        state.all = all;
+        state
+    }
+
+    /// Keeps others from changing the file until this is dropped.
+    fn lock(&self) -> io::Result<Option<File>> {
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        if let Some(directory) = file.parent() {
+            std::fs::create_dir_all(directory)?;
+        }
+        let lock = File::create(file.with_extension("lock"))?;
+        lock.lock()?;
+        Ok(Some(lock))
+    }
+
     pub fn all(&self) -> Vec<Device> {
-        self.state().all.clone()
+        self.latest().all.clone()
     }
 
     /// Makes the code that the next device needs. The one before it is void.
@@ -94,7 +137,8 @@ impl Devices {
     /// Lets a device in that knows the code, which nobody can use again.
     /// Returns its key.
     pub(crate) fn pair(&self, code: &str, name: &str) -> io::Result<Option<String>> {
-        let mut state = self.state();
+        let _lock = self.lock()?;
+        let mut state = self.latest();
         let fits = |(known, until): &(String, Instant)| known == code && Instant::now() < *until;
         if !state.code.as_ref().is_some_and(fits) {
             return Ok(None);
@@ -117,7 +161,7 @@ impl Devices {
     /// Whether this is the key of a device, which is then noted as connected.
     pub(crate) fn admit(&self, key: &str) -> bool {
         let key = fingerprint(key);
-        let mut state = self.state();
+        let mut state = self.latest();
         let device = state.all.iter_mut().find(|device| device.key == key);
         device.is_some_and(|device| {
             device.seen = Some(Instant::now());
@@ -126,9 +170,9 @@ impl Devices {
     }
 
     pub fn remove(&self, device: &Device) -> io::Result<()> {
-        let mut state = self.state();
-        // It must not come in again, even if this cannot be saved.
-        state.all.retain(|known| known.key != device.key);
+        self.state().removed.push(device.key.clone());
+        let _lock = self.lock()?;
+        let state = self.latest();
         self.write(&state.all)
     }
 
@@ -136,9 +180,6 @@ impl Devices {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        if let Some(directory) = file.parent() {
-            std::fs::create_dir_all(directory)?;
-        }
         let temporary = file.with_extension("new");
         std::fs::write(&temporary, serde_json::to_vec(all)?)?;
         std::fs::rename(temporary, file)
@@ -169,5 +210,26 @@ mod tests {
         devices.remove(&devices.all()[0]).unwrap();
         assert!(!devices.admit(&key));
         assert!(!Devices::open(Some(file)).admit(&key));
+    }
+
+    #[test]
+    fn two_versos_know_the_same_devices() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("devices.json");
+        let [one, two] = [(); 2].map(|()| Devices::open(Some(file.clone())));
+        let pair = |devices: &Devices| {
+            let code = devices.new_code().unwrap();
+            devices.pair(&code, "Phone").unwrap().unwrap()
+        };
+        let lost = pair(&one);
+        assert!(two.admit(&lost));
+        one.remove(&one.all()[0]).unwrap();
+        assert!(!two.admit(&lost));
+        let (first, second) = (pair(&one), pair(&two));
+        for devices in [&one, &two] {
+            assert!(devices.admit(&first) && devices.admit(&second));
+            assert!(!devices.admit(&lost));
+            assert_eq!(devices.all().len(), 2);
+        }
     }
 }

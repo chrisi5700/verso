@@ -9213,11 +9213,13 @@ dependencies = [
 name = "verso-remote"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "getrandom 0.4.4",
  "markdown",
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tempfile",
  "tiny_http",
  "verso-agent",

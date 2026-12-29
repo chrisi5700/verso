@@ -102,3 +102,5 @@ textarea {
   background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
 }
 .empty { padding: 20px 8px; color: var(--muted); }
+/* A long line would look like a short one, and somebody may allow it. */
+#ask pre { white-space: pre-wrap; overflow-wrap: anywhere; }

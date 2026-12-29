@@ -283,6 +283,9 @@ impl Offer {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ask {
     pub id: String,
+    /// No other question ever has this one, while programs count their ids from
+    /// the start again. Given to it by the [`Conversation`].
+    pub token: String,
     pub tool: String,
     pub summary: String,
     /// Everything that would be done, for the reader to check.

@@ -816,6 +816,7 @@ fn ask(message: &Value, root: &Path) -> Option<Ask> {
         Vec::new()
     };
     Some(Ask {
+        token: String::new(),
         id: text(&message["request_id"]),
         summary: summary(&input, root),
         detail: match input["plan"].as_str() {

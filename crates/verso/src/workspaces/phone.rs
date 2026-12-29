@@ -1,12 +1,15 @@
 //! What a paired phone sees of the chats, and what it does in them.
 
 use super::Workspaces;
+use super::calls::file_name;
 use crate::agent::{AgentPane, News};
 use gpui::{App, Context, Window};
+use std::path::Path;
 use verso_agent::Reply;
 use verso_remote::{Act, Answer, Call, Line, Look, Open};
 
 const CLOSED: &str = "This chat is not open any more";
+const ANSWERED: &str = "This question is not open any more";
 
 fn open(pane: &AgentPane, count: usize) -> Open {
     let items = pane.talk.items();
@@ -30,6 +33,17 @@ impl Workspaces {
             } => {
                 let _ = answer.send(self.look(chat.as_deref(), count, cx));
             }
+            Call::Seen { chat } => {
+                let Some((_, pane)) = self.at(&chat, cx) else {
+                    return;
+                };
+                // What asks is only seen once it is answered.
+                pane.update(cx, |pane, cx| {
+                    if matches!(pane.news(), Some(News::Stopped | News::Failed)) {
+                        pane.seen(cx);
+                    }
+                });
+            }
             Call::Item {
                 chat,
                 index,
@@ -46,19 +60,21 @@ impl Workspaces {
         }
     }
 
-    fn look(&self, chat: Option<&str>, count: usize, cx: &mut App) -> Look {
+    fn look(&self, chat: Option<&str>, count: usize, cx: &App) -> Look {
         let shown = chat
             .and_then(|chat| self.at(chat, cx))
             .map(|(_, pane)| pane);
-        if let Some(pane) = &shown {
-            // What asks is only seen once it is answered.
-            pane.update(cx, |pane, cx| {
-                if matches!(pane.news(), Some(News::Stopped | News::Failed)) {
-                    pane.seen(cx);
-                }
-            });
-        }
-        let chats = self.panes(cx).into_iter().map(|(root, pane)| {
+        let panes = self.panes(cx);
+        let place = |root: &Path| {
+            let name = file_name(root);
+            let mut others = panes.iter().filter(|(other, _)| other != root);
+            match others.any(|(other, _)| file_name(other) == name) {
+                // Otherwise a new chat could begin in the wrong one.
+                true => root.display().to_string(),
+                false => name,
+            }
+        };
+        let chats = panes.iter().map(|(root, pane)| {
             let pane = pane.read(cx);
             Line {
                 address: pane.talk.address.clone(),
@@ -66,7 +82,7 @@ impl Workspaces {
                     .talk
                     .title()
                     .map(|title| title.chars().take(200).collect()),
-                place: super::calls::file_name(&root),
+                place: place(root),
                 agent: pane.talk.agent,
                 state: pane.state(),
                 works: pane.is_working(),
@@ -115,7 +131,13 @@ impl Workspaces {
                     Answer::Deny => Reply::Deny,
                     Answer::Options(options) => Reply::Answers(options),
                 };
-                pane.update(cx, |pane, cx| pane.reply(&ask, reply, cx));
+                // It may have come late, and something else is asked by now.
+                let mut asked = pane.read(cx).talk.asks().iter();
+                let id = asked
+                    .find(|open| open.token == ask)
+                    .map(|ask| ask.id.clone());
+                let id = id.ok_or(ANSWERED)?;
+                pane.update(cx, |pane, cx| pane.reply(&id, reply, cx));
             }
             Act::New {
                 beside,
@@ -142,7 +164,7 @@ mod tests {
     use crate::code::tests::settle;
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use std::sync::mpsc;
-    use verso_agent::{Agent, Event, Item};
+    use verso_agent::{Agent, Ask, Event, Item};
     use verso_git::Repository;
 
     fn act(
@@ -215,6 +237,26 @@ mod tests {
         let open = look(&this, &chat, 1, cx).open.unwrap();
         assert_eq!((open.total, open.queue.len()), (2, 0));
         assert_eq!(open.items, [Item::Agent("Hi".into())]);
+
+        // The program counts its questions from 0 whenever it starts.
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            let mut ask = Ask::default();
+            ask.id = "0".into();
+            main.update(cx, |pane, cx| pane.apply(vec![Event::Ask(ask)], cx));
+            tokens.push(look(&this, &chat, 1, cx).open.unwrap().ask.unwrap().token);
+            let answer = |ask: &String| Act::Answer {
+                chat: chat.clone(),
+                ask: ask.clone(),
+                answer: Answer::Allow,
+            };
+            if let [old, _] = &tokens[..] {
+                assert_eq!(act(&this, answer(old), cx), Err(ANSWERED.into()));
+                assert!(look(&this, &chat, 1, cx).open.unwrap().ask.is_some());
+            }
+            assert_eq!(act(&this, answer(tokens.last().unwrap()), cx), Ok(None));
+            assert!(look(&this, &chat, 1, cx).open.unwrap().ask.is_none());
+        }
 
         let new = Act::New {
             beside: chat.clone(),

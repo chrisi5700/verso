@@ -29,6 +29,8 @@ pub enum Call {
         count: usize,
         answer: Sender<Look>,
     },
+    /// The phone shows what happened last in this chat.
+    Seen { chat: String },
     /// A single item of a chat with everything in it.
     Item {
         chat: String,
@@ -65,6 +67,7 @@ pub enum Act {
     },
     Answer {
         chat: String,
+        /// See [`Ask::token`].
         ask: String,
         answer: Answer,
     },
@@ -99,7 +102,7 @@ pub struct Line {
     /// See [`verso_agent::Conversation::address`].
     pub address: String,
     pub title: Option<String>,
-    /// The worktree it is about.
+    /// The worktree it is about, which no other one is called.
     pub place: String,
     pub agent: Agent,
     pub state: Option<&'static str>,

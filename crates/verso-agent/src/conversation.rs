@@ -2,6 +2,8 @@ use crate::letters::{self, Letter, Sender, Sends};
 use crate::{Agent, Ask, Event, Helper, Image, Notice, Picks, image_names};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Item {
@@ -222,6 +224,11 @@ impl Conversation {
     }
 
     /// The question to answer first.
+    /// All that is asked at the moment.
+    pub fn asks(&self) -> &[Ask] {
+        &self.asks
+    }
+
     pub fn ask(&self) -> Option<&Ask> {
         self.asks.first()
     }
@@ -528,7 +535,10 @@ impl Conversation {
                     return index;
                 }
             }
-            Event::Ask(ask) => self.asks.push(ask),
+            Event::Ask(mut ask) => {
+                ask.token = token();
+                self.asks.push(ask);
+            }
             Event::Withdrawn(id) => self.asks.retain(|ask| ask.id != id),
             Event::Context(used) => self.context = Some(used),
             Event::Note(note) => {
@@ -806,6 +816,14 @@ impl Conversation {
         self.paused = true;
         self
     }
+}
+
+/// Something that was never used before, also not by an earlier Verso.
+fn token() -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let count = LAST.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{count:x}", now.unwrap_or_default().as_nanos())
 }
 
 #[cfg(test)]

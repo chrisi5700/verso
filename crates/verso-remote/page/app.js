@@ -3,6 +3,8 @@
 // is no connection.
 
 const MORE = 40;
+/** Somewhat less than Verso takes. */
+const MOST_BYTES = 1000000;
 const by = (id) => document.getElementById(id);
 const main = by("main");
 
@@ -17,8 +19,27 @@ const kept = {
   set(name, value) {
     try {
       localStorage.setItem(name, JSON.stringify(value));
+      return true;
     } catch {
       // Without it, things are only forgotten when the page closes.
+      return false;
+    }
+  },
+  /** Returns whether it was there. */
+  remove(name) {
+    try {
+      const there = localStorage.getItem(name) !== null;
+      localStorage.removeItem(name);
+      return there;
+    } catch {
+      return false;
+    }
+  },
+  names(start) {
+    try {
+      return Object.keys(localStorage).filter((name) => name.startsWith(start));
+    } catch {
+      return [];
     }
   },
 };
@@ -31,8 +52,12 @@ let shown = "";
 let count = MORE;
 /** The items of the chat by their hashes. */
 let items = new Map();
-let waiting = kept.get("waiting", []);
-let drafts = kept.get("drafts", {});
+/** The drawings of its formulas by their hashes. */
+let drawings = new Map();
+/** What waits but could not be kept. */
+let unkept = [];
+/** What was done in this tab. */
+const mine = new Set();
 let asking = null;
 /** Questions that were answered here, which the computer may still show. */
 const answered = new Set();
@@ -43,6 +68,21 @@ class Refused extends Error {
     super();
     this.status = status;
   }
+}
+
+// What waits is kept one by one, as another tab may add or send some too.
+
+function waiting() {
+  const all = kept.names("waiting-").map((at) => ({ at, ...kept.get(at, {}) }));
+  const known = all.filter((one) => one.act).concat(unkept);
+  return known.sort((a, b) => (a.at < b.at ? -1 : 1));
+}
+
+/** Returns whether it was still waiting. */
+function done(one) {
+  const before = unkept.length;
+  unkept = unkept.filter((other) => other.name !== one.name);
+  return kept.remove(one.at) || unkept.length < before;
 }
 
 function name() {
@@ -79,7 +119,12 @@ function text(html, look) {
   }
   for (const formula of node.querySelectorAll(".math")) {
     // The policy of the page forbids styles within the text itself.
+    formula.innerHTML = drawings.get(formula.dataset.drawing) ?? "";
     const picture = formula.firstElementChild;
+    if (!picture) {
+      formula.textContent = formula.getAttribute("aria-label");
+      continue;
+    }
     picture.style.width = `${formula.dataset.width}em`;
     picture.style.height = `${formula.dataset.height}em`;
     if (formula.matches(".inline")) picture.style.verticalAlign = `-${formula.dataset.depth}em`;
@@ -87,9 +132,15 @@ function text(html, look) {
   return node;
 }
 
+/** Gives up once nothing arrives for this time. A bad connection is only slow. */
 async function ask(path, body, time, signal) {
   const stop = new AbortController();
-  const timer = setTimeout(() => stop.abort(), time);
+  let timer;
+  const goOn = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => stop.abort(), time);
+  };
+  goOn();
   signal?.addEventListener("abort", () => stop.abort());
   try {
     const answer = await fetch(`/api/${path}`, {
@@ -99,7 +150,15 @@ async function ask(path, body, time, signal) {
       signal: stop.signal,
     });
     if (!answer.ok) throw new Refused(answer.status);
-    return await answer.json();
+    const parts = [];
+    const reader = answer.body.getReader();
+    for (;;) {
+      goOn();
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+    }
+    return JSON.parse(await new Blob(parts).text());
   } finally {
     clearTimeout(timer);
   }
@@ -121,12 +180,17 @@ function pause(time) {
   });
 }
 
+/** Returns whether there is no key any more. */
 function forget() {
+  const old = key;
+  key = kept.get("key", null);
+  // Another tab may have been paired again.
+  if (key && key !== old) return false;
   key = null;
-  localStorage.removeItem("key");
-  [chats, open, chat, waiting] = [[], null, null, []];
-  kept.set("waiting", waiting);
+  kept.remove("key");
+  [chats, open, chat] = [[], null, null];
   draw();
+  return true;
 }
 
 // What the computer shows
@@ -134,18 +198,23 @@ function forget() {
 async function follow() {
   let failures = 0;
   while (key) {
+    // Nobody sees it, so nothing may count as seen.
+    while (document.hidden) await pause(2 ** 31 - 1);
     const stop = new AbortController();
     asking = stop;
     const about = chat;
     try {
       const have = about ? [...items.keys()] : [];
-      const body = { chat: about, count, have, state: shown };
+      const body = { chat: about, count, have, drawings: [...drawings.keys()], state: shown };
       const view = await ask("poll", body, 40000, stop.signal);
       failures = 0;
       trouble(null);
       if (about === chat) take(view);
     } catch (error) {
-      if (error.status === 401) return forget();
+      if (error.status === 401) {
+        if (forget()) return;
+        continue;
+      }
       // Another chat was opened.
       if (asking !== stop) continue;
       console.warn(error);
@@ -170,6 +239,7 @@ function take(view) {
   shown = view.state;
   chats = view.chats;
   open = view.open;
+  for (const [hash, svg] of Object.entries(view.drawings)) drawings.set(hash, svg);
   if (open) {
     const now = new Map();
     for (const { hash, item } of open.items) now.set(hash, item ?? items.get(hash));
@@ -186,6 +256,7 @@ function go(to, back) {
   chat = to;
   open = null;
   items = new Map();
+  drawings = new Map();
   count = MORE;
   atEnd = true;
   // The button of the phone goes back to the list.
@@ -201,44 +272,61 @@ function go(to, back) {
 
 // What the reader does
 
+let last = 0;
+
+/** Returns whether it will be done. */
 function act(what) {
-  waiting.push({ name: name(), act: what });
-  kept.set("waiting", waiting);
+  const one = { name: name(), act: what };
+  if (new Blob([JSON.stringify(one)]).size > MOST_BYTES) {
+    alert("This is too long to send");
+    return false;
+  }
+  // In the order of the names, also between tabs.
+  last = Math.max(last + 1, Date.now());
+  const at = `waiting-${last}-${one.name}`;
+  mine.add(one.name);
+  if (!kept.set(at, one)) unkept.push({ at, ...one });
   draw();
   deliver();
+  return true;
 }
 
 let delivering = false;
 
-/** Sends one after the other. The name says if one comes a second time. */
+/**
+ * Sends one after the other. The name says if one comes a second time, such as
+ * from another tab that does the same.
+ */
 async function deliver() {
   if (delivering) return;
   delivering = true;
   let failures = 0;
-  while (key && waiting.length) {
-    const next = waiting[0];
+  for (let next; key && (next = waiting()[0]);) {
+    let problem;
+    let begun;
     try {
-      const done = await ask("act", next, 20000);
+      const outcome = await ask("act", { name: next.name, act: next.act }, 20000);
       failures = 0;
-      // What was written must not be lost with the chat.
-      const words = next.act.send?.text ?? next.act.new?.text;
-      if (done.problem) alert([done.problem, words].filter(Boolean).join("\n\n"));
-      if (next.act.new && done.chat && !chat) go(done.chat);
+      problem = outcome.problem;
+      if (next.act.new && mine.has(next.name)) begun = outcome.chat;
     } catch (error) {
       if (error.status === 401) {
-        forget();
-        break;
+        if (forget()) break;
+        continue;
       }
-      if (error.status !== 400) {
+      if (error.status !== 400 && error.status !== 413) {
         failures += 1;
         await new Promise((done) => setTimeout(done, Math.min(1000 * failures, 5000)));
         continue;
       }
-      alert("Verso did not understand this");
+      problem = "Verso did not understand this";
     }
-    waiting = waiting.filter((one) => one !== next);
-    kept.set("waiting", waiting);
+    const first = done(next);
     draw();
+    // What was written must not be lost with the chat.
+    const words = next.act.send?.text ?? next.act.new?.text;
+    if (problem && first) alert([problem, words].filter(Boolean).join("\n\n"));
+    if (begun && !chat) go(begun);
   }
   delivering = false;
 }
@@ -274,7 +362,9 @@ function draw() {
   if (!key) {
     const how = "To pair this phone, choose \u201cRemote control\u201d in the Agent menu of Verso "
       + "on your computer, and scan the code there.";
-    main.replaceChildren(make("p", "empty", how));
+    const some = waiting().length > 0;
+    const rest = some ? [make("p", "empty", "What you have not sent yet is sent after that.")] : [];
+    main.replaceChildren(make("p", "empty", how), ...rest);
   } else if (chat) {
     drawChat();
   } else {
@@ -382,7 +472,7 @@ function drawChat() {
       look();
     }));
   }
-  for (const one of waiting) {
+  for (const one of waiting()) {
     if (one.act.send?.chat === chat) nodes.push(make("div", "item waiting", one.act.send.text));
   }
   if (!nodes.length) nodes.push(make("p", "empty", "Nothing was said yet."));
@@ -467,13 +557,12 @@ function fit() {
 }
 
 function showDraft() {
-  message.value = drafts[chat] ?? "";
+  message.value = kept.get(`draft-${chat}`, "");
   fit();
 }
 
 message.addEventListener("input", () => {
-  drafts[chat] = message.value;
-  kept.set("drafts", drafts);
+  kept.set(`draft-${chat}`, message.value);
   fit();
 });
 
@@ -481,11 +570,10 @@ by("write").addEventListener("submit", (event) => {
   event.preventDefault();
   const words = message.value.trim();
   if (!words) return;
-  delete drafts[chat];
-  kept.set("drafts", drafts);
-  showDraft();
   atEnd = true;
-  act({ send: { chat, text: words } });
+  if (!act({ send: { chat, text: words } })) return;
+  kept.remove(`draft-${chat}`);
+  showDraft();
 });
 
 by("stop").addEventListener("click", () => now({ stop: { chat } }));
@@ -495,18 +583,28 @@ addEventListener("popstate", () => {
 });
 // The phone ends connections while the page is out of view.
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") look();
+  look();
+  deliver();
 });
 addEventListener("online", look);
+// Another tab has written or sent something.
+addEventListener("storage", (event) => {
+  if (!event.key?.startsWith("waiting-")) return;
+  draw();
+  deliver();
+});
 
 async function begin() {
   const code = /^#([0-9a-f]{64})$/.exec(location.hash)?.[1];
   if (code) {
-    history.replaceState(null, "", "/");
+    // Only once it is used, so that reloading tries again.
+    const used = () => history.replaceState(null, "", "/");
     try {
       key = (await ask("pair", { code }, 15000)).key;
       kept.set("key", key);
+      used();
     } catch (error) {
+      if (error.status) used();
       const old = "This code was used or is too old. Make a new one on the computer.";
       if (!key) trouble(error.status === 401 ? old : "No connection to Verso. Reload to try again.");
     }

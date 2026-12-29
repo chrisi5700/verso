@@ -144,6 +144,10 @@ A phone follows the chats over the user's Tailscale network
       answer questions. What is written without a connection is sent later, once.
 - [x] Formulas look the same as on the computer.
 - [x] Try it on a real phone.
+- [x] Two reviews: questions with the same number, two Versos with the same
+      devices, several tabs on the phone, connections that break off.
+- [ ] Say so if the server stops by itself, such as with too many open files.
+- [ ] Doing something twice is only prevented while Verso runs.
 - [ ] Try it with the screen of the computer locked.
 - [ ] Tell the phone when an agent stops or asks. This needs HTTPS, for which
       `tailscale serve` can get a certificate, and an icon and manifest.

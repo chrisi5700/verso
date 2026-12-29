@@ -13,7 +13,7 @@ use gpui::{
 };
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::io::ErrorKind;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use verso_remote::{Call, Devices, Math, PORT, Picture, Server, Unreachable};
@@ -22,6 +22,9 @@ use verso_remote::{Call, Devices, Math, PORT, Picture, Server, Unreachable};
 const SHOW_CODE: Duration = Duration::from_secs(9 * 60);
 /// In hours. None means until Verso is closed.
 const LASTS: [Option<u64>; 3] = [Some(8), Some(24), None];
+/// How often to try whether the port is free.
+const TRIES: usize = 8;
+const BETWEEN_TRIES: Duration = Duration::from_millis(250);
 /// How often the page looks which devices are connected.
 const LOOK: Duration = Duration::from_secs(5);
 
@@ -91,7 +94,12 @@ pub fn follow<T: 'static>(
             return;
         };
         while let Some(call) = calls.next().await {
-            let done = this.update_in(cx, |this, window, cx| called(this, call, window, cx));
+            let done = this.update_in(cx, |this, window, cx| {
+                // It may have been turned off while this was on the way.
+                if is_on(cx) {
+                    called(this, call, window, cx);
+                }
+            });
             if done.is_err() {
                 return;
             }
@@ -125,36 +133,48 @@ pub fn turn(on: bool, cx: &mut App) {
         .background_executor()
         .spawn(async { verso_remote::address() });
     let start = cx.spawn(async move |cx| {
-        let address = address.await;
-        cx.update(|cx| {
-            let remote = cx.global_mut::<Remote>();
-            remote.starting = false;
-            let calls = remote.calls.clone();
-            // Fails only while Verso is closing.
-            let call = move |call| drop(calls.unbounded_send(call));
-            let server = address.map_err(unreachable).and_then(|address| {
-                let address = SocketAddr::from((address, PORT));
-                Server::start(address, remote.devices.clone(), MATH, call).map_err(|error| {
-                    match error.kind() {
-                        ErrorKind::AddrInUse => "Another Verso has remote control on".into(),
-                        ErrorKind::AddrNotAvailable => unreachable(Unreachable::NotConnected),
-                        _ => format!("Remote control could not start: {error}"),
-                    }
-                })
-            });
-            match server {
-                Ok(server) => {
-                    remote.server = Some(server);
-                    if remote.devices.all().is_empty() {
-                        show_code(cx);
-                    }
-                    end_later(cx);
-                }
-                Err(problem) => remote.problem = Some(problem.into()),
-            }
-        });
+        let address = address.await.map_err(unreachable);
+        let mut tries = TRIES;
+        while !cx.update(|cx| start(&address, tries == 0, cx)) {
+            tries -= 1;
+            cx.background_executor().timer(BETWEEN_TRIES).await;
+        }
     });
     cx.global_mut::<Remote>()._start = start;
+}
+
+/// Returns whether that is settled, or worth another try. The port can still be
+/// taken for a moment after remote control was turned off.
+fn start(address: &Result<Ipv4Addr, String>, last: bool, cx: &mut App) -> bool {
+    let remote = cx.global_mut::<Remote>();
+    let calls = remote.calls.clone();
+    // Fails only while Verso is closing.
+    let call = move |call| drop(calls.unbounded_send(call));
+    let server = address.clone().and_then(|address| {
+        let address = SocketAddr::from((address, PORT));
+        match Server::start(address, remote.devices.clone(), MATH, call) {
+            Ok(server) => Ok(Some(server)),
+            Err(error) => match error.kind() {
+                ErrorKind::AddrInUse if !last => Ok(None),
+                ErrorKind::AddrInUse => Err("Another Verso has remote control on".into()),
+                ErrorKind::AddrNotAvailable => Err(unreachable(Unreachable::NotConnected)),
+                _ => Err(format!("Remote control could not start: {error}")),
+            },
+        }
+    });
+    remote.starting = matches!(server, Ok(None));
+    match server {
+        Ok(None) => return false,
+        Ok(Some(server)) => {
+            remote.server = Some(server);
+            if remote.devices.all().is_empty() {
+                show_code(cx);
+            }
+            end_later(cx);
+        }
+        Err(problem) => remote.problem = Some(problem.into()),
+    }
+    true
 }
 
 fn unreachable(why: Unreachable) -> String {
