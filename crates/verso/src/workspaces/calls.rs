@@ -132,6 +132,7 @@ impl Workspaces {
             return;
         };
         let trees = self.trees(cx);
+        let map = self.map.entity_id();
         match call.wish.clone() {
             Wish::Message { to, text } => {
                 let outcome = self.pass_on(&pane, &to, text, cx);
@@ -162,7 +163,7 @@ impl Workspaces {
                         }),
                     };
                     let place = match place {
-                        Ok(place) => Self::open_quietly(this.clone(), place, cx).await,
+                        Ok(place) => Self::open_quietly(this.clone(), place, map, cx).await,
                         problem => problem,
                     };
                     // Fails only if the window has closed.
@@ -327,10 +328,12 @@ impl Workspaces {
         Ok(welcome(&talk.address, &rest))
     }
 
-    /// Opens a worktree without showing it.
+    /// Opens a worktree without showing it. `map` is of the repository that was
+    /// open when an agent asked for this.
     async fn open_quietly(
         this: gpui::WeakEntity<Self>,
         root: PathBuf,
+        map: EntityId,
         cx: &mut gpui::AsyncWindowContext,
     ) -> Result<PathBuf, String> {
         let is_open = |this: &Self| this.open.iter().any(|open| open.root == root);
@@ -348,9 +351,12 @@ impl Workspaces {
         let repository = found.await.map_err(|error| error.to_string())?;
         let root = repository.root().to_owned();
         this.update_in(cx, |this, window, cx| {
+            if this.map.entity_id() != map {
+                return Err("The user has opened another repository.".to_owned());
+            }
             // The reader may have opened it in the meantime.
             if this.open.iter().any(|open| open.root == root) {
-                return;
+                return Ok(());
             }
             let focused = window.focused(cx);
             let map = this.map.clone();
@@ -362,8 +368,9 @@ impl Workspaces {
             if let Some(focused) = focused {
                 focused.focus(window, cx);
             }
+            Ok(())
         })
-        .map_err(|_| gone())?;
+        .map_err(|_| gone())??;
         Ok(root)
     }
 }
@@ -407,10 +414,10 @@ mod tests {
             pane.talk.mode = "auto".into();
         });
 
-        let opened = this.update_in(cx, |_, window, cx| {
-            let other = other.clone();
+        let opened = this.update_in(cx, |this, window, cx| {
+            let (other, map) = (other.clone(), this.map.entity_id());
             cx.spawn_in(window, async move |this, cx| {
-                Workspaces::open_quietly(this, other, cx).await
+                Workspaces::open_quietly(this, other, map, cx).await
             })
         });
         settle(cx);
@@ -471,6 +478,52 @@ mod tests {
         });
         settle(cx);
         this.read_with(cx, |this, _| assert_eq!(this.current, 1));
+    }
+
+    #[gpui::test]
+    fn a_worktree_opened_twice_at_once_is_there_once(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = sample(directory.path());
+        cx.update(|cx| crate::init(None, cx));
+        let repository = Repository::discover(&root).unwrap();
+        let trees = repository.worktrees().unwrap();
+        let other = tree_called(&trees, "feat/one").unwrap().path.clone();
+        let (this, cx) = cx.add_window_view(|window, cx| Workspaces::new(repository, window, cx));
+        settle(cx);
+        this.update_in(cx, |this, window, cx| {
+            let (path, map) = (other.clone(), this.map.entity_id());
+            cx.spawn_in(window, async move |this, cx| {
+                Workspaces::open_quietly(this, path, map, cx).await
+            })
+            .detach();
+            this.go(&other, What::Nothing, window, cx);
+        });
+        settle(cx);
+        settle(cx);
+        this.read_with(cx, |this, _| {
+            assert_eq!((this.open.len(), this.current), (2, 1));
+        });
+
+        // One of a repository that was left in the meantime does not come along.
+        let folder = tempfile::tempdir().unwrap();
+        let folder = Repository::open(folder.path()).unwrap();
+        let (third, opened) = this.update_in(cx, |this, window, cx| {
+            this.forget(&root, window, cx);
+            this.go(&root, What::Nothing, window, cx);
+            let (path, map) = (root.clone(), this.map.entity_id());
+            let opened = cx.spawn_in(window, async move |this, cx| {
+                Workspaces::open_quietly(this, path, map, cx).await
+            });
+            this.open_folder(&folder, window, cx);
+            (folder.root().to_owned(), opened)
+        });
+        settle(cx);
+        settle(cx);
+        assert!(cx.foreground_executor().block_on(opened).is_err());
+        this.read_with(cx, |this, _| {
+            let roots: Vec<_> = this.open.iter().map(|open| open.root.clone()).collect();
+            assert_eq!(roots, [third]);
+        });
     }
 
     #[gpui::test]

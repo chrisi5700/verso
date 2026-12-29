@@ -223,7 +223,7 @@ OpenRouter. Everything must also work without a model.
 
 Found by an agent by reading. The serious ones are fixed. These are likely:
 
-- [ ] A worktree that the user and an agent open at the same moment can be open
+- [x] A worktree that the user and an agent open at the same moment can be open
       twice, and both write the same chats (`Workspaces::go`).
 - [ ] Two Versos that have the same folder open write the same chats.
 - [ ] Windows: a commit of very many files does not fit on a command line.

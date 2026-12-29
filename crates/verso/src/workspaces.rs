@@ -437,6 +437,13 @@ impl Workspaces {
             // Fails only if the window has closed.
             let _ = this.update_in(cx, |this, window, cx| match found {
                 Ok(repository) => {
+                    // An agent may have opened it in the meantime.
+                    let mut open = this.open.iter();
+                    if let Some(index) = open.position(|open| open.root == repository.root()) {
+                        this.show(index, window, cx);
+                        what.show(this.current(), window, cx);
+                        return;
+                    }
                     let map = this.map.clone();
                     let new = Self::workspace(repository, &map, window, cx);
                     what.show(&new.view, window, cx);
@@ -471,6 +478,8 @@ impl Workspaces {
         let replace: Then = Box::new(move |this, window, cx| {
             this.save(cx);
             recent::add(repository.root(), cx);
+            // It would open a worktree of the repository that is left.
+            this.going = Task::ready(());
             let (map, events) = Self::new_map(&repository, window, cx);
             this.open = vec![Self::workspace(repository, &map, window, cx)];
             this.map = map;
