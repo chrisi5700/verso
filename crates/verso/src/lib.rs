@@ -34,6 +34,7 @@ mod palette;
 mod project;
 mod prompts;
 mod purpose;
+mod recent;
 mod rendered;
 mod review;
 mod reviewed;
@@ -139,6 +140,7 @@ pub fn init(settings: Option<PathBuf>, cx: &mut App) {
         .expect("the bundled fonts are valid");
     gpui_component::init(cx);
     settings::init(settings, cx);
+    recent::init(cx);
     builds::init(cx);
     palette::bind_keys(cx);
     choices::bind_keys(cx);

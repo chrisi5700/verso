@@ -7,6 +7,7 @@ use gpui::{
     OperatingSystem, Unbind,
 };
 use gpui_component::kbd::Kbd;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 /// Runs a command. Shortcuts, menus and buttons all send this.
@@ -31,6 +32,11 @@ pub struct ChooseDebugger {
     pub language: String,
     pub debugger: String,
 }
+
+/// Opens a folder that was open before. These are no commands either.
+#[derive(Clone, Debug, PartialEq, Eq, Action)]
+#[action(namespace = verso, no_json)]
+pub struct OpenRecent(pub PathBuf);
 
 /// The menu a command is found in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

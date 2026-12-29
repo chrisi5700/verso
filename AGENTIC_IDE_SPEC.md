@@ -176,6 +176,7 @@ As a developer, I want to open and read any file, whether or not it changed, so 
 - Open an unchanged file in the same viewer as a changed one, with the same highlighting, navigation and font size. Keep it open when the repository refreshes or its last change is committed.
 - Open any file by typing part of its name or path. Go to a definition, its references or its callers from any file, and return to the previous location. These use the search in US05 and work without a change set. They answer at once by name while a language server is still loading, say so, and show its exact answer when it arrives.
 - Open a repository with no changes on the file tree, not on an empty change list.
+- The File menu lists the folders that were opened last, across restarts. One that is gone says so and leaves the list.
 - Open a folder without a Git repository too. Files, search, editing, running, debugging and agents work as usual. Where changes, branches and commits would be, say that there is no repository and offer to create one. Notice one that was created elsewhere, and keep open files and chats. The first commit can be made like any other. If Git is not installed or refuses the folder, give the reason instead.
 - Keep long lines and generated files responsive. Opening a file must not block the window, and a file that takes noticeable time says so. Files that cannot be shown state the reason.
 

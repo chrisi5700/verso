@@ -6,7 +6,7 @@ use crate::by_purpose::ByPurpose;
 use crate::chats::Chats;
 use crate::choices::Panel;
 use crate::code::{CodePane, Pane, check_mark};
-use crate::command::{ChooseDebugger, ChooseMode, Command, Group, Run};
+use crate::command::{ChooseDebugger, ChooseMode, Command, Group, OpenRecent, Run};
 use crate::comments::{Comments, selected_lines};
 use crate::commit::Shown;
 use crate::debug::Hover;
@@ -18,6 +18,7 @@ use crate::map::MapView;
 use crate::model_settings::ModelSettings;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
 use crate::project::{Base, ChangedFile, Snapshot, short};
+use crate::recent;
 use crate::review::Progress;
 use crate::reviewed::Reviewed;
 use crate::runs::{Runs, Way};
@@ -146,6 +147,10 @@ impl EventEmitter<WindowEvent> for VersoWindow {}
 /// A worktree, a chat in it, and what to say about that.
 pub(crate) type Elsewhere = (PathBuf, EntityId, SharedString);
 
+/// What the menus show: which commands can run and which are on, the modes, the
+/// debuggers and the folders opened last.
+type MenuState = (Vec<(bool, bool)>, Vec<Choice>, Vec<Offer>, Vec<PathBuf>);
+
 /// Everything about one worktree: its files, changes and chats.
 pub struct VersoWindow {
     pub(crate) repository: Arc<Repository>,
@@ -197,8 +202,7 @@ pub struct VersoWindow {
     pub(crate) sizes: Sizes,
     pub(crate) kept_frame: KeptFrame,
     menu_bar: Entity<AppMenuBar>,
-    /// Which commands can run and which are on, as the menus show them.
-    menu_state: (Vec<(bool, bool)>, Vec<Choice>, Vec<Offer>),
+    menu_state: MenuState,
     palette: Option<(Entity<Palette>, Subscription)>,
     settings: Option<Entity<SettingsPage>>,
     /// The settings that decide the colours in the open document.
@@ -1159,10 +1163,13 @@ impl VersoWindow {
         let state = Command::ALL
             .iter()
             .map(|&c| (self.can_run(c, cx), self.is_on(c)));
+        let recent = recent::folders(cx).iter();
+        let recent = recent.filter(|folder| *folder != self.repository.root());
         let state = (
             state.collect::<Vec<_>>(),
             self.runs.choices().to_vec(),
             self.breakpoints.offers.clone(),
+            recent.cloned().collect(),
         );
         if state == self.menu_state {
             return;
@@ -1186,7 +1193,15 @@ impl VersoWindow {
                         .disabled(!available)
                         .checked(on);
                     let divider = command.starts_section().then(MenuItem::separator);
-                    divider.into_iter().chain([item])
+                    let recent = (command == Command::OpenFolder).then(|| {
+                        let folders = state.3.iter().map(|folder| {
+                            MenuItem::action(recent::label(folder), OpenRecent(folder.clone()))
+                        });
+                        MenuItem::submenu(Menu::new("Open recent").items(folders))
+                    });
+                    // An empty menu would only be in the way.
+                    let recent = recent.filter(|_| !state.3.is_empty());
+                    divider.into_iter().chain([item]).chain(recent)
                 });
                 let modes = state.1.iter().filter(|_| group == Group::Run);
                 let modes = modes.enumerate().flat_map(|(index, choice)| {
@@ -1347,6 +1362,31 @@ impl VersoWindow {
             let _ = this.update_in(cx, |_, window, cx| match repository {
                 Ok(repository) => cx.emit(WindowEvent::Open(repository)),
                 Err(error) => {
+                    warn("This folder could not be opened", &error, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_recent(&self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = folder.clone();
+        let found = cx.background_executor().spawn(async move {
+            match path.is_dir() {
+                true => Repository::open(&path).map_err(|error| (error.to_string(), false)),
+                false => Err((format!("{} is not there any more.", path.display()), true)),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = found.await;
+            // Fails only if the window has closed.
+            let _ = this.update_in(cx, |_, window, cx| match found {
+                Ok(repository) => cx.emit(WindowEvent::Open(repository)),
+                Err((error, gone)) => {
+                    if gone {
+                        recent::remove(&folder, cx);
+                        cx.notify();
+                    }
                     warn("This folder could not be opened", &error, window, cx);
                 }
             });
@@ -2005,6 +2045,15 @@ impl Render for VersoWindow {
             .on_action(cx.listener(|this, choose: &ChooseMode, window, cx| {
                 this.choose_mode(choose, window, cx);
             }))
+            .on_action(
+                cx.listener(|_, OpenRecent(folder): &OpenRecent, window, cx| {
+                    // As above.
+                    let folder = folder.clone();
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.open_recent(folder, window, cx)
+                    });
+                }),
+            )
             .on_action(cx.listener(|this, choose: &ChooseDebugger, window, cx| {
                 let ChooseDebugger { language, debugger } = choose.clone();
                 this.choose_debugger(language, debugger, window, cx);

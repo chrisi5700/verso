@@ -10,6 +10,7 @@ use crate::builds;
 use crate::command::Command;
 use crate::map::{MapEvent, MapView};
 use crate::project::Base;
+use crate::recent;
 use crate::settings;
 use crate::window::{Place, VersoWindow, WindowEvent, title, warn};
 use gpui::{
@@ -103,6 +104,7 @@ type Then = Box<dyn FnOnce(&mut Workspaces, &mut Window, &mut Context<Workspaces
 
 impl Workspaces {
     pub fn new(repository: Repository, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        recent::add(repository.root(), cx);
         let (map, events) = Self::new_map(&repository, window, cx);
         let first = Self::workspace(repository, &map, window, cx);
         let this = cx.weak_entity();
@@ -461,12 +463,14 @@ impl Workspaces {
         let root = repository.root().to_owned();
         let known = self.open.iter().any(|open| open.root == root);
         if known || self.map.read(cx).has_tree(&root) {
+            recent::add(&root, cx);
             self.go(&root, What::Nothing, window, cx);
             return;
         }
         let repository = repository.clone();
         let replace: Then = Box::new(move |this, window, cx| {
             this.save(cx);
+            recent::add(repository.root(), cx);
             let (map, events) = Self::new_map(&repository, window, cx);
             this.open = vec![Self::workspace(repository, &map, window, cx)];
             this.map = map;
@@ -690,6 +694,51 @@ mod tests {
         assert!(!left.get());
         this.read_with(cx, |this, _| assert_eq!(this.current, 1));
         assert_eq!(unsaved(&this, cx), 1);
+    }
+
+    #[gpui::test]
+    fn recent_folders_can_be_opened_again(cx: &mut TestAppContext) {
+        use crate::command::OpenRecent;
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let root = |cx: &mut VisualTestContext| {
+            this.read_with(cx, |this, _| this.open[this.current].root.clone())
+        };
+        let known = |cx: &mut VisualTestContext| cx.update(|_, cx| recent::folders(cx).to_vec());
+        let first = root(cx);
+        assert_eq!(known(cx), std::slice::from_ref(&first));
+
+        let other = tempfile::tempdir().unwrap();
+        let repository = Repository::open(other.path()).unwrap();
+        let second = repository.root().to_owned();
+        this.update_in(cx, |this, window, cx| {
+            this.open_folder(&repository, window, cx);
+        });
+        settle(cx);
+        assert_eq!(root(cx), second);
+        assert_eq!(known(cx), [second.clone(), first.clone()]);
+
+        // The folder on screen is not in the menu, so this is the first one.
+        cx.simulate_click(
+            gpui::point(gpui::px(24.), gpui::px(18.)),
+            gpui::Modifiers::default(),
+        );
+        settle(cx);
+        cx.simulate_keystrokes("down down right");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        settle(cx);
+        assert_eq!(root(cx), first);
+        assert_eq!(known(cx), [first.clone(), second.clone()]);
+
+        // One that is gone leaves the list.
+        drop(other);
+        cx.dispatch_action(OpenRecent(second));
+        settle(cx);
+        settle(cx);
+        assert!(cx.has_pending_prompt());
+        assert_eq!((root(cx), known(cx)), (first.clone(), vec![first]));
     }
 
     #[gpui::test]
