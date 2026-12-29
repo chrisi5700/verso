@@ -102,7 +102,8 @@ Everything below hangs off this, so it comes first.
 - [ ] Put the code in view into a message as it is when sent, with the side of
       the comparison (US04). For now only the place is mentioned, and the agent
       reads the file as it is then.
-- [ ] Send an answer from a side chat to its original.
+- [ ] Send an answer from a side chat to its original. Agents that write to each
+      other may replace this, so try that first.
 - [x] What subagents are doing, each in its own tab (US08).
 - [ ] Show the subagents of chats from a terminal. Their steps are left out.
 - [x] Agents start each other, also in other worktrees, and send each other
@@ -127,10 +128,12 @@ OpenRouter. Everything must also work without a model.
       and one that decides, and which projects' code may be sent.
 - [x] The calls themselves: write text, and decide between given answers.
 - [x] Show what sorting the changes cost.
-- [ ] Show what all calls cost together.
+- [ ] Show what all calls cost together, on the page with tokens and costs.
+- [x] Show the tokens of all agents, and what they would cost at API prices.
+- [ ] Show them by day and by project. The history has to note the project first.
 - [x] Changes by purpose: one model proposes categories from the open chats,
       the other sorts the changes into them (US01).
-- [ ] Rank changes by relevance and role (US01).
+- [x] Rank changes by relevance and role (US01). Sorting them by purpose does it.
 
 ## Queue for heavy commands (US12)
 
@@ -214,8 +217,7 @@ OpenRouter. Everything must also work without a model.
 - [x] Draw long stacks of branches as columns, with no line through a name.
 - [x] Create and merge pull requests. Those above are pointed to the base, and
       commits that were squashed can be left behind.
-- [ ] Try creating, commenting and merging on a real GitHub repository. So far
-      a stand-in for `gh` was used.
+- [x] Try creating, commenting and merging on a real GitHub repository.
 
 ## From the review of 27 December 2026
 
@@ -223,6 +225,7 @@ Found by an agent by reading. The serious ones are fixed. These are likely:
 
 - [ ] A worktree that the user and an agent open at the same moment can be open
       twice, and both write the same chats (`Workspaces::go`).
+- [ ] Two Versos that have the same folder open write the same chats.
 - [ ] Windows: a commit of very many files does not fit on a command line.
 - [ ] A held message from an agent also holds the user's messages behind it.
 - [ ] An agent is told that a message is read after the current turn, also if
@@ -247,4 +250,4 @@ most of `verso-run`, the diff code in `verso-git`, and much of the UI.
 
 ## Checks still to do
 
-- [ ] Build, test and run on Windows. So far only the types are checked.
+- [x] Build, test and run on Windows.
