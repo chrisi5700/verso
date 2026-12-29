@@ -102,6 +102,9 @@ pub enum Wish {
         worktree: Option<String>,
         /// Which program, unless it is the same one.
         agent: Option<Agent>,
+        /// As the agent calls it, which may be a name and not an id.
+        model: Option<String>,
+        effort: Option<String>,
     },
 }
 
@@ -149,8 +152,8 @@ pub fn tools() -> Value {
         ),
         tool(
             START,
-            "Starts another agent in a tab of its own, with the same permissions as you, and the \
-             same model if it is the same kind of agent. It works on its own while you go on, and \
+            "Starts another agent in a tab of its own, with the same permissions as you. \
+             It works on its own while you go on, and \
              sends you a message when it is done. It starts out knowing nothing of this chat.",
             json!({
                 "task": text("Everything it needs to know, including what counts as done"),
@@ -166,6 +169,15 @@ pub fn tools() -> Value {
                                     OpenAI. Leave it out for the same kind as you, unless the \
                                     user wants the other one, such as for a second opinion.",
                 },
+                "model": text(
+                    "The model to use, such as one that list_agents shows. Leave it out unless \
+                     the user wants a certain one: the same kind of agent then gets your model, \
+                     and the other kind its usual one."
+                ),
+                "effort": text(
+                    "How much the model thinks, such as low, medium or high. Leave it out unless \
+                     the user wants a certain level."
+                ),
             }),
             &["task", "title"],
             false,
@@ -227,6 +239,8 @@ pub fn wish(name: &str, arguments: &Value) -> Result<Wish, String> {
                     format!("There is no agent \"{name}\". There are \"claude\" and \"codex\".")
                 })?),
             },
+            model: given("model"),
+            effort: given("effort"),
         }),
         _ => Err(format!("There is no tool called {name}.")),
     }
@@ -348,11 +362,20 @@ mod tests {
         let names: Vec<_> = tools.iter().map(|tool| &tool["name"]).collect();
         assert_eq!(names, [LIST, MESSAGE, START]);
 
-        let start = call(START, json!({ "task": "a", "title": "b", "worktree": " " }));
-        let Reaction::Wish(Wish::Start { worktree, .. }) = start else {
+        let start = call(
+            START,
+            json!({ "task": "a", "title": "b", "worktree": " ", "model": "big" }),
+        );
+        let Reaction::Wish(Wish::Start {
+            worktree,
+            model,
+            effort,
+            ..
+        }) = start
+        else {
             panic!("it is complete");
         };
-        assert_eq!(worktree, None);
+        assert_eq!((worktree, model, effort), (None, Some("big".into()), None));
         let Reaction::Answer(answer) = call(MESSAGE, json!({ "to": "a" })) else {
             panic!("the text is missing");
         };

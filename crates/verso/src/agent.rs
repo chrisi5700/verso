@@ -111,7 +111,7 @@ pub(crate) enum AgentEvent {
     GoTo(String),
     /// Show the subagent that a step has started.
     Helper(String),
-    Call(Call),
+    Call(Box<Call>),
     /// The task that the agent with this address gave is over.
     Report(String, String),
 }
@@ -639,7 +639,7 @@ impl AgentPane {
                 }
             }
             if let Event::Call(call) = &event {
-                cx.emit(AgentEvent::Call(call.clone()));
+                cx.emit(AgentEvent::Call(Box::new(call.clone())));
             }
             self.note_offer(&event);
             let asked = self.talk.ask().map(|ask| ask.id.clone());

@@ -226,6 +226,12 @@ pub struct Skill {
     pub builtin: bool,
 }
 
+/// The first if there is no other.
+fn only<T>(mut several: impl Iterator<Item = T>) -> Option<T> {
+    let first = several.next()?;
+    several.next().is_none().then_some(first)
+}
+
 impl Offer {
     /// The model that goes by this name, preferably not as the default.
     pub fn model(&self, id: &str) -> Option<&Model> {
@@ -237,6 +243,35 @@ impl Offer {
             return models.next().or(Some(first));
         }
         Some(first)
+    }
+
+    /// The model that someone means who may not know its exact id: "Astra 6.3"
+    /// is `gpt-6.3-astra`. `None` if it could be several.
+    pub fn model_meant(&self, name: &str) -> Option<&Model> {
+        let words = |text: &str| {
+            let text = text.to_lowercase();
+            let words = text.split(|c: char| !c.is_alphanumeric());
+            let mut words: Vec<_> = words.filter(|w| !w.is_empty()).map(String::from).collect();
+            words.sort();
+            words
+        };
+        let wanted = words(name);
+        if wanted.is_empty() {
+            return None;
+        }
+        let names = |model: &Model| [&model.id, &model.full_id, &model.name].map(|n| words(n));
+        let exact = |model: &&Model| names(model).contains(&wanted);
+        let close = |model: &&Model| {
+            let mut names = names(model).into_iter();
+            names.any(|name| wanted.iter().all(|word| name.contains(word)))
+        };
+        // The default is one of the others under another name.
+        let own = || self.models.iter().filter(|model| !model.default);
+        own()
+            .find(exact)
+            .or_else(|| self.models.iter().find(exact))
+            .or_else(|| only(own().filter(|m| !m.older).filter(close)))
+            .or_else(|| only(own().filter(close)))
     }
 
     pub fn mode(&self, id: &str) -> Option<&Mode> {

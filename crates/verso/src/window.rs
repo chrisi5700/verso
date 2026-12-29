@@ -138,7 +138,7 @@ pub(crate) enum WindowEvent {
     /// Show the chat that other agents know by this address.
     GoToAddress(String),
     /// Do what the agent of a chat asks for.
-    Call(EntityId, Call),
+    Call(EntityId, Box<Call>),
     /// Tell an agent how the task ended that it gave to this chat.
     Report(EntityId, String, String),
     /// Show what the reader runs in a worktree.

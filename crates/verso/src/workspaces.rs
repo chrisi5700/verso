@@ -225,7 +225,7 @@ impl Workspaces {
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
                 WindowEvent::GoToAgent(session) => this.go_to_agent(*session, window, cx),
                 WindowEvent::GoToAddress(address) => this.go_to_address(address, window, cx),
-                WindowEvent::Call(chat, call) => this.call(*chat, call.clone(), window, cx),
+                WindowEvent::Call(chat, call) => this.call(*chat, (**call).clone(), window, cx),
                 WindowEvent::Report(chat, to, text) => this.report(*chat, to, text, cx),
                 WindowEvent::GoToOutput(root) => this.go(root, What::Output, window, cx),
                 WindowEvent::Go(path, chat) => this.go(path, What::Chat(*chat), window, cx),

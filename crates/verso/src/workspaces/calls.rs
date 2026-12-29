@@ -6,7 +6,7 @@ use crate::window::{title, warn};
 use gpui::{App, Context, Entity, EntityId, Global, Window, prelude::*};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use verso_agent::{Agent, Call, Letter, Received, Sender, Wish, welcome};
+use verso_agent::{Agent, Call, Conversation, Letter, Offer, Received, Sender, Wish, welcome};
 use verso_git::{Repository, Worktree};
 
 /// More agents that were started by others do not work at the same time.
@@ -56,8 +56,70 @@ fn tree_called<'a>(trees: &'a [Worktree], name: &str) -> Result<&'a Worktree, St
     })
 }
 
+/// The models of an agent with their levels of effort, for an agent to read.
+fn models(offer: &Offer) -> String {
+    let models = offer.models.iter().map(|model| match &model.efforts[..] {
+        [] => model.id.clone(),
+        efforts => format!("{} ({})", model.id, efforts.join(", ")),
+    });
+    models.collect::<Vec<_>>().join(", ")
+}
+
+/// Gives a new chat the model and effort that were asked for. Without an offer
+/// they cannot be checked, and the agent says it if there is no such model.
+fn choose(
+    talk: &mut Conversation,
+    offer: Option<&Offer>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<(), String> {
+    if let Some(name) = model {
+        let id = match offer {
+            None => name,
+            Some(offer) => {
+                let known = offer.model_meant(&name).ok_or_else(|| {
+                    let agent = talk.agent.name();
+                    format!(
+                        "{agent} has no single model \"{name}\". It has: {}.",
+                        models(offer)
+                    )
+                })?;
+                known.id.clone()
+            }
+        };
+        talk.model.clone_from(&id);
+        talk.picks.model = Some(id);
+        // The effort was chosen for another model, which may have other levels.
+        let known = offer.and_then(|offer| offer.model(&talk.model));
+        let fits = |effort: &String| known.is_some_and(|known| known.efforts.contains(effort));
+        talk.picks.effort = talk.picks.effort.take().filter(fits);
+        talk.effort = talk.picks.effort.clone().unwrap_or_default();
+    }
+    if let Some(effort) = effort {
+        let effort = effort.to_lowercase();
+        let current = talk.picks.model.as_ref().unwrap_or(&talk.model);
+        let known = offer.and_then(|offer| offer.model(current));
+        if let Some(known) = known.filter(|known| !known.efforts.contains(&effort)) {
+            return Err(match &known.efforts[..] {
+                [] => format!("{} has no levels of effort.", known.name),
+                efforts => format!(
+                    "{} has no effort \"{effort}\". It has: {}.",
+                    known.name,
+                    efforts.join(", ")
+                ),
+            });
+        }
+        talk.effort.clone_from(&effort);
+        talk.picks.effort = Some(effort);
+    }
+    Ok(())
+}
+
 /// What a new agent is to do.
 struct Order {
+    /// Which model and effort, unless it is left to the agent.
+    model: Option<String>,
+    effort: Option<String>,
     /// The same as the one that starts it, unless it says so.
     agent: Option<Agent>,
     task: String,
@@ -153,9 +215,17 @@ impl Workspaces {
                 title,
                 worktree,
                 agent,
+                model,
+                effort,
             } => cx
                 .spawn_in(window, async move |this, cx| {
-                    let order = Order { agent, task, title };
+                    let order = Order {
+                        agent,
+                        model,
+                        effort,
+                        task,
+                        title,
+                    };
                     let place = match worktree {
                         None => Ok(root),
                         Some(name) => trees.await.and_then(|trees| {
@@ -220,7 +290,21 @@ impl Workspaces {
                 );
             }
         }
+        for agent in Agent::ALL {
+            if let Some(offer) = self.offer(agent, cx) {
+                text += &format!("Models of {}: {}\n", agent.name(), models(&offer));
+            }
+        }
         text
+    }
+
+    /// What this kind of agent offers, if one is open that has said so.
+    fn offer(&self, agent: Agent, cx: &App) -> Option<Offer> {
+        self.panes(cx).iter().find_map(|(_, pane)| {
+            let pane = pane.read(cx);
+            let offer = pane.choices.offer.clone();
+            offer.filter(|offer| pane.talk.agent == agent && !offer.models.is_empty())
+        })
     }
 
     /// Sends a message from one agent to another.
@@ -298,11 +382,19 @@ impl Workspaces {
             .ok_or("The worktree could not be opened.")?
             .view
             .clone();
-        let Order { agent, task, title } = order;
+        let Order {
+            agent,
+            model,
+            effort,
+            task,
+            title,
+        } = order;
         let (letter, alone) = Self::letter(from, task, cx);
         let talk = &from.read(cx).talk;
         let mut new = talk.with_same_choices();
         new.switch(agent.unwrap_or(talk.agent));
+        let offer = self.offer(new.agent, cx);
+        choose(&mut new, offer.as_ref(), model, effort)?;
         if !talk.mode.is_empty() {
             // It must not be allowed more than the one that starts it.
             new.picks.mode = Some(talk.mode.clone());
@@ -381,7 +473,7 @@ mod tests {
     use crate::branches::tests::sample;
     use crate::code::tests::settle;
     use gpui::TestAppContext;
-    use verso_agent::{Event, Item, Tool, ToolState};
+    use verso_agent::{Event, Item, Model, Tool, ToolState};
 
     fn done(answer: &str) -> Vec<Event> {
         vec![
@@ -393,6 +485,50 @@ mod tests {
                 window: None,
             },
         ]
+    }
+
+    #[test]
+    fn a_model_is_found_by_what_people_call_it() {
+        let model = |id: &str, name: &str, older: bool, efforts: &[&str]| Model {
+            id: id.into(),
+            full_id: id.into(),
+            name: name.into(),
+            about: String::new(),
+            older,
+            default: false,
+            efforts: efforts.iter().map(|effort| effort.to_string()).collect(),
+        };
+        let offer = Offer {
+            models: vec![
+                model("gpt-6.3-astra", "GPT-6.3-Astra", false, &["low", "high"]),
+                model("gpt-6.3", "GPT-6.3", false, &["low", "max"]),
+                model("gpt-6.2-astra", "GPT-6.2-Astra", true, &[]),
+            ],
+            ..Offer::default()
+        };
+        let mut talk = Conversation::default();
+        talk.picks.effort = Some("high".into());
+        let mut pick = |model: &str, effort: Option<&str>| {
+            let model = (!model.is_empty()).then(|| model.to_owned());
+            let chosen = choose(&mut talk, Some(&offer), model, effort.map(String::from));
+            chosen.map(|()| (talk.picks.model.clone().unwrap(), talk.picks.effort.clone()))
+        };
+        let high = Some("high".to_owned());
+        // The effort stays if the model has it.
+        assert_eq!(pick("Astra 6.3", None), Ok(("gpt-6.3-astra".into(), high)));
+        assert_eq!(pick("GPT 6.3", None), Ok(("gpt-6.3".into(), None)));
+        let max = Some("max".to_owned());
+        assert_eq!(pick("", Some("Max")), Ok(("gpt-6.3".into(), max)));
+        assert_eq!(pick("astra 6.2", None), Ok(("gpt-6.2-astra".into(), None)));
+        // The newer one is meant.
+        assert_eq!(pick("astra", None), Ok(("gpt-6.3-astra".into(), None)));
+        assert!(
+            pick("astra", Some("max"))
+                .unwrap_err()
+                .contains("low, high")
+        );
+        let unknown = pick("Opus", None).unwrap_err();
+        assert!(unknown.contains("gpt-6.3-astra (low, high)"), "{unknown}");
     }
 
     #[gpui::test]
@@ -427,7 +563,13 @@ mod tests {
             assert_eq!((this.open.len(), this.current), (2, 0));
             let (task, title) = ("Fix the button".into(), "Button".into());
             let agent = Some(Agent::Codex);
-            let order = Order { agent, task, title };
+            let order = Order {
+                agent,
+                model: Some("astra 6.3".into()),
+                effort: None,
+                task,
+                title,
+            };
             this.start_agent(&main, &other, order, window, cx)
         });
         assert!(answer.unwrap().starts_with("Agent "));
@@ -440,10 +582,11 @@ mod tests {
             let talk = &pane.read(cx).talk;
             assert_eq!((talk.title(), talk.alone()), (Some("Button"), 1));
             assert!(talk.is_working());
-            // It may do the same, but has models of its own.
+            // It may do the same, but has models of its own. No other Codex has
+            // said yet what they are called.
             assert_eq!(talk.agent, Agent::Codex);
             assert_eq!(talk.picks.mode.as_deref(), Some("auto"));
-            assert_eq!(talk.picks.model, None);
+            assert_eq!(talk.picks.model.as_deref(), Some("astra 6.3"));
             let list = this.list(&main, &trees, cx);
             assert!(
                 list.contains("(you): \"Hello\" (Claude), is idle"),
