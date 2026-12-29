@@ -9,11 +9,13 @@
 mod devices;
 mod server;
 mod tailscale;
+mod text;
 mod view;
 
 pub use devices::{Device, Devices};
 pub use server::{PORT, Server};
 pub use tailscale::{Unreachable, address};
+pub use text::{Math, Picture};
 
 use serde::Deserialize;
 use std::sync::mpsc::Sender;

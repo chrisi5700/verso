@@ -142,7 +142,9 @@ A phone follows the chats over the user's Tailscale network
 - [x] Pair a phone with a code, and remove it again.
 - [x] A page with all chats: read, write, queue, stop, begin new ones, and
       answer questions. What is written without a connection is sent later, once.
-- [ ] Try it with the screen of the computer locked, and on a real phone.
+- [x] Formulas look the same as on the computer.
+- [x] Try it on a real phone.
+- [ ] Try it with the screen of the computer locked.
 - [ ] Tell the phone when an agent stops or asks. This needs HTTPS, for which
       `tailscale serve` can get a certificate, and an icon and manifest.
 - [ ] Show the changes of a worktree as diffs.

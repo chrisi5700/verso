@@ -1,6 +1,7 @@
 //! Answers the phone over HTTP.
 
-use crate::{Act, Call, Devices, view};
+use crate::text::Text;
+use crate::{Act, Call, Devices, Math, view};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -43,6 +44,7 @@ struct Shared {
     address: SocketAddr,
     devices: Arc<Devices>,
     call: OnCall,
+    text: Text,
     /// Goes up with every change.
     changes: Mutex<u64>,
     changed: Condvar,
@@ -111,6 +113,7 @@ impl Server {
     pub fn start(
         address: SocketAddr,
         devices: Arc<Devices>,
+        math: Math,
         call: impl Fn(Call) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind(address)?;
@@ -121,6 +124,7 @@ impl Server {
             address,
             devices,
             call: Box::new(call),
+            text: Text::new(math),
             changes: Mutex::new(0),
             changed: Condvar::new(),
             over: AtomicBool::new(false),
@@ -295,7 +299,7 @@ impl Shared {
                 count: poll.count.min(MOST_ITEMS),
                 answer,
             });
-            let mut view = view::look(&look.recv()?);
+            let mut view = view::look(&look.recv()?, &self.text);
             let state = view::hash(&view);
             if state != poll.state || Instant::now() >= until {
                 view::without(&mut view, &poll.have);
@@ -399,8 +403,12 @@ mod tests {
             Call::Item { answer, .. } => answer.send(None).unwrap(),
             Call::Paired => {}
         };
+        let math = Math {
+            prepare: |text| text.to_owned(),
+            draw: |_, _| None,
+        };
         let address = "127.0.0.1:0".parse().unwrap();
-        let server = Server::start(address, devices.clone(), call).unwrap();
+        let server = Server::start(address, devices.clone(), math, call).unwrap();
         let code = devices.new_code().unwrap();
         assert!(server.link(&code).ends_with(&format!("/#{code}")));
         let body = json!({ "code": code }).to_string();

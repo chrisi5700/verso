@@ -2,9 +2,9 @@
 //! them.
 
 use crate::agent::framed;
-use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::window::{icon, muted, segment, segments};
+use crate::{markdown, math, settings};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -16,7 +16,7 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use verso_remote::{Call, Devices, PORT, Server, Unreachable};
+use verso_remote::{Call, Devices, Math, PORT, Picture, Server, Unreachable};
 
 /// Somewhat less than a code can be used.
 const SHOW_CODE: Duration = Duration::from_secs(9 * 60);
@@ -24,6 +24,22 @@ const SHOW_CODE: Duration = Duration::from_secs(9 * 60);
 const LASTS: [Option<u64>; 3] = [Some(8), Some(24), None];
 /// How often the page looks which devices are connected.
 const LOOK: Duration = Duration::from_secs(5);
+
+/// Formulas look the same on the phone as here.
+const MATH: Math = Math {
+    prepare: |text| markdown::prepare(text).into_owned(),
+    draw: |source, display| {
+        let formula = math::typeset(source, display)?;
+        let svg = String::from_utf8(formula.svg.to_vec()).ok()?;
+        Some(Picture {
+            // What has no colour of its own is like the text around it.
+            svg: svg.replace("rgba(0,0,0,1)", "currentColor"),
+            width: formula.width,
+            height: formula.height,
+            depth: formula.height - formula.baseline,
+        })
+    },
+};
 
 struct Remote {
     devices: Arc<Devices>,
@@ -118,7 +134,7 @@ pub fn turn(on: bool, cx: &mut App) {
             let call = move |call| drop(calls.unbounded_send(call));
             let server = address.map_err(unreachable).and_then(|address| {
                 let address = SocketAddr::from((address, PORT));
-                Server::start(address, remote.devices.clone(), call).map_err(|error| {
+                Server::start(address, remote.devices.clone(), MATH, call).map_err(|error| {
                     match error.kind() {
                         ErrorKind::AddrInUse => "Another Verso has remote control on".into(),
                         ErrorKind::AddrNotAvailable => unreachable(Unreachable::NotConnected),
@@ -407,5 +423,19 @@ impl Render for RemotePage {
             .flex_col()
             .items_center()
             .child(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formulas_have_the_colour_of_the_text() {
+        let picture = (MATH.draw)(r"\textcolor{red}{x} + \frac{1}{2}", false).unwrap();
+        assert!(picture.svg.contains("currentColor") && picture.svg.contains("rgba(255,0,0,1)"));
+        assert!(!picture.svg.contains("rgba(0,0,0"));
+        assert!(picture.depth > 0. && picture.depth < picture.height);
+        assert_eq!((MATH.prepare)(r"\(a\) for $5"), "$a$ for $5");
     }
 }

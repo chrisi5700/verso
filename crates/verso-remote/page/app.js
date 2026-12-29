@@ -77,6 +77,13 @@ function text(html, look) {
       link.removeAttribute("href");
     }
   }
+  for (const formula of node.querySelectorAll(".math")) {
+    // The policy of the page forbids styles within the text itself.
+    const picture = formula.firstElementChild;
+    picture.style.width = `${formula.dataset.width}em`;
+    picture.style.height = `${formula.dataset.height}em`;
+    if (formula.matches(".inline")) picture.style.verticalAlign = `-${formula.dataset.depth}em`;
+  }
   return node;
 }
 
@@ -187,8 +194,8 @@ function go(to, back) {
   } else if (to) history.pushState(null, "", `#chat-${to}`);
   else history.replaceState(null, "", "/");
   main.replaceChildren();
-  showDraft();
   draw();
+  showDraft();
   look();
 }
 
@@ -453,6 +460,8 @@ function drawQueue() {
 const message = by("text");
 
 function fit() {
+  // Nothing has a height while it is hidden.
+  if (!message.offsetParent) return;
   message.style.height = "auto";
   message.style.height = `${message.scrollHeight + 2}px`;
 }
