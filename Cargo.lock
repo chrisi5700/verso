@@ -9061,6 +9061,7 @@ name = "verso-agent"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "memchr",
  "serde",
  "serde_json",
  "tempfile",

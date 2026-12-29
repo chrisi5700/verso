@@ -42,7 +42,7 @@ pub struct Chat {
     pub(crate) file: PathBuf,
 }
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     match std::env::var_os("CLAUDE_CONFIG_DIR") {
         Some(home) if !home.is_empty() => Some(home.into()),
         _ => Some(std::env::home_dir()?.join(".claude")),

@@ -18,6 +18,7 @@ mod queue;
 mod read_only;
 mod relay;
 mod session;
+mod usage;
 mod workload;
 
 pub use claude_chats::Chat;
@@ -28,6 +29,7 @@ pub use letters::{Call, Letter, Maker, Sender, Sends, Wish, starts, welcome};
 pub use queue::{Entry, Judge, Queue, READER, Step};
 pub use relay::{HOOK, relay};
 pub use session::{Launch, Session};
+pub use usage::{Request, Tokens, requests};
 pub use workload::{Load, Workload, workload};
 
 use serde::{Deserialize, Serialize};
