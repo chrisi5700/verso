@@ -276,7 +276,7 @@ fn rough(value: f32) -> String {
 }
 
 /// A number with its thousands apart.
-fn thousands(number: usize) -> String {
+pub(crate) fn thousands(number: usize) -> String {
     let digits = number.to_string();
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {

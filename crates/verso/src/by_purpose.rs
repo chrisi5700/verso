@@ -7,6 +7,7 @@ use crate::project::ChangedFile;
 use crate::purpose::{self, Change, Changes, Group, Known, Models, Outcome, Purposes};
 use crate::settings;
 use crate::theme::{self, rgb, ui};
+use crate::usage;
 use crate::window::{
     Files, VersoWindow, command_icon, count, ellipsis, file_icon, fold_icon, hint, list_row, muted,
     segment,
@@ -246,11 +247,13 @@ impl VersoWindow {
             cx.notify();
             return;
         };
+        let service = usage::service(usage::history(cx), self.repository.root());
         let work = cx.background_executor().spawn(async move {
             let missing = Problem::Settings("This needs a key from OpenRouter");
             let key = model_settings::find_key().await;
             let key = key.map_err(|why| Problem::Other(why.into()))?;
             let models = Models {
+                service,
                 key: key.ok_or(missing)?,
                 writes,
                 decides,

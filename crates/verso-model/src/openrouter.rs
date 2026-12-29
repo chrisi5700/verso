@@ -1,6 +1,6 @@
 //! OpenRouter, which offers the models of many companies with one key.
 
-use crate::{Account, Answer, Error, Key, Model, Pick, Prices, Questions, Task, Work};
+use crate::{Account, Answer, Error, Key, Model, Pick, Prices, Questions, Task, Usage, Work};
 use serde_json::{Map, Value, json};
 use std::io::ErrorKind;
 use std::time::Duration;
@@ -18,6 +18,8 @@ pub struct OpenRouter {
     address: String,
     /// Tried in turn until one gets a connection.
     agents: [Agent; 2],
+    /// Is told about every answer that had to be paid.
+    noted: Option<Box<dyn Fn(Usage) + Send + Sync>>,
 }
 
 impl Default for OpenRouter {
@@ -45,6 +47,16 @@ impl OpenRouter {
         Self {
             address: address.to_owned(),
             agents,
+            noted: None,
+        }
+    }
+
+    /// Calls `note` for every answer that has to be paid, also if it turns out
+    /// to be of no use.
+    pub fn noting(self, note: impl Fn(Usage) + Send + Sync + 'static) -> Self {
+        Self {
+            noted: Some(Box::new(note)),
+            ..self
         }
     }
 
@@ -69,7 +81,7 @@ impl OpenRouter {
     }
 
     fn post(&self, path: &str, key: &Key, body: &Value) -> Result<Value, Error> {
-        read(self.send(|agent| {
+        let answer = read(self.send(|agent| {
             let request = agent
                 .post(format!("{}{path}", self.address))
                 .header("Authorization", format!("Bearer {}", key.reveal()))
@@ -78,7 +90,13 @@ impl OpenRouter {
                 .timeout_global(Some(PATIENCE))
                 .build();
             request.send(body.to_string())
-        })?)
+        })?)?;
+        if let Some(note) = &self.noted
+            && let Some(usage) = usage(&answer, body)
+        {
+            note(usage);
+        }
+        Ok(answer)
     }
 
     /// Has a model write something, and returns it as JSON.
@@ -190,6 +208,30 @@ fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value, Error> 
         return Err(Error::Failed(message));
     }
     Ok(body)
+}
+
+fn usage(answer: &Value, asked: &Value) -> Option<Usage> {
+    let usage = answer["usage"].as_object()?;
+    let count = |names: [&str; 2]| {
+        let count = names.iter().find_map(|name| usage.get(*name)?.as_u64());
+        count.unwrap_or_default()
+    };
+    let details = |name: &str| {
+        let details = usage.get("prompt_tokens_details");
+        let count = details.and_then(|details| details[name].as_u64());
+        count.unwrap_or_default()
+    };
+    let (cache_read, cache_write) = (details("cached_tokens"), details("cache_write_tokens"));
+    let model = answer["model"].as_str().or(asked["model"].as_str())?;
+    Some(Usage {
+        id: answer["id"].as_str().map(String::from),
+        model: model.trim_start_matches('~').to_owned(),
+        input: count(["prompt_tokens", "input_tokens"]).saturating_sub(cache_read + cache_write),
+        cache_read,
+        cache_write,
+        output: count(["completion_tokens", "output_tokens"]),
+        cost: cost(answer),
+    })
 }
 
 fn cost(answer: &Value) -> f64 {
@@ -369,6 +411,25 @@ mod tests {
         assert_eq!(asked["model"], "m");
         let form = &asked["response_format"]["json_schema"]["schema"];
         assert_eq!(*form, task.form);
+
+        // An answer that cannot be used has to be paid too.
+        let body = r#"{"id":"gen-1","model":"a/b-1","choices":[{"message":{"content":"Sure!"}}],
+            "usage":{"prompt_tokens":10,"completion_tokens":3,"cost":0.5,
+            "prompt_tokens_details":{"cached_tokens":4}}}"#;
+        let (service, _) = answer("200 OK", body);
+        let (sender, noted) = std::sync::mpsc::channel();
+        let service = service.noting(move |usage| sender.send(usage).unwrap());
+        assert!(service.write(&key, "~a/b-latest", &task).is_err());
+        let usage = Usage {
+            id: Some("gen-1".into()),
+            model: "a/b-1".into(),
+            input: 6,
+            cache_read: 4,
+            cache_write: 0,
+            output: 3,
+            cost: 0.5,
+        };
+        assert_eq!(noted.try_iter().collect::<Vec<_>>(), [usage]);
 
         for body in [
             r#"{"choices":[{"message":{"content":"Sure!"}}]}"#,

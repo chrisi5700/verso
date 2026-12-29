@@ -388,8 +388,9 @@ pub(crate) struct Outcome {
     pub problem: Option<Error>,
 }
 
-/// The models, and the key they are used with.
+/// The models, and how to reach them.
 pub(crate) struct Models {
+    pub service: OpenRouter,
     pub key: Key,
     pub writes: String,
     pub decides: String,
@@ -398,7 +399,7 @@ pub(crate) struct Models {
 impl Plan {
     /// Asks the models, which takes a few seconds.
     pub fn carry_out(self, models: &Models) -> Result<Outcome, Error> {
-        let service = OpenRouter::default();
+        let service = &models.service;
         let mut outcome = Outcome::default();
         let mut options: Vec<(String, String)> = Vec::new();
         for purpose in self.kept {

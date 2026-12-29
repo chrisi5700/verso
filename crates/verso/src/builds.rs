@@ -3,13 +3,15 @@
 
 use crate::model_settings;
 use crate::settings::{self, SendCode};
+use crate::usage;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{App, Context, Global, SharedString, Task, Window};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use verso_agent::{Entry, Queue, Step};
-use verso_model::{OpenRouter, Questions};
+use verso_model::Questions;
 
 /// How sure the model has to be that a command is light.
 const SURE: f64 = 0.7;
@@ -43,9 +45,10 @@ pub fn init(cx: &mut App) {
     let folder = settings::path(cx).and(dirs::data_local_dir());
     let file = folder.map(|folder| folder.join("verso").join("queue.lock"));
     let judge = asks.clone();
+    let history = usage::history(cx);
     let queue = Queue::new(
         file,
-        Arc::new(move |step| is_heavy(step, &judge)),
+        Arc::new(move |step| is_heavy(step, &judge, history.as_ref())),
         // Fails once nobody listens any more.
         move || drop(sender.unbounded_send(())),
     );
@@ -123,7 +126,7 @@ pub fn status(cx: &App) -> Option<(Step, SharedString)> {
 }
 
 /// Asks the model, if it may see the command. `None` if it cannot tell.
-fn is_heavy(step: &Step, asks: &Mutex<Asks>) -> Option<bool> {
+fn is_heavy(step: &Step, asks: &Mutex<Asks>, history: Option<&PathBuf>) -> Option<bool> {
     let lock = || asks.lock().unwrap_or_else(PoisonError::into_inner);
     let model = {
         let asks = lock();
@@ -137,7 +140,8 @@ fn is_heavy(step: &Step, asks: &Mutex<Asks>) -> Option<bool> {
         asks.model.clone()
     };
     let key = futures::executor::block_on(model_settings::find_key());
-    let answer = OpenRouter::default().decide(&key.ok()??, &model, &question(step));
+    let answer =
+        usage::service(history.cloned(), &step.root).decide(&key.ok()??, &model, &question(step));
     let pick = answer.ok()?.value.into_iter().next()??;
     let heavy = pick.option != "light" || pick.likely < SURE;
     lock().known.insert(step.command.clone(), heavy);

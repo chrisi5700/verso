@@ -6,13 +6,12 @@ use crate::command::{Command, Run};
 use crate::project::all_files;
 use crate::theme::{self, rgb, ui};
 use crate::window::{muted, segment};
-use crate::{markdown, model_settings, settings};
+use crate::{markdown, model_settings, settings, usage};
 use gpui::{AnyElement, Context, IntoElement, SharedString, Task, div, prelude::*};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use verso_agent::{Item, Tool};
 use verso_git::Repository;
-use verso_model::OpenRouter;
 
 const MOST_FILES: usize = 6;
 const MAX_FILE: usize = 6_000;
@@ -225,6 +224,7 @@ impl AgentPane {
             return;
         }
         let model = settings.write_model.clone();
+        let service = usage::service(usage::history(cx), &root);
         let work = cx.background_executor().spawn(async move {
             let missing = Problem::Settings("This needs a key from OpenRouter");
             let key = model_settings::find_key().await;
@@ -241,7 +241,7 @@ impl AgentPane {
                     "additionalProperties": false,
                 }),
             };
-            let answer = OpenRouter::default().write(&key, &model, &task);
+            let answer = service.write(&key, &model, &task);
             let answer = answer.map_err(problem)?;
             let text = answer.value["explanation"].as_str().unwrap_or_default();
             match text.trim() {

@@ -62,17 +62,21 @@ impl std::ops::AddAssign for Tokens {
 }
 
 /// One request to a model.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Request {
-    /// The program that made it.
-    pub agent: Agent,
+    /// The program that made it, or `None` if that was Verso.
+    pub agent: Option<Agent>,
     /// The company that offers the model, such as `anthropic`.
     pub maker: String,
     pub model: String,
     /// Whether it was answered faster for a higher price.
     pub fast: bool,
     pub time: SystemTime,
+    /// The folder of the project it was made for.
+    pub project: Option<PathBuf>,
     pub tokens: Tokens,
+    /// What it did cost in dollars, if anybody said so.
+    pub cost: Option<f64>,
 }
 
 /// What the programs keep in files that changed since then, by names that stay
@@ -92,6 +96,31 @@ fn codex_home() -> Option<PathBuf> {
         Some(home) if !home.is_empty() => Some(home.into()),
         _ => Some(std::env::home_dir()?.join(".codex")),
     }
+}
+
+/// The folder of the repository that this one is in. All worktrees of a
+/// repository are the same project.
+pub fn project_of(folder: &Path) -> PathBuf {
+    for parent in folder.ancestors() {
+        let git = parent.join(".git");
+        if git.is_dir() {
+            return parent.to_owned();
+        }
+        let Ok(text) = std::fs::read_to_string(&git) else {
+            continue;
+        };
+        // The file of a worktree leads to `.git/worktrees/<name>` elsewhere.
+        let main = text.strip_prefix("gitdir:").and_then(|link| {
+            let link = parent.join(link.trim());
+            let trees = link
+                .parent()
+                .filter(|trees| trees.ends_with(".git/worktrees"))?;
+            Some(trees.parent()?.parent()?.to_owned())
+        });
+        return main.unwrap_or_else(|| parent.to_owned());
+    }
+    // It may have been deleted, or never had a repository.
+    folder.to_owned()
 }
 
 /// Requests by their names.
@@ -183,6 +212,8 @@ struct ClaudeRecord<'a> {
     kind: Cow<'a, str>,
     #[serde(borrow)]
     timestamp: Cow<'a, str>,
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
     message: ClaudeMessage,
 }
 
@@ -211,10 +242,15 @@ struct ClaudeCache {
 }
 
 fn read_claude(file: &Path, found: &mut Found) -> std::io::Result<()> {
+    // Where it began. The agent may have looked around elsewhere later.
+    let mut project = None;
     lines_with(file, &["\"usage\""], |line| {
         let Ok(record) = serde_json::from_slice::<ClaudeRecord>(line) else {
             return;
         };
+        if let (None, Some(folder)) = (&project, &record.cwd) {
+            project = Some(project_of(Path::new(&**folder)));
+        }
         let ClaudeMessage { id, model, usage } = record.message;
         // Some answers are written by Claude Code itself.
         if record.kind != "assistant" || model.starts_with('<') {
@@ -227,8 +263,10 @@ fn read_claude(file: &Path, found: &mut Found) -> std::io::Result<()> {
         let long = usage.cache_creation.unwrap_or_default();
         let long = long.ephemeral_1h_input_tokens.min(written);
         let request = Request {
-            agent: Agent::Claude,
+            agent: Some(Agent::Claude),
             maker: "anthropic".into(),
+            project: project.clone(),
+            cost: None,
             model,
             fast: usage.speed.as_deref() == Some("fast"),
             time,
@@ -253,6 +291,7 @@ fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
     ];
     let session = file.file_stem().unwrap_or_default().to_string_lossy();
     let mut told = 0;
+    let mut project = None;
     let mut maker = String::from("openai");
     let mut model = String::from("unknown");
     // Newer versions note every request. Older ones only told the window about
@@ -266,6 +305,10 @@ fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
         let mut payload = record["payload"].take();
         let (name, usage) = match record["type"].as_str() {
             Some("session_meta") => {
+                // Those of the chats it was copied from come later.
+                if let (None, Some(folder)) = (&project, payload["cwd"].as_str()) {
+                    project = Some(project_of(Path::new(folder)));
+                }
                 if let Some(name) = payload["model_provider"].as_str() {
                     name.clone_into(&mut maker);
                 }
@@ -306,8 +349,10 @@ fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
             count("cache_write_input_tokens"),
         );
         let request = Request {
-            agent: Agent::Codex,
+            agent: Some(Agent::Codex),
             maker: maker.clone(),
+            project: project.clone(),
+            cost: None,
             model: model.clone(),
             fast: false,
             time,
@@ -370,11 +415,37 @@ mod tests {
     }
 
     #[test]
+    fn worktrees_belong_to_the_project_of_their_repository() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        std::fs::create_dir_all(path("main/.git/worktrees/tree")).unwrap();
+        std::fs::create_dir_all(path("main/src")).unwrap();
+        std::fs::create_dir_all(path("tree/src")).unwrap();
+        std::fs::create_dir_all(path("main/module")).unwrap();
+        let link = format!("gitdir: {}\n", path("main/.git/worktrees/tree").display());
+        std::fs::write(path("tree/.git"), link).unwrap();
+        std::fs::write(path("main/module/.git"), "gitdir: ../.git/modules/module\n").unwrap();
+        for inside in [
+            "main",
+            "main/src",
+            "main/deleted/long/ago",
+            "tree",
+            "tree/src",
+        ] {
+            assert_eq!(project_of(&path(inside)), path("main"), "{inside}");
+        }
+        for own in ["main/module", "gone"] {
+            assert_eq!(project_of(&path(own)), path(own));
+        }
+    }
+
+    #[test]
     fn each_request_to_claude_counts_once() {
         let home = tempfile::tempdir().unwrap();
         let answer = |id: &str, model: &str, output: u64| {
             json!({
                 "type": "assistant", "timestamp": "2026-12-27T17:56:14.737Z",
+                "cwd": format!("/gone/{id}"),
                 "message": { "id": id, "model": model, "content": [], "usage": {
                     "input_tokens": if output == 0 { 0 } else { 2 }, "output_tokens": output,
                     "cache_read_input_tokens": 0, "cache_creation_input_tokens": output,
@@ -407,6 +478,9 @@ mod tests {
         };
         assert_eq!(found.len(), 2);
         assert!(found[0].fast && !found[1].fast);
+        // The second was asked after the first, in the same chat.
+        let projects = found.iter().map(|request| request.project.as_deref());
+        assert!(projects.eq([Some(Path::new("/gone/a")); 2]));
         assert_eq!((&found[1].model[..], found[1].tokens), ("m", tokens));
     }
 
@@ -437,7 +511,10 @@ mod tests {
             told(100, 200),
         ];
         write(&home.path().join("2026/old.jsonl"), &old);
-        let meta = record("session_meta", json!({ "model_provider": "local" }));
+        let meta = record(
+            "session_meta",
+            json!({ "model_provider": "local", "cwd": "/gone/x" }),
+        );
         let new = [meta, model("new"), noted("r", 160), told(160, 160)];
         write(&home.path().join("2026/new.jsonl"), &new);
         write(&home.path().join("2026/fork.jsonl"), &new);
@@ -447,6 +524,7 @@ mod tests {
         let mut found: Vec<_> = found.into_values().collect();
         found.sort_by_key(|request| request.tokens.input);
         assert_eq!((&*found[0].maker, &*found[2].maker), ("openai", "local"));
+        assert_eq!(found[2].project.as_deref(), Some(Path::new("/gone/x")));
         let found: Vec<_> = found
             .iter()
             .map(|r| (&r.model[..], r.tokens.input, r.tokens.all()))

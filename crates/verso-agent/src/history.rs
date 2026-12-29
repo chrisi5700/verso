@@ -9,11 +9,14 @@ use crate::usage::{Found, Request, Tokens, read_since};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Some file systems are not exact about when a file was changed.
 const MARGIN: Duration = Duration::from_secs(60);
+/// Goes up when more is noted about each request, so that it is looked up for
+/// those that are known already.
+const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
@@ -22,6 +25,8 @@ enum Line {
     /// Everything that was written down before this time has been read.
     Read {
         read_until: u64,
+        #[serde(default)]
+        version: u32,
     },
 }
 
@@ -30,13 +35,49 @@ struct Record {
     id: String,
     /// In seconds since 1970.
     time: u64,
-    agent: Agent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<Agent>,
     maker: String,
     model: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
     #[serde(flatten)]
     tokens: Tokens,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cost: Option<f64>,
+}
+
+impl Record {
+    fn new(id: String, request: &Request) -> Self {
+        let project = request.project.as_ref();
+        Self {
+            id,
+            time: seconds(request.time),
+            agent: request.agent,
+            maker: request.maker.clone(),
+            model: request.model.clone(),
+            fast: request.fast,
+            project: project.map(|folder| folder.to_string_lossy().into_owned()),
+            tokens: request.tokens,
+            cost: request.cost,
+        }
+    }
+
+    fn request(self) -> Option<(String, Request)> {
+        let request = Request {
+            agent: self.agent,
+            maker: self.maker,
+            model: self.model,
+            fast: self.fast,
+            time: UNIX_EPOCH.checked_add(Duration::from_secs(self.time))?,
+            project: self.project.map(PathBuf::from),
+            tokens: self.tokens,
+            cost: self.cost,
+        };
+        Some((self.id, request))
+    }
 }
 
 fn seconds(time: SystemTime) -> u64 {
@@ -56,14 +97,29 @@ pub fn requests(history: Option<&Path>) -> (Vec<Request>, Option<io::Error>) {
     (found.into_values().collect(), error)
 }
 
-fn update(path: &Path, read: impl FnOnce(Option<SystemTime>) -> Found) -> io::Result<Found> {
+/// Adds a request that Verso made itself.
+pub fn note(history: &Path, id: String, request: &Request) -> io::Result<()> {
+    // The line before it may have been cut off.
+    let mut line = vec![b'\n'];
+    serde_json::to_writer(&mut line, &Line::Request(Record::new(id, request)))?;
+    line.push(b'\n');
+    open(history)?.write_all(&line)
+}
+
+/// Opens the file for one Verso at a time, as several can run at once. It is
+/// free again when it is closed.
+fn open(path: &Path) -> io::Result<File> {
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
     }
     let mut options = File::options();
-    let mut file = options.read(true).append(true).create(true).open(path)?;
-    // Several Versos can run at once. Closing the file ends this.
+    let file = options.read(true).append(true).create(true).open(path)?;
     file.lock()?;
+    Ok(file)
+}
+
+fn update(path: &Path, read: impl FnOnce(Option<SystemTime>) -> Found) -> io::Result<Found> {
+    let mut file = open(path)?;
     let mut text = Vec::new();
     file.read_to_end(&mut text)?;
     let mut known = Found::new();
@@ -72,21 +128,13 @@ fn update(path: &Path, read: impl FnOnce(Option<SystemTime>) -> Found) -> io::Re
     let lines = text.split(|byte| *byte == b'\n');
     for line in lines.filter_map(|line| serde_json::from_slice(line).ok()) {
         match line {
-            Line::Read { read_until: until } => read_until = Some(until),
+            Line::Read {
+                read_until: until,
+                version,
+            } => read_until = (version == VERSION).then_some(until),
             Line::Request(record) => {
-                let Some(time) = UNIX_EPOCH.checked_add(Duration::from_secs(record.time)) else {
-                    continue;
-                };
-                let request = Request {
-                    agent: record.agent,
-                    maker: record.maker,
-                    model: record.model,
-                    fast: record.fast,
-                    time,
-                    tokens: record.tokens,
-                };
                 // A later line has the final count.
-                known.insert(record.id, request);
+                known.extend(record.request());
             }
         }
     }
@@ -103,24 +151,20 @@ fn update(path: &Path, read: impl FnOnce(Option<SystemTime>) -> Found) -> io::Re
         Ok(())
     };
     for (id, request) in read(since) {
-        let before = known.get(&id).map_or(0, |known| known.tokens.all());
-        if request.tokens.all() <= before {
-            continue;
+        if let Some(known) = known.get(&id) {
+            let more = request.tokens.all() > known.tokens.all();
+            let placed = known.project.is_none() && request.project.is_some();
+            if !more && !placed {
+                continue;
+            }
         }
-        add(&Line::Request(Record {
-            id: id.clone(),
-            time: seconds(request.time),
-            agent: request.agent,
-            maker: request.maker.clone(),
-            model: request.model.clone(),
-            fast: request.fast,
-            tokens: request.tokens,
-        }))?;
+        add(&Line::Request(Record::new(id.clone(), &request)))?;
         known.insert(id, request);
     }
     // It comes last, so that a write that fails halfway is made up for.
     add(&Line::Read {
         read_until: seconds(now.checked_sub(MARGIN).unwrap_or(now)),
+        version: VERSION,
     })?;
     file.write_all(&new)?;
     Ok(known)
@@ -133,7 +177,9 @@ mod tests {
 
     fn request(output: u64) -> Request {
         Request {
-            agent: Agent::Claude,
+            agent: Some(Agent::Claude),
+            project: None,
+            cost: None,
             maker: "anthropic".into(),
             model: "m".into(),
             fast: output == 7,
@@ -177,5 +223,36 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(text.matches("\"b\"").count(), 1);
         assert!(!text.contains("cache_read"));
+    }
+
+    #[test]
+    fn what_verso_asks_is_noted_and_projects_are_added_to_older_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("usage.jsonl");
+        // From before projects were noted.
+        let old = r#"{"id":"a","time":5,"agent":"Claude","maker":"anthropic","model":"m","output":1}
+{"read_until":99}"#;
+        std::fs::write(&file, old).unwrap();
+        let own = Request {
+            agent: None,
+            cost: Some(0.25),
+            ..request(0)
+        };
+        note(&file, "own".into(), &own).unwrap();
+        let placed = Request {
+            project: Some("/p".into()),
+            ..request(1)
+        };
+        let all = Found::from([("a".into(), placed.clone()), ("own".into(), own)]);
+        let found = update(&file, |since| {
+            assert_eq!(since, None);
+            Found::from([("a".into(), placed)])
+        });
+        assert_eq!(found.unwrap(), all);
+        let again = update(&file, |since| {
+            assert!(since.is_some());
+            Found::new()
+        });
+        assert_eq!(again.unwrap(), all);
     }
 }

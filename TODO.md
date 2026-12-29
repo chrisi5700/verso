@@ -127,9 +127,9 @@ OpenRouter. Everything must also work without a model.
       and one that decides, and which projects' code may be sent.
 - [x] The calls themselves: write text, and decide between given answers.
 - [x] Show what sorting the changes cost.
-- [ ] Show what all calls cost together, on the page with tokens and costs.
+- [x] Show what all calls cost together, on the page with tokens and costs.
 - [x] Show the tokens of all agents, and what they would cost at API prices.
-- [ ] Show them by day and by project. The history has to note the project first.
+- [x] Show them by day and by project.
 - [x] Changes by purpose: one model proposes categories from the open chats,
       the other sorts the changes into them (US01).
 - [x] Rank changes by relevance and role (US01). Sorting them by purpose does it.

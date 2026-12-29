@@ -25,13 +25,13 @@ mod workload;
 pub use claude_chats::Chat;
 pub use conversation::{Conversation, Item, Queued, Received, Side, Tool, ToolState, Turn};
 pub use helper::Helper;
-pub use history::requests;
+pub use history::{note, requests};
 pub use image::{Image, image_names};
 pub use letters::{Call, Letter, Maker, Sender, Sends, Wish, starts, welcome};
 pub use queue::{Entry, Judge, Queue, READER, Step};
 pub use relay::{HOOK, relay};
 pub use session::{Launch, Session};
-pub use usage::{Request, Tokens};
+pub use usage::{Request, Tokens, project_of};
 pub use workload::{Load, Workload, workload};
 
 use serde::{Deserialize, Serialize};

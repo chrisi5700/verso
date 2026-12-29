@@ -65,6 +65,21 @@ pub struct Answer<T> {
     pub cost: f64,
 }
 
+/// What a single request took.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Usage {
+    /// What OpenRouter calls the request.
+    pub id: Option<String>,
+    /// The model that answered, with its maker before a slash.
+    pub model: String,
+    /// Tokens read without the cache.
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub cost: f64,
+}
+
 /// Something to write. The answer is JSON of the given form.
 #[derive(Clone, Debug)]
 pub struct Task {

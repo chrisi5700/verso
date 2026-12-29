@@ -49,6 +49,7 @@ mod tabs;
 mod terminal;
 mod theme;
 mod tree;
+mod usage;
 mod watch;
 mod window;
 mod workspaces;
@@ -76,7 +77,7 @@ pub fn run(repository: Repository) {
         .run(move |cx: &mut App| {
             init(settings::default_path(), cx);
             set_prompts(cx);
-            statistics::keep_history(cx);
+            usage::keep_history(cx);
             let bounds = Bounds::centered(None, size(px(1600.), px(1000.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
