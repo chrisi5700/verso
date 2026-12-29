@@ -4,15 +4,18 @@
 use crate::agent::thousands;
 use crate::by_purpose::dollars;
 use crate::chats::agent_mark;
+use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, muted, segment, segments};
-use gpui::{Context, FontWeight, SharedString, Task, Window, div, prelude::*};
+use gpui::{App, Context, FontWeight, SharedString, Task, Window, div, prelude::*};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use verso_agent::{Agent, Request, Tokens};
 use verso_model::{OpenRouter, Prices};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const FIRST_SAVE: Duration = Duration::from_secs(20);
 const NUMBER_WIDTH: f32 = 100.;
 const PRICE_WIDTH: f32 = 130.;
 
@@ -64,6 +67,8 @@ pub struct StatisticsPage {
     period: Period,
     /// `None` until they have been read.
     requests: Option<Vec<Request>>,
+    /// Why the history could not be saved, if so.
+    unsaved: Option<SharedString>,
     /// `None` until they have been fetched.
     prices: Option<Result<Prices, SharedString>>,
     /// Those of the period, most expensive first.
@@ -72,18 +77,41 @@ pub struct StatisticsPage {
     _fetching: Task<()>,
 }
 
+/// Where Verso keeps the numbers. Tests keep nothing.
+fn history(cx: &App) -> Option<PathBuf> {
+    let directory = settings::path(cx).and(dirs::data_local_dir())?;
+    Some(directory.join("verso").join("usage.jsonl"))
+}
+
+/// Saves the numbers now and then, before the chats they come from are deleted.
+pub fn keep_history(cx: &App) {
+    let Some(history) = history(cx) else {
+        return;
+    };
+    let executor = cx.background_executor().clone();
+    let timer = executor.clone();
+    let keep = async move {
+        // The window comes first.
+        timer.timer(FIRST_SAVE).await;
+        loop {
+            // The page says it if this fails.
+            let _ = verso_agent::requests(Some(&history));
+            timer.timer(DAY / 4).await;
+        }
+    };
+    executor.spawn(keep).detach();
+}
+
 /// What a request would have cost.
 fn cost(request: &Request, prices: &Prices) -> Option<f64> {
     // The price of faster answers is not in the list.
     if request.fast {
         return None;
     }
-    let maker = match request.agent {
-        Agent::Claude => "anthropic",
-        Agent::Codex => "openai",
-    };
     let tokens = &request.tokens;
-    let rates = prices.find(maker, &request.model)?.rates(tokens.prompt());
+    let rates = prices
+        .find(&request.maker, &request.model)?
+        .rates(tokens.prompt());
     let parts = [
         (tokens.input, rates.input),
         (tokens.cache_read, rates.cache_read),
@@ -127,6 +155,7 @@ impl StatisticsPage {
         let mut this = Self {
             period: Period::Month,
             requests: None,
+            unsaved: None,
             prices: None,
             rows: Vec::new(),
             _reading: Task::ready(()),
@@ -142,14 +171,16 @@ impl StatisticsPage {
         if cfg!(test) {
             return;
         }
+        let history = history(cx);
         let requests = cx
             .background_executor()
-            .spawn(async { verso_agent::requests() });
+            .spawn(async move { verso_agent::requests(history.as_deref()) });
         self._reading = cx.spawn(async move |this, cx| {
-            let requests = requests.await;
+            let (requests, unsaved) = requests.await;
             // Fails only if the page has closed.
             let _ = this.update(cx, |this, cx| {
                 this.requests = Some(requests);
+                this.unsaved = unsaved.map(|error| error.to_string().into());
                 this.sum_up(cx);
             });
         });
@@ -290,9 +321,9 @@ impl Render for StatisticsPage {
             Some(_) if self.rows.is_empty() => Some("No model was used in this time"),
             Some(_) => None,
         };
-        let note = "Counts all chats that Claude Code and Codex still keep on this computer, \
-            in every project and also outside Verso. Claude Code deletes chats after 30 days \
-            unless its settings say otherwise. A subscription does not charge these prices. \
+        let note = "Counts all chats with Claude Code and Codex on this computer, in every \
+            project and also outside Verso. Verso keeps the numbers when those programs \
+            delete the chats. A subscription does not charge these prices. \
             They are the current ones, as listed by OpenRouter.";
         div()
             .id("statistics")
@@ -328,6 +359,13 @@ impl Render for StatisticsPage {
                     .children(rows)
                     .child(sum.font_weight(FontWeight::SEMIBOLD))
             })
+            .children(self.unsaved.clone().map(|why| {
+                div()
+                    .px_3()
+                    .pt_3()
+                    .text_color(rgb(theme::REMOVED))
+                    .child(format!("The history could not be saved: {why}"))
+            }))
             .child(muted(note).flex_none().px_3().pt_3().max_w(ui(760.)))
     }
 }
@@ -342,6 +380,7 @@ mod tests {
     fn request(agent: Agent, model: &str, days: u32) -> Request {
         Request {
             agent,
+            maker: "anyone".into(),
             model: model.into(),
             fast: false,
             time: SystemTime::now() - DAY * days,

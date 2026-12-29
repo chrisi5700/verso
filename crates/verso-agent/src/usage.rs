@@ -5,7 +5,7 @@
 
 use crate::{Agent, claude_chats};
 use memchr::memmem::Finder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -19,16 +19,25 @@ use std::time::{Duration, SystemTime};
 const THREADS: usize = 4;
 
 /// Each token is in only one of these.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tokens {
     /// Read without the cache.
+    #[serde(skip_serializing_if = "is_zero")]
     pub input: u64,
+    #[serde(skip_serializing_if = "is_zero")]
     pub cache_read: u64,
     /// Kept in the cache for minutes.
+    #[serde(skip_serializing_if = "is_zero")]
     pub cache_write: u64,
     /// Kept in the cache for an hour, which costs more.
+    #[serde(skip_serializing_if = "is_zero")]
     pub cache_write_long: u64,
     pub output: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl Tokens {
@@ -55,7 +64,10 @@ impl std::ops::AddAssign for Tokens {
 /// One request to a model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
+    /// The program that made it.
     pub agent: Agent,
+    /// The company that offers the model, such as `anthropic`.
+    pub maker: String,
     pub model: String,
     /// Whether it was answered faster for a higher price.
     pub fast: bool,
@@ -63,14 +75,15 @@ pub struct Request {
     pub tokens: Tokens,
 }
 
-/// All requests that are still known, in no order. This reads many files, so it
-/// belongs on another thread.
-pub fn requests() -> Vec<Request> {
+/// What the programs keep in files that changed since then, by names that stay
+/// the same.
+pub(crate) fn read_since(since: Option<SystemTime>) -> Found {
     let claude = claude_chats::home().map(|home| vec![home.join("projects")]);
     let codex = codex_home().map(|home| ["sessions", "archived_sessions"].map(|d| home.join(d)));
-    requests_in(
+    read_folders(
         &claude.unwrap_or_default(),
         &codex.map(Vec::from).unwrap_or_default(),
+        since,
     )
 }
 
@@ -81,15 +94,26 @@ fn codex_home() -> Option<PathBuf> {
     }
 }
 
-/// Requests by what names them, if anything does.
-type Found = Vec<(Option<String>, Request)>;
+/// Requests by their names.
+pub(crate) type Found = HashMap<String, Request>;
 
-fn requests_in(claude: &[PathBuf], codex: &[PathBuf]) -> Vec<Request> {
+/// Every part of an answer repeats the request, and so does every copy of a chat.
+/// Some were noted before their tokens had been counted.
+fn add(found: &mut Found, name: String, request: Request) {
+    match found.get_mut(&name) {
+        Some(known) if known.tokens.all() >= request.tokens.all() => {}
+        Some(known) => *known = request,
+        None if request.tokens.all() == 0 => {}
+        None => drop(found.insert(name, request)),
+    }
+}
+
+fn read_folders(claude: &[PathBuf], codex: &[PathBuf], since: Option<SystemTime>) -> Found {
     let mut files = Vec::new();
     for (agent, folders) in [(Agent::Claude, claude), (Agent::Codex, codex)] {
         for folder in folders {
-            find_files(folder, &mut |file, length| {
-                files.push((length, agent, file))
+            find_files(folder, since, &mut |file, length| {
+                files.push((length, agent, file));
             });
         }
     }
@@ -107,33 +131,19 @@ fn requests_in(claude: &[PathBuf], codex: &[PathBuf]) -> Vec<Request> {
         }
         found
     };
-    let found: Vec<Found> = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let threads: Vec<_> = (0..THREADS).map(|_| scope.spawn(work)).collect();
-        let done = threads.into_iter().map(|thread| thread.join());
-        done.map(|found| found.expect("reading does not panic"))
-            .collect()
-    });
-    let mut named: HashMap<String, Request> = HashMap::new();
-    let mut requests = Vec::new();
-    for (name, request) in found.into_iter().flatten() {
-        let Some(name) = name else {
-            requests.push(request);
-            continue;
-        };
-        // Every part of an answer repeats the request, and so does every copy of
-        // a chat. Some were noted before their tokens had been counted.
-        match named.get_mut(&name) {
-            Some(known) if known.tokens.all() >= request.tokens.all() => {}
-            Some(known) => *known = request,
-            None => drop(named.insert(name, request)),
+        let mut all = Found::new();
+        for thread in threads {
+            for (name, request) in thread.join().expect("reading does not panic") {
+                add(&mut all, name, request);
+            }
         }
-    }
-    requests.extend(named.into_values());
-    requests.retain(|request| request.tokens.all() > 0);
-    requests
+        all
+    })
 }
 
-fn find_files(folder: &Path, found: &mut impl FnMut(PathBuf, u64)) {
+fn find_files(folder: &Path, since: Option<SystemTime>, found: &mut impl FnMut(PathBuf, u64)) {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
     for entry in entries {
         let path = entry.path();
@@ -142,9 +152,13 @@ fn find_files(folder: &Path, found: &mut impl FnMut(PathBuf, u64)) {
         };
         // Links are not followed, so this ends.
         if data.is_dir() {
-            find_files(&path, found);
+            find_files(&path, since, found);
         } else if data.is_file() && path.extension().is_some_and(|end| end == "jsonl") {
-            found(path, data.len());
+            let changed = data.modified().ok();
+            // Not knowing when means that it has to be read.
+            if since.is_none_or(|since| changed.is_none_or(|changed| changed >= since)) {
+                found(path, data.len());
+            }
         }
     }
 }
@@ -214,6 +228,7 @@ fn read_claude(file: &Path, found: &mut Found) -> std::io::Result<()> {
         let long = long.ephemeral_1h_input_tokens.min(written);
         let request = Request {
             agent: Agent::Claude,
+            maker: "anthropic".into(),
             model,
             fast: usage.speed.as_deref() == Some("fast"),
             time,
@@ -225,16 +240,20 @@ fn read_claude(file: &Path, found: &mut Found) -> std::io::Result<()> {
                 output: usage.output_tokens,
             },
         };
-        found.push((Some(id), request));
+        add(found, id, request);
     })
 }
 
 fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
     let texts = [
+        "\"session_meta\"",
         "\"turn_context\"",
         "\"token_usage_record\"",
         "\"token_count\"",
     ];
+    let session = file.file_stem().unwrap_or_default().to_string_lossy();
+    let mut told = 0;
+    let mut maker = String::from("openai");
     let mut model = String::from("unknown");
     // Newer versions note every request. Older ones only told the window about
     // it, sometimes twice, and newer ones still do that too.
@@ -246,6 +265,12 @@ fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
         };
         let mut payload = record["payload"].take();
         let (name, usage) = match record["type"].as_str() {
+            Some("session_meta") => {
+                if let Some(name) = payload["model_provider"].as_str() {
+                    name.clone_into(&mut maker);
+                }
+                return;
+            }
             Some("turn_context") => {
                 if let Some(name) = payload["model"].as_str() {
                     name.clone_into(&mut model);
@@ -254,8 +279,10 @@ fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
             }
             Some("token_usage_record") => {
                 has_records = true;
-                let name = payload["response_id"].as_str().map(String::from);
-                (name, payload["usage"].take())
+                let Some(name) = payload["response_id"].as_str() else {
+                    return;
+                };
+                (name.to_owned(), payload["usage"].take())
             }
             Some("event_msg") if payload["type"] == "token_count" && !has_records => {
                 let total = payload["info"]["total_token_usage"].take();
@@ -263,7 +290,10 @@ fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
                     return;
                 }
                 last_total = total;
-                (None, payload["info"]["last_token_usage"].take())
+                // These have no names. Nothing is ever put before them.
+                told += 1;
+                let name = format!("{session}#{told}");
+                (name, payload["info"]["last_token_usage"].take())
             }
             _ => return,
         };
@@ -277,6 +307,7 @@ fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
         );
         let request = Request {
             agent: Agent::Codex,
+            maker: maker.clone(),
             model: model.clone(),
             fast: false,
             time,
@@ -289,7 +320,7 @@ fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
                 output: count("output_tokens"),
             },
         };
-        found.push((name, request));
+        add(found, name, request);
     })
 }
 
@@ -364,7 +395,8 @@ mod tests {
         // A copy of the chat, in which a subagent went on.
         let copy = [answer("a", "m", 10), answer("b", "m", 4)];
         write(&home.path().join("p/one/subagents/two.jsonl"), &copy);
-        let mut found = requests_in(&[home.path().to_owned()], &[]);
+        let found = read_folders(&[home.path().to_owned()], &[], None);
+        let mut found: Vec<_> = found.into_values().collect();
         found.sort_by_key(|request| request.tokens.output);
         let tokens = Tokens {
             input: 2,
@@ -405,11 +437,16 @@ mod tests {
             told(100, 200),
         ];
         write(&home.path().join("2026/old.jsonl"), &old);
-        let new = [model("new"), noted("r", 160), told(160, 160)];
+        let meta = record("session_meta", json!({ "model_provider": "local" }));
+        let new = [meta, model("new"), noted("r", 160), told(160, 160)];
         write(&home.path().join("2026/new.jsonl"), &new);
         write(&home.path().join("2026/fork.jsonl"), &new);
-        let mut found = requests_in(&[], &[home.path().to_owned()]);
+        let later = SystemTime::now() + Duration::from_secs(60);
+        assert!(read_folders(&[], &[home.path().to_owned()], Some(later)).is_empty());
+        let found = read_folders(&[], &[home.path().to_owned()], None);
+        let mut found: Vec<_> = found.into_values().collect();
         found.sort_by_key(|request| request.tokens.input);
+        assert_eq!((&*found[0].maker, &*found[2].maker), ("openai", "local"));
         let found: Vec<_> = found
             .iter()
             .map(|r| (&r.model[..], r.tokens.input, r.tokens.all()))
