@@ -4,8 +4,10 @@
 //! pick from answers that are known beforehand. Each can use another model.
 
 mod openrouter;
+mod price;
 
 pub use openrouter::OpenRouter;
+pub use price::{Price, Prices, Rates};
 
 /// What a model is needed for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

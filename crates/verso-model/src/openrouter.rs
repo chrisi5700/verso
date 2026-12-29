@@ -1,6 +1,6 @@
 //! OpenRouter, which offers the models of many companies with one key.
 
-use crate::{Account, Answer, Error, Key, Model, Pick, Questions, Task, Work};
+use crate::{Account, Answer, Error, Key, Model, Pick, Prices, Questions, Task, Work};
 use serde_json::{Map, Value, json};
 use std::io::ErrorKind;
 use std::time::Duration;
@@ -165,6 +165,14 @@ impl OpenRouter {
         models.sort_by_key(|model| model.name.to_lowercase());
         Ok(models)
     }
+
+    /// What the makers of the models charge for them. This needs no key.
+    pub fn prices(&self) -> Result<Prices, Error> {
+        let body = self.get("/models", None)?;
+        let models = body["data"].as_array();
+        let unexpected = || Error::Failed("The list of prices could not be read".into());
+        Ok(Prices::read(models.ok_or_else(unexpected)?))
+    }
 }
 
 fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value, Error> {
@@ -311,6 +319,31 @@ mod tests {
         assert_eq!(models[1].price, None);
         let asked = asked.join().unwrap();
         assert!(asked.contains("output_modalities=decisions") && !asked.contains("Bearer"));
+    }
+
+    #[test]
+    fn prices_are_found_by_the_names_that_agents_use() {
+        let body = r#"{"data":[
+            {"id":"anthropic/claude-x-5.5","pricing":{"prompt":"0.000004","completion":"0.00002",
+              "input_cache_read":"0.0000002","input_cache_write":"0.000005",
+              "input_cache_write_1h":"0.000008","overrides":[{"min_prompt_tokens":1000,
+              "prompt":"0.000008","completion":"0.00004"}]}},
+            {"id":"anthropic/claude-x-5.5:batch","pricing":{"prompt":"1","completion":"1"}},
+            {"id":"other/auto","pricing":{"prompt":"-1","completion":"-1"}}
+        ]}"#;
+        let (service, asked) = answer("200 OK", body);
+        let prices = service.prices().unwrap();
+        assert!(!asked.join().unwrap().contains("Bearer"));
+        for name in ["claude-x-5-5", "claude-x-5-5-20260921", "claude-x-5-5[1m]"] {
+            let price = prices.find("anthropic", name).unwrap();
+            assert_eq!(price.rates(999).cache_write_long, 0.000008);
+            // What a higher price leaves out stays as it was.
+            let long = price.rates(1000);
+            assert_eq!((long.output, long.cache_read), (0.00004, 0.0000002));
+        }
+        assert!(prices.find("openai", "claude-x-5-5").is_none());
+        assert!(prices.find("anthropic", "claude-x-5").is_none());
+        assert!(prices.find("other", "auto").is_none());
     }
 
     fn sent(asked: JoinHandle<String>, path: &str) -> Value {
