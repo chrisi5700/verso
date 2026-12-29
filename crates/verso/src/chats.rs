@@ -2,6 +2,7 @@
 //! whichever is shown.
 
 use crate::agent::{AgentEvent, AgentPane};
+use crate::chat_files::Folder;
 use crate::command::Command;
 use crate::letters;
 use crate::reviewed::Fingerprint;
@@ -19,7 +20,6 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use verso_agent::{Agent, Chat, Conversation, Letter};
 
 pub(crate) const CLAUDE_ICON: &str = "icons/claude.svg";
@@ -83,94 +83,15 @@ impl ChatTab {
     }
 }
 
-/// Where the chats of one repository are kept, each in a file of its own.
-#[derive(Clone)]
-struct Folder {
-    path: PathBuf,
-    /// Starts the names of all files for this repository.
-    name: String,
-}
-
-impl Folder {
-    /// The files of the open chats, oldest first.
-    fn files(&self) -> Vec<PathBuf> {
-        let entries = std::fs::read_dir(&self.path).into_iter().flatten();
-        let files = entries.filter_map(|entry| {
-            let path = entry.ok()?.path();
-            Some((self.number(&path)?, path))
-        });
-        let mut files: Vec<_> = files.collect();
-        files.sort();
-        files.into_iter().map(|(_, path)| path).collect()
-    }
-
-    fn new_file(&self) -> PathBuf {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        self.numbered(now.map_or(0, |now| now.as_nanos()))
-    }
-
-    fn numbered(&self, number: u128) -> PathBuf {
-        self.path.join(format!("{}-{number}.json", self.name))
-    }
-
-    /// The number that says where a chat belongs in the order.
-    fn number(&self, path: &Path) -> Option<u128> {
-        let name = path.file_name()?.to_str()?;
-        let number = name.strip_prefix(&self.name)?.strip_suffix(".json")?;
-        match number.strip_prefix('-') {
-            Some(number) => number.parse().ok(),
-            // From before there could be several.
-            None => number.is_empty().then_some(0),
-        }
-    }
-
-    /// Names the file of the chat that was shown last.
-    fn current(&self) -> PathBuf {
-        self.path.join(format!("{}.current", self.name))
-    }
-}
-
-/// Reads the chats that were open, and which of them was shown.
-fn restore(folder: &Folder) -> (Vec<(PathBuf, Conversation)>, usize) {
-    let files = folder.files();
-    let mut chats: Vec<_> = std::thread::scope(|scope| {
-        let read = files.into_iter().map(|file| {
-            scope.spawn(move || {
-                let talk = crate::agent::read(&file)?;
-                Some((file, talk.restored()))
-            })
-        });
-        let read: Vec<_> = read.collect();
-        let read = read.into_iter();
-        read.filter_map(|chat| chat.join().ok().flatten()).collect()
-    });
-    // One is enough to begin a chat with.
-    let mut spare = chats.iter().all(|(_, talk)| talk.is_blank());
-    chats.retain(|(file, talk)| {
-        let keep = !talk.is_blank() || std::mem::take(&mut spare);
-        if !keep {
-            // It only comes back once more if this fails.
-            let _ = std::fs::remove_file(file);
-        }
-        keep
-    });
-    let current = std::fs::read_to_string(folder.current()).unwrap_or_default();
-    let shown = |(file, _): &(PathBuf, _)| file.file_name() == Path::new(&current).file_name();
-    let index = chats.iter().position(shown);
-    let index = index.unwrap_or(chats.len().saturating_sub(1));
-    (chats, index)
-}
-
 impl Chats {
     pub fn open(root: &Path, window: &mut Window, cx: &mut Context<VersoWindow>) -> Self {
         let name = Fingerprint::new([root.as_os_str().as_encoded_bytes()]).to_string();
         // Tests keep no conversations.
         let path = settings::path(cx).and(dirs::data_local_dir());
-        let folder = path.map(|path| Folder {
-            path: path.join("verso").join("conversations"),
-            name,
-        });
-        let (kept, current) = folder.as_ref().map(restore).unwrap_or_default();
+        let path = path.map(|path| path.join("verso").join("conversations"));
+        let mut folder = path.map(|path| Folder::new(path, name));
+        let restored = folder.as_mut().map(Folder::restore).unwrap_or_default();
+        let current = restored.current;
         let mut chats = Self {
             tabs: Vec::new(),
             current,
@@ -182,12 +103,15 @@ impl Chats {
             menu_on: None,
             opening: Task::ready(()),
         };
-        for (file, talk) in kept {
+        for (file, talk) in restored.chats {
             chats.insert(chats.len(), root, Some(file), talk, window, cx);
         }
         if chats.tabs.is_empty() {
             chats.add(root, Conversation::default(), window, cx);
             (chats.current, chats.main) = (0, 0);
+            chats.tabs[0]
+                .pane
+                .update(cx, |pane, _| pane.elsewhere = restored.elsewhere);
         }
         chats
     }
@@ -199,7 +123,7 @@ impl Chats {
         window: &mut Window,
         cx: &mut Context<VersoWindow>,
     ) {
-        let file = self.folder.as_ref().map(Folder::new_file);
+        let file = self.folder.as_mut().map(Folder::new_file);
         self.insert(self.len(), root, file, talk, window, cx);
     }
 
@@ -231,14 +155,10 @@ impl Chats {
                 }
                 place += 1;
             }
-            // Two chats must never share a file, wherever their tabs are.
-            while (0..self.tabs.len()).any(|index| number(index, cx) == Some(next)) {
-                next += 1;
-            }
             next
         });
-        let file = self.folder.as_ref().zip(next);
-        let file = file.map(|(folder, next)| folder.numbered(next));
+        let file = self.folder.as_mut().zip(next);
+        let file = file.map(|(folder, next)| folder.file_from(next));
         self.insert(place, root, file, talk, window, cx);
         place
     }
@@ -284,6 +204,14 @@ impl Chats {
         for pane in self.panes(cx) {
             pane.save();
         }
+    }
+
+    /// Saves them and leaves their files to whoever opens this folder next.
+    pub fn close(&mut self, cx: &mut App) {
+        for tab in &self.tabs {
+            tab.pane.update(cx, |pane, _| pane.leave());
+        }
+        self.folder = None;
     }
 
     pub fn are_working(&self, cx: &App) -> bool {
@@ -439,12 +367,13 @@ impl VersoWindow {
             pane.focus(window, cx);
             pane.save_soon(cx);
         });
-        if let Some(folder) = self.chats.folder.clone()
+        if let Some(folder) = &self.chats.folder
             && let Some(file) = self.chats.current().read(cx).file()
         {
             let name = file.file_name().unwrap_or_default().to_owned();
             // Without it, the newest chat is shown after a restart.
-            let write = move || drop(std::fs::write(folder.current(), name.as_encoded_bytes()));
+            let current = folder.current();
+            let write = move || drop(std::fs::write(current, name.as_encoded_bytes()));
             cx.background_executor()
                 .spawn(async move { write() })
                 .detach();
@@ -625,7 +554,12 @@ impl VersoWindow {
             Some(of) => self.chats.index_of(of.entity_id()),
             None => origin,
         };
-        pane.update(cx, |pane, cx| pane.discard(cx));
+        let file = pane.read(cx).file().cloned();
+        let folder = self.chats.folder.as_mut();
+        let held = folder
+            .zip(file)
+            .and_then(|(folder, file)| folder.give_up(&file));
+        pane.update(cx, |pane, cx| pane.discard(held, cx));
         match self.chats.index_of(shown.entity_id()) {
             Some(shown) => {
                 self.chats.current = shown;
@@ -908,10 +842,7 @@ mod tests {
             // An empty one would be used again.
             let first = view.agent().clone();
             first.update(cx, |pane, cx| pane.send_text("First".into(), cx));
-            view.chats.folder = Some(Folder {
-                path: kept.path().into(),
-                name: "abc".into(),
-            });
+            view.chats.folder = Some(Folder::new(kept.path().into(), "abc".into()));
             view.run(Command::NewConversation, window, cx);
             let main = view.agent().clone();
             let started = Event::Started {
@@ -952,35 +883,5 @@ mod tests {
             });
         });
         settle(cx);
-    }
-
-    #[test]
-    fn open_chats_are_found_again() {
-        let directory = tempfile::tempdir().unwrap();
-        let folder = Folder {
-            path: directory.path().into(),
-            name: "abc".into(),
-        };
-        let keep = |file: &Path, text: &str| {
-            let mut talk = Conversation::default();
-            talk.draft = text.into();
-            std::fs::write(file, serde_json::to_vec(&talk).unwrap()).unwrap();
-        };
-        let new = folder.new_file();
-        keep(&new, "newest");
-        keep(&directory.path().join("abc-5.json"), "");
-        keep(&directory.path().join("abc-7.json"), "newer");
-        keep(&directory.path().join("abc.json"), "oldest");
-        keep(&directory.path().join("abcd.json"), "other repository");
-        let found = || {
-            let (chats, current) = restore(&folder);
-            let drafts = chats.into_iter().map(|(_, talk)| talk.draft);
-            (drafts.collect::<Vec<_>>(), current)
-        };
-        let all = ["oldest", "newer", "newest"].map(String::from).to_vec();
-        assert_eq!(found(), (all.clone(), 2));
-        std::fs::write(folder.current(), "abc-7.json").unwrap();
-        assert_eq!(found(), (all, 1));
-        assert!(!directory.path().join("abc-5.json").exists());
     }
 }

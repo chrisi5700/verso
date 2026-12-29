@@ -225,7 +225,9 @@ Found by an agent by reading. The serious ones are fixed. These are likely:
 
 - [x] A worktree that the user and an agent open at the same moment can be open
       twice, and both write the same chats (`Workspaces::go`).
-- [ ] Two Versos that have the same folder open write the same chats.
+- [x] Two Versos that have the same folder open write the same chats.
+- [ ] They still replace each other's comments, reviewed marks, purposes and
+      breakpoints, as each writes the whole file.
 - [ ] Windows: a commit of very many files does not fit on a command line.
 - [ ] A held message from an agent also holds the user's messages behind it.
 - [ ] An agent is told that a message is read after the current turn, also if

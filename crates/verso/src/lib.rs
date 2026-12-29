@@ -6,6 +6,7 @@ mod breakpoints;
 mod builds;
 mod by_name;
 mod by_purpose;
+mod chat_files;
 mod chats;
 mod choices;
 mod code;

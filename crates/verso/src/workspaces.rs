@@ -477,6 +477,9 @@ impl Workspaces {
         let repository = repository.clone();
         let replace: Then = Box::new(move |this, window, cx| {
             this.save(cx);
+            for open in &this.open {
+                open.view.update(cx, |view, cx| view.chats.close(cx));
+            }
             recent::add(repository.root(), cx);
             // It would open a worktree of the repository that is left.
             this.going = Task::ready(());
@@ -494,7 +497,8 @@ impl Workspaces {
         let index = self.open.iter().position(|open| open.root == path);
         // The one on screen cannot be removed.
         if let Some(index) = index.filter(|&index| index != self.current) {
-            self.open[index].view.read(cx).chats.save(cx);
+            let view = self.open[index].view.clone();
+            view.update(cx, |view, cx| view.chats.close(cx));
             self.open.remove(index);
             if index < self.current {
                 self.current -= 1;

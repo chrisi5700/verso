@@ -1,6 +1,7 @@
 //! The conversation with the agent, beside the code.
 
 use crate::builds;
+use crate::chat_files::Held;
 use crate::choices::Choices;
 use crate::command::Command;
 use crate::explain::Explaining;
@@ -56,6 +57,9 @@ pub(crate) struct AgentPane {
     pub(crate) choices: Choices,
     /// Where the conversation is kept. `None` in tests.
     file: Option<PathBuf>,
+    /// How many chats about this folder another Verso has open, as this one
+    /// began without them.
+    pub(crate) elsewhere: usize,
     pub(crate) talk: Conversation,
     pub(crate) session: Option<Session>,
     /// Where pictures are kept.
@@ -201,6 +205,7 @@ impl AgentPane {
             root,
             choices: Choices::default(),
             file,
+            elsewhere: 0,
             talk,
             session: None,
             reports: Task::ready(()),
@@ -705,8 +710,16 @@ impl AgentPane {
         cx.notify();
     }
 
-    /// Ends the chat and deletes what was kept of it here.
-    pub fn discard(&mut self, cx: &mut Context<Self>) {
+    /// Saves the chat for the last time.
+    pub fn leave(&mut self) {
+        self.saving = Task::ready(());
+        self.save();
+        self.file = None;
+    }
+
+    /// Ends the chat and deletes what was kept of it here. Nobody else may use
+    /// its file until then, for which `held` is kept.
+    pub fn discard(&mut self, held: Option<Held>, cx: &mut Context<Self>) {
         self.reports = Task::ready(());
         self.session = None;
         self.saving = Task::ready(());
@@ -717,6 +730,7 @@ impl AgentPane {
                 // What is left if this fails does no harm.
                 let _ = std::fs::remove_file(file);
                 let _ = std::fs::remove_dir_all(images);
+                drop(held);
             };
             cx.background_executor()
                 .spawn(async move { delete() })
@@ -1429,6 +1443,13 @@ impl Render for AgentPane {
         let conversation = if empty {
             let hint = "Ask for a change, or ask about this code. \
                         The agent works in this folder, and its edits show up as changes.";
+            let elsewhere = (self.elsewhere > 0).then(|| {
+                let chats = count(self.elsewhere, "chat");
+                format!(
+                    "Another Verso has this folder open, with {chats}. What you begin here is \
+                     kept as well. Once both are closed, the next one shows all chats."
+                )
+            });
             div()
                 .size_full()
                 .flex()
@@ -1437,8 +1458,12 @@ impl Render for AgentPane {
                 .child(
                     div()
                         .max_w(ui(340.))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
                         .text_color(rgb(theme::MUTED))
-                        .child(hint),
+                        .child(hint)
+                        .children(elsewhere),
                 )
                 .into_any_element()
         } else {
@@ -1584,7 +1609,7 @@ mod tests {
 
         // A chat that was closed does not come back.
         write("more".into(), cx);
-        agent.update(cx, |agent, cx| agent.discard(cx));
+        agent.update(cx, |agent, cx| agent.discard(None, cx));
         cx.executor().advance_clock(SAVE_DELAY * 2);
         cx.run_until_parked();
         assert_eq!(kept(), None);
