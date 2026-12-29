@@ -113,8 +113,7 @@ Everything below hangs off this, so it comes first.
       chats offers both, and either can start the other.
 - [ ] Codex: chats begun in a terminal cannot write to other agents, as it only
       takes tools when a chat begins.
-- [ ] Codex: look at its hook for the build queue on Windows. Only Linux was
-      tried.
+- [x] Codex: its hook for the build queue on Windows.
 - [ ] Before Verso is given to others: the terms of Anthropic and OpenAI for
       signing in, and permission for their logos. The one of Codex is shown
       without its white background, which OpenAI's rules may not allow.
@@ -156,15 +155,15 @@ OpenRouter. Everything must also work without a model.
       Mode). Each worktree keeps its own.
 - [x] Set up Microsoft's compiler as its command prompt does, for presets that
       use Ninja.
-- [ ] Check that on a real Windows.
+- [x] Check that on a real Windows.
 - [ ] Python, and others as they are needed.
 - [ ] Arguments and environment variables for programs.
 - [x] A real terminal for builds, programs, their input and any command
       (US18), in `crates/verso-terminal`. New ones start with the + beside the
       tabs.
-- [ ] Try the terminal on a real Windows: input, output, closing tabs, and
-      whether an idle shell can be told from a busy one. For now closing always
-      asks there.
+- [x] Try the terminal on a real Windows.
+- [ ] Tell an idle shell from a busy one on Windows. For now closing always asks
+      there.
 - [x] A debugger through the debug adapter protocol (US19), in
       `crates/verso-debug` and `debug.rs`: breakpoints, stepping, variables and
       the call stack, with its state in the gutter.
@@ -175,7 +174,8 @@ OpenRouter. Everything must also work without a model.
 - [x] Python: run and debug files, and tests with pytest or unittest.
 - [ ] Try debugpy, CodeLLDB and Delve. Only LLDB and GDB were installed when
       their definitions were written.
-- [ ] Try the debugger on a real Windows and macOS.
+- [x] Try the debugger on a real Windows.
+- [ ] Try the debugger on macOS.
 - [ ] Debuggers that start sessions of their own for child processes, such as
       the one for JavaScript.
 - [ ] Debugging all tests leaves out doctests of Rust, and settings of CTest such
