@@ -79,8 +79,8 @@ pub(crate) struct Runs {
     /// What the reader chose of them, and where that is kept.
     chosen: Chosen,
     kept: Option<PathBuf>,
-    /// Whether the choice of the main worktree may still be taken over.
-    fresh: bool,
+    /// The same for the main worktree, which counts for the whole project.
+    shared: Option<PathBuf>,
     reading: Option<Job<()>>,
 }
 
@@ -94,12 +94,21 @@ fn read_modes(file: &Path) -> Option<Chosen> {
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
+/// The last choice that was made for a project, in whichever worktree.
+fn newest_modes(files: &[Option<PathBuf>]) -> Option<Chosen> {
+    let files = files.iter().flatten();
+    let files = files.filter_map(|file| {
+        let changed = std::fs::metadata(file).ok()?.modified().ok()?;
+        Some((changed, read_modes(file)?))
+    });
+    Some(files.max_by_key(|(changed, _)| *changed)?.1)
+}
+
 impl Runs {
     pub(crate) fn open(directory: Option<&Path>, root: &Path) -> Self {
         let kept = directory.map(|directory| modes_file(directory, root));
         let chosen = kept.as_deref().and_then(read_modes);
         Self {
-            fresh: chosen.is_none(),
             chosen: chosen.unwrap_or_default(),
             kept,
             ..Self::default()
@@ -115,15 +124,15 @@ impl Runs {
     }
 
     fn save_modes(&self) -> std::io::Result<()> {
-        let Some(path) = &self.kept else {
-            return Ok(());
-        };
-        if let Some(directory) = path.parent() {
-            std::fs::create_dir_all(directory)?;
+        for path in [&self.kept, &self.shared].into_iter().flatten() {
+            if let Some(directory) = path.parent() {
+                std::fs::create_dir_all(directory)?;
+            }
+            let temporary = path.with_extension("new");
+            std::fs::write(&temporary, serde_json::to_vec(&self.chosen)?)?;
+            std::fs::rename(temporary, path)?;
         }
-        let temporary = path.with_extension("new");
-        std::fs::write(&temporary, serde_json::to_vec(&self.chosen)?)?;
-        std::fs::rename(temporary, path)
+        Ok(())
     }
 }
 
@@ -761,21 +770,26 @@ impl VersoWindow {
     pub(crate) fn follow_modes(&mut self, cx: &mut Context<Self>) {
         let (root, repository) = (self.root(), self.repository.clone());
         let mut chosen = self.runs.chosen.clone();
-        let kept = self.runs.kept.clone().filter(|_| self.runs.fresh);
+        let kept = self.runs.kept.clone();
         let read = cx.background_executor().spawn(async move {
-            // A new worktree starts with the choice of the main one.
-            if let Some(directory) = kept.as_deref().and_then(Path::parent) {
-                let trees = repository.worktrees().unwrap_or_default();
-                let main = trees.first().map(|main| modes_file(directory, &main.path));
-                chosen = main.and_then(|main| read_modes(&main)).unwrap_or(chosen);
-            }
-            (verso_run::choices(&root, &chosen), chosen)
+            // All worktrees of a project are built in the same mode.
+            let shared = kept
+                .as_deref()
+                .and_then(Path::parent)
+                .and_then(|directory| {
+                    let trees = repository.worktrees().unwrap_or_default();
+                    Some(modes_file(directory, &trees.first()?.path))
+                });
+            let files = [kept, shared];
+            chosen = newest_modes(&files).unwrap_or(chosen);
+            let [_, shared] = files;
+            (verso_run::choices(&root, &chosen), chosen, shared)
         });
         self.runs.reading = Some(cx.spawn(async move |this, cx| {
-            let (choices, chosen) = read.await;
+            let (choices, chosen, shared) = read.await;
             // Fails only if the window has closed.
             let _ = this.update(cx, |this, cx| {
-                this.runs.fresh = false;
+                this.runs.shared = shared;
                 this.runs.chosen = chosen;
                 if this.runs.choices != choices {
                     this.runs.choices = choices;
@@ -793,7 +807,6 @@ impl VersoWindow {
         cx: &mut Context<Self>,
     ) {
         let ChooseMode { project, mode } = choose.clone();
-        self.runs.fresh = false;
         self.runs.chosen.insert(project.clone(), mode.clone());
         let mut choices = self.runs.choices.iter_mut();
         if let Some(choice) = choices.find(|choice| choice.project == project) {
@@ -1496,12 +1509,20 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = Path::new("/project");
         let mut runs = Runs::open(Some(directory.path()), root);
-        assert!(runs.fresh);
         runs.chosen.insert("Cargo".into(), "release".into());
         runs.save_modes().unwrap();
         let again = Runs::open(Some(directory.path()), root);
-        assert!(!again.fresh && again.chosen == runs.chosen);
-        assert!(Runs::open(Some(directory.path()), Path::new("/other")).fresh);
+        assert_eq!(again.chosen, runs.chosen);
+        let mut other = Runs::open(Some(directory.path()), Path::new("/other"));
+        assert!(other.chosen.is_empty());
+
+        // A choice in another worktree of the project counts for all of them.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        other.shared.clone_from(&runs.kept);
+        other.chosen.insert("Cargo".into(), "dev".into());
+        other.save_modes().unwrap();
+        let newest = newest_modes(&[runs.kept.clone(), other.kept.clone()]);
+        assert_eq!(newest, Some(other.chosen));
     }
 
     #[cfg(unix)]

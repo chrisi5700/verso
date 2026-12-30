@@ -32,6 +32,8 @@ use verso_review::{Block, BlockKind, Row, Side, View, map_line, row_of_block, ro
 /// Rows kept visible above a change after jumping to it.
 const LEAD: usize = 8;
 const OLD_LEAD: usize = 2;
+/// How wide the marks of the changes beside the text are.
+const OVERVIEW: f32 = 6.;
 
 pub(crate) struct CodePane {
     content: Content,
@@ -94,6 +96,8 @@ pub(crate) struct Listing {
     pub rows: Rc<Vec<Row>>,
     /// The row that sets how far the list scrolls sideways.
     widest: usize,
+    /// The rows that belong to changes.
+    changes: Rc<Vec<(std::ops::Range<usize>, BlockKind)>>,
     pub scroll: UniformListScrollHandle,
     /// How high the rows were when last drawn, which depends on the display.
     height: Cell<gpui::Pixels>,
@@ -113,7 +117,7 @@ impl Default for CodePane {
             content: Content::Loading { slow: false },
             mode: Mode::Below,
             swapped: false,
-            hidden: false,
+            hidden: true,
             unfolded: BTreeSet::new(),
             current: 0,
             main: Listing::default(),
@@ -147,6 +151,23 @@ impl Listing {
             });
             rows = with_notes.collect();
         }
+        let mut changes: Vec<(std::ops::Range<usize>, BlockKind)> = Vec::new();
+        let mut last = None;
+        for (index, row) in rows.iter().enumerate() {
+            let block = match *row {
+                Row::Line { block, .. } => block,
+                Row::Removed { block } | Row::Heading { block } => Some(block),
+                Row::Note { .. } => None,
+            };
+            if let Some(block) = block {
+                match changes.last_mut().filter(|_| last == Some(block)) {
+                    Some((rows, _)) => rows.end = index + 1,
+                    None => changes.push((index..index + 1, document.blocks[block].kind())),
+                }
+                last = Some(block);
+            }
+        }
+        self.changes = Rc::new(changes);
         self.rows = Rc::new(rows);
         let width = |row: &Row| match *row {
             Row::Line { side, line, .. } => document.side(side).lines[line].columns,
@@ -225,6 +246,30 @@ impl Listing {
                 _ => None,
             })
     }
+}
+
+/// Where the changes of a file are, along its right edge. It says how much is
+/// still to come.
+fn overview(listing: &Listing) -> impl IntoElement + use<> {
+    let (changes, rows) = (listing.changes.clone(), listing.rows.len());
+    let height = listing.row_height();
+    let draw =
+        move |bounds: gpui::Bounds<gpui::Pixels>, _: (), window: &mut Window, _: &mut App| {
+            // A short file does not fill the pane, and its marks are beside it.
+            let step = height.min(bounds.size.height / rows.max(1) as f32);
+            for (rows, kind) in changes.iter() {
+                let top = bounds.top() + step * rows.start as f32;
+                let size = gpui::size(bounds.size.width, (step * rows.len() as f32).max(px(3.)));
+                let mark = gpui::Bounds::new(point(bounds.left(), top), size);
+                window.paint_quad(gpui::fill(mark, theme::block(*kind)));
+            }
+        };
+    gpui::canvas(|_, _, _| (), draw)
+        .absolute()
+        .top_0()
+        .right_0()
+        .w(px(OVERVIEW))
+        .h_full()
 }
 
 impl CodePane {
@@ -1112,6 +1157,7 @@ impl CodePane {
             .text_size(theme::code_size())
             .line_height(height)
             .child(list)
+            .child(overview(listing))
             .scrollbar(&listing.scroll, ScrollbarAxis::Both)
     }
 

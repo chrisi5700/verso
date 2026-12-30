@@ -1,7 +1,7 @@
 //! The list above the message to the agent: models, permissions or skills.
 //! The caret stays in the message, whose arrow keys then move in the list.
 
-use crate::agent::{AgentPane, action_button};
+use crate::agent::{AgentPane, CLEAR, action_button};
 use crate::command::Command;
 use crate::theme::{self, rgb, ui};
 use crate::window::{ellipsis, icon, list_row, muted};
@@ -158,7 +158,19 @@ impl AgentPane {
                 .collect(),
             Panel::Skills => {
                 let text = skill_being_written(&talk.draft).unwrap_or_default();
-                let found = find_skills(&offer.skills, text);
+                let mut skills = offer.skills.clone();
+                let clear = CLEAR.trim_start_matches('/');
+                skills.retain(|skill| skill.name != clear);
+                // With the others that come with the agent.
+                let at = skills.iter().position(|skill| skill.builtin);
+                let clear = Skill {
+                    name: clear.into(),
+                    hint: String::new(),
+                    about: "Begins anew in this tab. The chat stays among the earlier ones.".into(),
+                    builtin: true,
+                };
+                skills.insert(at.unwrap_or(skills.len()), clear);
+                let found = find_skills(&skills, text);
                 let grouped = text.is_empty();
                 let mut last = None;
                 let rows = found.into_iter().map(|skill| {

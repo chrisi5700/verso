@@ -37,6 +37,8 @@ const REFRESH: Duration = Duration::from_secs(3);
 const DAYS: u32 = 14;
 /// Commits drawn between a branch and what it builds on.
 const MOST_DOTS: usize = 12;
+/// Why a worktree has to be left alone, if that is an agent.
+pub(crate) const AGENT_WORKING: &str = "Agent working";
 /// Files listed on a tile.
 const MOST_FILES: usize = 3;
 
@@ -1363,15 +1365,35 @@ impl MapView {
             let branches = self.branches.as_ref()?;
             Some(&branches.nodes[branches.named(name)?])
         });
-        let why_now = self.news.get(&tree.path);
-        let state = match (why_now.or(self.occupied.get(&tree.path)), tree.files.len()) {
+        let occupied = self.occupied.get(&tree.path).copied();
+        // What an agent does has a line of its own, whatever else there is.
+        let agent = self.news.get(&tree.path).copied();
+        let agent = agent.or(occupied.filter(|why| *why == AGENT_WORKING));
+        let unsaved = occupied.filter(|why| *why != AGENT_WORKING);
+        let state = match (unsaved, tree.files.len()) {
             _ if tree.missing => "Its folder is gone".into(),
             _ if tree.problem.is_some() => tree.problem.clone().unwrap_or_default(),
-            (Some(why), 0) => (*why).into(),
+            (Some(why), 0) => why.into(),
             (Some(why), files) => format!("{}, {}", uncommitted(files), lower(why)),
             (None, 0) => "Clean".into(),
             (None, files) => uncommitted(files),
         };
+        let agent = agent.map(|what| {
+            let colour = match what {
+                AGENT_WORKING => theme::ACCENT,
+                "Agent stopped" => theme::ADDED,
+                _ => theme::CONFLICT,
+            };
+            div()
+                .debug_selector(|| format!("agent-{}", tree.name))
+                .flex()
+                .items_center()
+                .gap_2()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(colour))
+                .child(icon("sparkles", 14., colour))
+                .child(what)
+        });
         let state = match &why {
             None => state,
             Some(None) => "Drop to check it out".into(),
@@ -1387,8 +1409,9 @@ impl MapView {
             (true, None) => ("triangle-alert", theme::CONFLICT),
             (false, None) => (mark, mark_colour),
         };
-        let more = tree.files.len().saturating_sub(MOST_FILES);
-        let files = tree.files.iter().take(MOST_FILES).map(|(mark, path)| {
+        let most = MOST_FILES - usize::from(agent.is_some());
+        let more = tree.files.len().saturating_sub(most);
+        let files = tree.files.iter().take(most).map(|(mark, path)| {
             let path = path.to_string();
             div()
                 .flex()
@@ -1502,6 +1525,7 @@ impl MapView {
                                 .font_family(theme::code_font()),
                             ),
                     )
+                    .children(agent)
                     .child(
                         div()
                             .flex()
@@ -1718,8 +1742,23 @@ impl MapView {
                 .map(|(index, (mark, path))| self.file_row(index, *mark, path, tree, cx))
                 .collect(),
             _ => {
-                let commits = node.commits.iter();
-                commits.map(|commit| self.commit_row(commit, cx)).collect()
+                let commits = node.commits.iter().enumerate();
+                let commits = commits.map(|(index, commit)| self.commit_row(commit, index, cx));
+                let mut rows: Vec<_> = commits.collect();
+                let start = base.filter(|_| !rows.is_empty()).map(|base| {
+                    let text = format!("Branched off from {}", base.name);
+                    div()
+                        .h(ui(28.))
+                        .px_5()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(commit_dot(theme::MUTED, false, true))
+                        .child(ellipsis(text).text_color(rgb(theme::MUTED)))
+                        .into_any_element()
+                });
+                rows.extend(start);
+                rows
             }
         };
         let nothing = list.is_empty().then(|| {
@@ -1857,7 +1896,8 @@ impl MapView {
             .into_any_element()
     }
 
-    fn commit_row(&self, commit: &Commit, cx: &mut Context<Self>) -> AnyElement {
+    /// The newest one is on top, and a line leads down to those before it.
+    fn commit_row(&self, commit: &Commit, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let open = self.commit.as_ref() == Some(&commit.oid);
         let files = open.then(|| self.files.get(&commit.oid)).flatten();
         let details = files.map(|files| {
@@ -1927,21 +1967,20 @@ impl MapView {
         let clicked = commit.clone();
         let row = div()
             .id(SharedString::from(format!("commit-{}", commit.oid)))
-            .min_h(ui(28.))
+            .h(ui(28.))
             .px_5()
             .flex()
             .items_center()
             .gap_3()
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme::HOVERED)))
-            .child(
-                div()
-                    .size(ui(8.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(rgb(if open { theme::TEXT } else { theme::ACCENT })),
-            )
+            .child(commit_dot(
+                if open { theme::TEXT } else { theme::ACCENT },
+                index > 0,
+                false,
+            ))
             .child(ellipsis(commit.title.clone()))
+            .children((index == 0).then(|| tag("Newest")))
             .child(muted(ago(commit.time)).text_size(ui(12.)))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_commit(&clicked, cx)));
         div()
@@ -2247,6 +2286,38 @@ fn on_view(
         // Fails only if the window has closed.
         let _ = view.update(cx, |view, cx| act(view, window, cx));
     })
+}
+
+/// A commit on the line that leads down from the newest one.
+pub(crate) fn commit_dot(colour: theme::Color, above: bool, last: bool) -> Div {
+    let line = || div().w(px(2.)).flex_1().bg(rgb(theme::CONTROL_LINE));
+    div()
+        .h_full()
+        .w(ui(8.))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(line().when(!above && !last, |line| line.opacity(0.)))
+        .child(
+            div()
+                .size(ui(8.))
+                .flex_none()
+                .rounded_full()
+                .bg(rgb(colour)),
+        )
+        .child(line().when(last, |line| line.opacity(0.)))
+}
+
+/// A word that tells one row from the others.
+pub(crate) fn tag(text: &'static str) -> Div {
+    div()
+        .flex_none()
+        .px(ui(6.))
+        .rounded_full()
+        .bg(rgb(theme::PRESSED))
+        .text_size(ui(11.))
+        .child(text)
 }
 
 fn button(id: &'static str, label: impl Into<SharedString>, main: bool) -> Stateful<Div> {

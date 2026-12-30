@@ -931,6 +931,9 @@ mod tests {
             ["\told line\nsame\n", "\tnew line\nsame\n"],
             cx,
         );
+        // The old code is away until it is asked for.
+        view.update(cx, |view, cx| view.toggle_old_code(cx));
+        settle(cx);
         for (pane, expected) in [(Pane::Main, "new line\nsa"), (Pane::Old, "old line\nsa")] {
             let from = place(&view, pane, 0, 4, cx);
             let to = place(&view, pane, 1, 2, cx);

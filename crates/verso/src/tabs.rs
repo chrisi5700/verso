@@ -441,7 +441,7 @@ impl VersoWindow {
     /// Whether leaving would lose edits or stop an agent.
     pub(crate) fn is_occupied(&self, cx: &App) -> Option<&'static str> {
         match self.chats.are_working(cx) {
-            true => Some("Agent working"),
+            true => Some(crate::map::AGENT_WORKING),
             false => (!self.unsaved().is_empty()).then_some("Unsaved edits"),
         }
     }

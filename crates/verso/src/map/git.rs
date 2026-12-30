@@ -1056,7 +1056,7 @@ impl MapView {
                 None => String::new(),
             },
             Ok(_) => match self.occupied.get(&self.here) {
-                Some(&"Agent working") => {
+                Some(&AGENT_WORKING) => {
                     "An agent is working here. What it commits from now on goes to the new branch."
                         .to_owned()
                 }

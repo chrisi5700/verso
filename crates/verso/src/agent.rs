@@ -46,6 +46,9 @@ const OVERDRAW: f32 = 600.;
 /// window is. Everything else takes the room there is.
 const LONGEST_LINE: f32 = 1100.;
 const LINE: f32 = 22.;
+/// Begins anew, as in the terminal. Agents do not know it when they are run by
+/// another program.
+pub(crate) const CLEAR: &str = "/clear";
 /// The icon of a step and the space after it. What belongs to the step lines
 /// up with its name.
 const STEP_ICON: f32 = 14.;
@@ -506,6 +509,10 @@ impl AgentPane {
         if text.is_empty() {
             return;
         }
+        if text == CLEAR {
+            self.clear(window, cx);
+            return;
+        }
         self.set_message(String::new(), window, cx);
         if let Some(text) = self.talk.submit(text) {
             self.deliver(&text, cx);
@@ -862,6 +869,39 @@ impl AgentPane {
         self.prepare(cx);
         self.save_soon(cx);
         cx.notify();
+    }
+
+    /// Begins anew in the same tab. What was said is among the earlier chats.
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_working() && self.talk.queue().is_empty() {
+            self.begin_anew(window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Begin anew in this tab?",
+            Some("The agent stops, and queued messages are dropped."),
+            &["Begin anew", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                // Fails only if the chat has closed.
+                let _ = this.update_in(cx, |this, window, cx| this.begin_anew(window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn begin_anew(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_message(String::new(), window, cx);
+        self.talk.draft.clear();
+        let mut talk = self.talk.with_same_choices();
+        // Other agents still reach it.
+        talk.address.clone_from(&self.talk.address);
+        self.explaining.clear();
+        self.set_news(None);
+        self.show(talk, window, cx);
     }
 
     fn edit_queued(&mut self, queued: &Queued, window: &mut Window, cx: &mut Context<Self>) {
@@ -1731,6 +1771,37 @@ mod tests {
             document.after.buffer.text().to_string()
         });
         assert_eq!(document, "a\nb\n");
+    }
+
+    #[gpui::test]
+    fn clearing_begins_anew_in_the_same_tab(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
+        let agent = view.read_with(cx, |view, _| view.agent().clone());
+        let write = |text: &str, cx: &mut gpui::VisualTestContext| {
+            agent.update_in(cx, |agent, window, cx| {
+                agent.talk.draft = text.into();
+                agent.send(window, cx);
+            });
+            settle(cx);
+        };
+        let items = |cx: &mut gpui::VisualTestContext| {
+            agent.read_with(cx, |agent, _| agent.talk.items().len())
+        };
+        let address = agent.read_with(cx, |agent, _| agent.talk.address.clone());
+        write("Hello", cx);
+        write(CLEAR, cx);
+        assert!(cx.has_pending_prompt() && items(cx) > 0);
+        cx.simulate_prompt_answer("Cancel");
+        settle(cx);
+        assert!(items(cx) > 0);
+        agent.update(cx, |agent, cx| agent.apply(ended(None), cx));
+        write(CLEAR, cx);
+        assert_eq!(items(cx), 0);
+        agent.read_with(cx, |agent, _| {
+            assert!(agent.is_empty() && agent.talk.draft.is_empty());
+            assert_eq!(agent.talk.address, address);
+        });
     }
 
     #[gpui::test]
