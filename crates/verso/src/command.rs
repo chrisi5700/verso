@@ -88,6 +88,9 @@ macro_rules! commands {
 commands! {
     File {
         OpenFolder "Open folder" "mod-o",
+        NewFile "New file",
+        NewFolder "New folder",
+        RenameFile "Rename this file",
         Save "Save" "mod-s",
         SaveAll "Save all" "mod-alt-s",
         OpenSettings "Settings" "mod-,",
@@ -271,7 +274,9 @@ impl Command {
     pub fn starts_section(self) -> bool {
         matches!(
             self,
-            Self::OpenSettings
+            Self::NewFile
+                | Self::Save
+                | Self::OpenSettings
                 | Self::CloseTab
                 | Self::Cut
                 | Self::Find

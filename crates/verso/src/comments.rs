@@ -3,6 +3,7 @@
 
 use crate::code::text_left;
 use crate::command::Command;
+use crate::disk::follow;
 use crate::project::{ChangedFile, CommitChanges, Whole, short};
 use crate::reviewed::Fingerprint;
 use crate::theme::{self, rgb, ui};
@@ -218,13 +219,27 @@ impl Comments {
         std::fs::rename(temporary, path)
     }
 
+    /// Keeps those on files that were renamed or moved.
+    pub fn follow(&mut self, from: &str, to: &str) -> bool {
+        let mut any = false;
+        for comment in &mut self.all {
+            // What is in a commit keeps its name.
+            let path = follow(&comment.path, from, to);
+            if let Some(path) = path.filter(|_| comment.commit.is_none()) {
+                comment.path = path;
+                any = true;
+            }
+        }
+        any
+    }
+
     pub fn has_drafts(&self) -> bool {
         self.all.iter().any(|comment| !comment.sent)
     }
 }
 
 impl VersoWindow {
-    fn keep_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn keep_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(error) = self.comments.write() {
             let error = error.to_string();
             warn("The comments could not be saved", &error, window, cx);

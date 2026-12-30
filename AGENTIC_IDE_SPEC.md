@@ -180,6 +180,9 @@ As a developer, I want to open and read any file, whether or not it changed, so 
 - Open a repository with no changes on the file tree, not on an empty change list.
 - The File menu lists the folders that were opened last, across restarts. One that is gone says so and leaves the list.
 - Open a folder without a Git repository too. Files, search, editing, running, debugging and agents work as usual. Where changes, branches and commits would be, say that there is no repository and offer to create one. Notice one that was created elsewhere, and keep open files and chats. The first commit can be made like any other. If Git is not installed or refuses the folder, give the reason instead.
+- Make, rename, move and delete files and folders with a right click in the tree, move them by dragging, and duplicate files. New names are typed in the tree itself. Where one row stands for several folders, this is about the last one, and the menu names it. Folders without files are shown too.
+- Never replace something that exists. Delete to the trash of the system. Moving by dragging always asks. Deleting asks if edits would be lost, and all of these ask while an agent works there. Open files with their edits, breakpoints and comments follow a new name. Repositories inside the project are left to Git.
+- For a folder, search only in it, open a terminal there, mention it to the agent or mark its changes as reviewed.
 - Keep long lines and generated files responsive. Opening a file must not block the window, and a file that takes noticeable time says so. Files that cannot be shown state the reason.
 
 **Acceptance.** In a clean repository, reach any file from the tree and by name, follow a call to its definition in another file and return to the same line. In a repository with 10,000 files, expanding a folder and scrolling stay smooth. A 500-line generated HTML file with thousands of characters on each line opens without a visible wait.

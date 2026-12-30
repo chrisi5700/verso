@@ -40,16 +40,28 @@ pub enum TreeRow {
         /// The file's place in the list of changes, if it has changed.
         change: Option<usize>,
     },
+    /// Where the reader types the name of something new.
+    Name { depth: usize },
 }
 
 impl Folder {
     /// Arranges files, each with its place in the list of changes.
     pub fn new(files: impl IntoIterator<Item = (RepoPath, Option<usize>)>) -> Self {
+        Self::with_empty(files, Vec::new())
+    }
+
+    /// The same with folders that hold no files, each ending in a slash.
+    pub fn with_empty(
+        files: impl IntoIterator<Item = (RepoPath, Option<usize>)>,
+        empty: Vec<String>,
+    ) -> Self {
         let named = files.into_iter().map(|(path, change)| {
             let name = path.to_string();
             (name, path, change)
         });
-        let mut files: Vec<_> = named.collect();
+        let empty = empty.into_iter();
+        let empty = empty.map(|path| (path.clone(), RepoPath::new(path), None));
+        let mut files: Vec<_> = named.chain(empty).collect();
         files.sort_unstable();
         Self::from_sorted("", &files)
     }
@@ -62,6 +74,11 @@ impl Folder {
         };
         while let Some((full, repo_path, change)) = files.first() {
             let rest = &full[path.len()..];
+            if rest.is_empty() {
+                // This folder itself, as there is nothing in it.
+                files = &files[1..];
+                continue;
+            }
             let Some(slash) = rest.find('/') else {
                 folder.changed += usize::from(change.is_some());
                 folder.files.push(File {
@@ -100,6 +117,16 @@ impl Folder {
         match self.folders.iter().find(inside) {
             Some(folder) => folder.contains_named(path, name),
             None => self.files.iter().any(|file| file.path == *path),
+        }
+    }
+
+    /// Visits the path of every folder without anything in it.
+    pub fn for_each_empty<'a>(&'a self, visit: &mut impl FnMut(&'a str)) {
+        for folder in &self.folders {
+            if folder.folders.is_empty() && folder.files.is_empty() {
+                visit(&folder.path);
+            }
+            folder.for_each_empty(visit);
         }
     }
 
@@ -156,6 +183,7 @@ mod tests {
                 ..
             } => format!("{}{name}/ {changed}", "  ".repeat(depth)),
             TreeRow::File { depth, name, .. } => format!("{}{name}", "  ".repeat(depth)),
+            TreeRow::Name { .. } => unreachable!(),
         });
         rows.collect()
     }
@@ -194,6 +222,20 @@ mod tests {
             draw(&tree(), |path| path == "a/b/"),
             ["a-b/ 1", "a/b/ 2", "  c/ 2", "  d/ 0", "main", "Zed"]
         );
+    }
+
+    #[test]
+    fn empty_folders_have_their_place() {
+        let files = [(RepoPath::new("a/one"), None)];
+        let empty = ["a/new/", "b/c/", "b/d/"].map(String::from);
+        let tree = Folder::with_empty(files, empty.to_vec());
+        assert_eq!(
+            draw(&tree, |_| true),
+            ["a/ 0", "  new/ 0", "  one", "b/ 0", "  c/ 0", "  d/ 0"]
+        );
+        let mut found = Vec::new();
+        tree.for_each_empty(&mut |path| found.push(path));
+        assert_eq!(found, ["a/new/", "b/c/", "b/d/"]);
     }
 
     #[test]

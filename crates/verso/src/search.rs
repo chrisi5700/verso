@@ -5,9 +5,10 @@ use crate::command::Command;
 use crate::language::{Languages, Question};
 use crate::project::ChangedFile;
 use crate::theme::{self, rgb, ui};
+use crate::tree::Folder;
 use crate::window::{
-    Files, Layout, Place, Tab, VersoWindow, WindowEvent, count, ellipsis, file_icon, list_row,
-    muted, segment, segments,
+    Files, Layout, Place, Tab, VersoWindow, WindowEvent, close_button, count, ellipsis, file_icon,
+    list_row, muted, segment, segments,
 };
 use futures::channel::oneshot;
 use gpui::{
@@ -69,6 +70,8 @@ enum ResultRow {
 pub(crate) struct Search {
     query: Entity<InputState>,
     match_case: bool,
+    /// Where to look, ending in a slash. Empty means everywhere.
+    folder: String,
     /// What the results are, if they are not about the text above.
     title: Option<SharedString>,
     rows: Rc<Vec<ResultRow>>,
@@ -91,6 +94,17 @@ pub(crate) fn on_thread<T: Send + 'static>(
         let _ = sender.send(work());
     });
     receiver
+}
+
+/// The files in a folder that ends in a slash, or all if it is empty.
+fn files_in(files: &Folder, folder: &str) -> Vec<RepoPath> {
+    let mut paths = Vec::new();
+    files.for_each(&mut |path, _| {
+        if path.as_bytes().starts_with(folder.as_bytes()) {
+            paths.push(path.clone());
+        }
+    });
+    paths
 }
 
 /// Finds a pattern in files below `root`, in the order of `paths`.
@@ -195,6 +209,7 @@ impl VersoWindow {
             Search {
                 query,
                 match_case: false,
+                folder: String::new(),
                 title: None,
                 rows: Rc::default(),
                 hits: 0,
@@ -205,6 +220,17 @@ impl VersoWindow {
                 _events: events,
             }
         })
+    }
+
+    /// Searches in one folder until the reader chooses otherwise.
+    pub(crate) fn search_in(
+        &mut self,
+        folder: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_panel(window, cx).folder = folder;
+        self.open_search(window, cx);
     }
 
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -246,11 +272,11 @@ impl VersoWindow {
         };
         search.cancel = Cancel::new();
         let cancel = search.cancel.clone();
+        let folder = search.folder.clone();
         search.task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PAUSE).await;
             let hits = on_thread(move || {
-                let mut paths = Vec::new();
-                files.for_each(&mut |path, _| paths.push(path.clone()));
+                let paths = files_in(&files, &folder);
                 self::search(&root, &paths, &pattern, &cancel)
             });
             let hits = hits.await.unwrap_or_default();
@@ -653,6 +679,7 @@ impl VersoWindow {
                     .child(div().flex_1().min_w_0().child(Input::new(&search.query)))
                     .child(segments().child(case)),
             )
+            .children((!search.folder.is_empty()).then(|| self.search_folder(search, cx)))
             .children(
                 search
                     .title
@@ -667,6 +694,28 @@ impl VersoWindow {
             }))
             .child(list.flex_1().min_h_0());
         Some(results.into_any_element())
+    }
+
+    /// Says that the search is limited to a folder, and ends that.
+    fn search_folder(&self, search: &Search, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let everywhere = close_button(true, false)
+            .debug_selector(|| "search-everywhere".into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(search) = &mut this.search {
+                    search.folder.clear();
+                }
+                this.search_files(cx);
+            }));
+        div()
+            .flex_none()
+            .px_3()
+            .pb_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(muted("Only in"))
+            .child(ellipsis(search.folder.clone()))
+            .child(everywhere)
     }
 
     fn result_row(&self, rows: &[ResultRow], index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -725,7 +774,7 @@ impl VersoWindow {
         cx: &mut Context<Self>,
     ) {
         match command {
-            Command::SearchFiles => self.open_search(window, cx),
+            Command::SearchFiles => self.search_in(String::new(), window, cx),
             Command::GoToDefinition => self.ask_language(Question::Definition, window, cx),
             Command::FindReferences => self.ask_language(Question::References, window, cx),
             Command::FindCallers => self.ask_language(Question::Callers, window, cx),
@@ -814,6 +863,15 @@ mod tests {
     use super::*;
     use crate::code::tests::{open, settle};
     use gpui::TestAppContext;
+
+    #[test]
+    fn a_search_can_be_limited_to_a_folder() {
+        let paths = ["src/a", "src/deep/b", "srcs/c", "d"].map(|path| (RepoPath::new(path), None));
+        let files = Folder::new(paths);
+        let found = files_in(&files, "src/");
+        assert_eq!(found, ["src/deep/b", "src/a"].map(RepoPath::new));
+        assert_eq!(files_in(&files, "").len(), 4);
+    }
 
     #[test]
     fn matches_are_shown_with_what_is_around_them() {

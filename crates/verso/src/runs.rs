@@ -629,8 +629,17 @@ impl VersoWindow {
     }
 
     pub(crate) fn new_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_shell_in(&self.root(), window, cx);
+    }
+
+    pub(crate) fn new_shell_in(
+        &mut self,
+        folder: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let shell = settings::get(cx).shell.clone();
-        let task = Task::shell(&shell.command, &shell.arguments, &self.root());
+        let task = Task::shell(&shell.command, &shell.arguments, folder);
         self.open_terminal(task, true, Way::Run, None, window, cx);
         self.focus_terminal(window, cx);
     }

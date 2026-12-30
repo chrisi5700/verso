@@ -3,8 +3,8 @@
 
 use crate::theme::{self, rgb, ui};
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, PromptButton, PromptResponse,
-    Render, SharedString, Window, div, prelude::*, px,
+    App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, PromptButton,
+    PromptResponse, Render, SharedString, Window, div, prelude::*, px,
 };
 
 /// Lets the app ask its questions in the colours of the theme. Tests go
@@ -36,6 +36,20 @@ impl Focusable for Prompt {
     }
 }
 
+impl Prompt {
+    /// Enter gives the first answer, and Escape the last, which changes nothing.
+    fn press(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let answer = match event.keystroke.key.as_str() {
+            // It may be held since before the question.
+            "enter" if !event.is_held => 0,
+            "escape" => self.answers.len().saturating_sub(1),
+            _ => return,
+        };
+        cx.stop_propagation();
+        cx.emit(PromptResponse(answer));
+    }
+}
+
 impl Render for Prompt {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let answers = self.answers.iter().enumerate().map(|(index, answer)| {
@@ -63,6 +77,7 @@ impl Render for Prompt {
         });
         let question = div()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::press))
             .w(ui(400.))
             .max_w_full()
             .p_4()
@@ -120,7 +135,7 @@ mod tests {
     use gpui::{Modifiers, PromptLevel, TestAppContext};
 
     #[gpui::test]
-    fn a_click_answers(cx: &mut TestAppContext) {
+    fn clicks_and_keys_answer(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let (_, cx) = open(directory.path(), ["a\n", "b\n"], cx);
         let mut answer = cx.update(|window, cx| {
@@ -134,5 +149,15 @@ mod tests {
         cx.simulate_click(cancel.center(), Modifiers::default());
         assert_eq!(answer.try_recv(), Ok(Some(1)));
         assert!(!cx.update(|window, _| window.has_active_prompt()));
+
+        for (key, expected) in [("enter", 0), ("escape", 2)] {
+            let mut answer = cx.update(|window, cx| {
+                let answers = ["Save", "Don't save", "Cancel"];
+                window.prompt(PromptLevel::Warning, "Save?", None, &answers, cx)
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(key);
+            assert_eq!(answer.try_recv(), Ok(Some(expected)));
+        }
     }
 }

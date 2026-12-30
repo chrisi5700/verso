@@ -97,8 +97,11 @@ impl VersoWindow {
         Some((done, all))
     }
 
-    pub(crate) fn mark_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let marks = self.changes().iter().flat_map(|file| self.marks_of(file));
+    /// Marks all changes in a folder, or everywhere if it is empty.
+    pub(crate) fn mark_all(&mut self, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let changes = self.changes().iter();
+        let inside = changes.filter(|file| file.path.as_bytes().starts_with(folder.as_bytes()));
+        let marks = inside.flat_map(|file| self.marks_of(file));
         let marks: Vec<_> = marks.collect();
         if let Err(error) = self.reviewed.set(marks, true) {
             let error = error.to_string();

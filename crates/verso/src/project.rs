@@ -1,10 +1,12 @@
 //! What changed in the repository. Everything here may block on Git, so it
 //! runs on background threads.
 
+use crate::disk::empty_folders;
 use crate::reviewed::Fingerprint;
 use crate::tree::Folder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 use verso_core::{LineRange, RepoPath};
@@ -211,7 +213,7 @@ impl Snapshot {
                 .iter()
                 .map(|path| ChangedFile::untracked(repository, path)),
         );
-        let (changed_tree, full_tree) = trees(&files, repository.files()?);
+        let (changed_tree, full_tree) = trees(repository.root(), &files, repository.files()?);
         Ok(Self {
             head,
             branch: status.branch,
@@ -231,7 +233,7 @@ impl Snapshot {
 
     fn without_git(folder: &Repository, why: NoGit) -> Self {
         let (all, more_files) = folder.files_on_disk(Self::MOST_FILES);
-        let (changed_tree, full_tree) = trees(&[], all);
+        let (changed_tree, full_tree) = trees(folder.root(), &[], all);
         Self {
             head: Oid::empty_tree(),
             branch: None,
@@ -353,7 +355,7 @@ fn changed_tree(files: &[ChangedFile]) -> Folder {
     Folder::new(files.map(|(index, file)| (file.path.clone(), Some(index))))
 }
 
-fn trees(files: &[ChangedFile], all: Vec<RepoPath>) -> (Folder, Folder) {
+fn trees(root: &Path, files: &[ChangedFile], all: Vec<RepoPath>) -> (Folder, Folder) {
     let known: HashSet<_> = files.iter().map(|file| &file.path).collect();
     // Deleted files may still be in the index, but there is nothing to open.
     let present = files.iter().enumerate();
@@ -361,7 +363,28 @@ fn trees(files: &[ChangedFile], all: Vec<RepoPath>) -> (Folder, Folder) {
     let present = present.map(|(index, file)| (file.path.clone(), Some(index)));
     let unchanged = all.iter().filter(|path| !known.contains(path));
     let full = present.chain(unchanged.map(|path| (path.clone(), None)));
-    (changed_tree(files), Folder::new(full))
+    let full: Vec<_> = full.collect();
+    // Git knows nothing of folders without files, but the reader may just have
+    // made one.
+    let names: Vec<_> = full.iter().map(|(path, _)| path.to_string()).collect();
+    let mut folders = HashSet::from([""]);
+    for name in &names {
+        // The folders around one that is known are known too.
+        let slashes = name.rmatch_indices('/');
+        for (slash, _) in slashes {
+            if !folders.insert(&name[..=slash]) {
+                break;
+            }
+        }
+    }
+    let mut empty = empty_folders(root, folders.iter().copied(), |path| folders.contains(path));
+    // Submodules are listed like files, and empty until they are fetched.
+    empty.retain(|folder| {
+        names
+            .iter()
+            .all(|name| folder.strip_suffix('/') != Some(name))
+    });
+    (changed_tree(files), Folder::with_empty(full, empty))
 }
 
 /// Only what is not yet committed, unless the main branch was asked for.
@@ -424,7 +447,7 @@ impl ChangedFile {
         })
     }
 
-    fn unchanged(path: RepoPath) -> Self {
+    pub(crate) fn unchanged(path: RepoPath) -> Self {
         Self {
             kind: ChangeKind::Modified,
             before: None,
@@ -495,6 +518,12 @@ impl ChangedFile {
             }];
         }
         self.blocks.clone()
+    }
+
+    /// Whether it can be renamed and the like: not if it was deleted or is one
+    /// of a commit or elsewhere.
+    pub fn is_on_disk(&self) -> bool {
+        self.after.is_some() && self.commit.is_none() && !self.outside
     }
 
     /// Whether both are the same file, on disk or in the same commit.

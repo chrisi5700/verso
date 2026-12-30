@@ -132,7 +132,7 @@ impl VersoWindow {
     }
 
     /// Reads a file, for the first time or because it changed.
-    fn load(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn load(&mut self, index: usize, cx: &mut Context<Self>) {
         let tab = &mut self.tabs[index];
         let (id, file) = (tab.id, tab.file.clone());
         let repository = self.repository.clone();
@@ -364,13 +364,18 @@ impl VersoWindow {
         });
     }
 
-    /// Closes what belongs to a commit. None of it can have edits.
-    pub(crate) fn close_commit_tabs(&mut self) {
-        let old = self.tabs.iter().filter(|tab| tab.file.commit.is_some());
-        let old: Vec<_> = old.map(|tab| tab.id).collect();
-        for id in old {
+    /// Closes files without asking about edits.
+    pub(crate) fn drop_tabs(&mut self, which: impl Fn(&ChangedFile) -> bool) {
+        let dropped = self.tabs.iter().filter(|tab| which(&tab.file));
+        let dropped: Vec<_> = dropped.map(|tab| tab.id).collect();
+        for id in dropped {
             self.remove_tab(id);
         }
+    }
+
+    /// Closes what belongs to a commit. None of it can have edits.
+    pub(crate) fn close_commit_tabs(&mut self) {
+        self.drop_tabs(|file| file.commit.is_some());
     }
 
     pub(crate) fn current_id(&self) -> Option<usize> {

@@ -177,6 +177,23 @@ impl Breakpoints {
         std::fs::rename(temporary, path)
     }
 
+    /// Keeps those in a file or folder that was renamed or moved.
+    pub fn follow_move(&mut self, from: &Path, to: &Path) -> bool {
+        let mut any = false;
+        for breakpoint in &mut lock(&self.marks).breakpoints {
+            if let At::Line { path, .. } = &mut breakpoint.at
+                && let Ok(rest) = path.strip_prefix(from)
+            {
+                *path = match rest.as_os_str().is_empty() {
+                    true => to.to_owned(),
+                    false => to.join(rest),
+                };
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Finds the lines of a file again after it changed. Returns whether any
     /// breakpoint moved.
     fn follow(&mut self, path: &Path, text: &str, edits: &[Edited]) -> bool {

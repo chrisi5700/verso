@@ -170,7 +170,7 @@ pub(crate) struct MapView {
 /// A branch on its way to a worktree.
 struct Dragged(String);
 
-struct DraggedLabel(String);
+pub(crate) struct DraggedLabel(pub String);
 
 impl Render for DraggedLabel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

@@ -10,6 +10,7 @@ use crate::command::{ChooseDebugger, ChooseMode, Command, Group, OpenRecent, Run
 use crate::comments::{Comments, selected_lines};
 use crate::commit::Shown;
 use crate::debug::Hover;
+use crate::files::{FileActions, What};
 use crate::find::Find;
 use crate::frame::{Edge, Frame, ICON_BAR, KeptFrame, Sizes};
 use crate::language::Languages;
@@ -216,10 +217,11 @@ pub struct VersoWindow {
     servers: String,
     debuggers: String,
     /// Folders the reader closed among the changes, where they start open.
-    closed: HashSet<SharedString>,
+    pub(crate) closed: HashSet<SharedString>,
     /// Folders the reader opened among all files, where they start closed.
-    opened: HashSet<SharedString>,
-    tree: Rc<Vec<TreeRow>>,
+    pub(crate) opened: HashSet<SharedString>,
+    pub(crate) tree: Rc<Vec<TreeRow>>,
+    pub(crate) file_actions: FileActions,
     pub(crate) tab: Tab,
     pub(crate) layout: Layout,
     focus: FocusHandle,
@@ -232,7 +234,7 @@ pub struct VersoWindow {
     /// What an agent in another worktree wants, and where it is.
     pub(crate) elsewhere: Option<Elsewhere>,
     /// A file to open as soon as the repository has been read.
-    wanted: Option<RepoPath>,
+    pub(crate) wanted: Option<RepoPath>,
 }
 
 impl VersoWindow {
@@ -304,6 +306,7 @@ impl VersoWindow {
             closed: HashSet::new(),
             opened: HashSet::new(),
             tree: Rc::default(),
+            file_actions: FileActions::default(),
             tab: Tab::Code,
             layout: frame.layout,
             focus,
@@ -491,8 +494,12 @@ impl VersoWindow {
                     let follow = async move {
                         if let Ok(Some(files)) = files {
                             let mut paths = Vec::new();
-                            files.for_each(&mut |path, _| paths.push(path));
-                            watch.follow(paths.into_iter());
+                            files.for_each(&mut |path, _| paths.push(path.clone()));
+                            // As if there were a file in them.
+                            files.for_each_empty(&mut |path| {
+                                paths.push(RepoPath::new(format!("{path}_")));
+                            });
+                            watch.follow(paths.iter());
                         }
                         watch
                     };
@@ -534,6 +541,10 @@ impl VersoWindow {
     }
 
     fn show(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        if self.file_actions.running > 0 {
+            // It may be from before or after. There is another look at the end.
+            return;
+        }
         if self.problem.is_none() && self.snapshot.as_ref() == Some(&snapshot) {
             return;
         }
@@ -596,8 +607,7 @@ impl VersoWindow {
         if !toggled.remove(&path) {
             toggled.insert(path);
         }
-        self.arrange();
-        cx.notify();
+        self.stop_naming(cx);
     }
 
     /// Works out which lines of the tree are visible.
@@ -615,7 +625,8 @@ impl VersoWindow {
             }
             Files::List | Files::Purpose | Files::Search | Files::Breakpoints => None,
         };
-        let rows = rows.unwrap_or_default();
+        let mut rows = rows.unwrap_or_default();
+        self.add_name_row(&mut rows);
         self.tree = Rc::new(rows);
     }
 
@@ -686,6 +697,8 @@ impl VersoWindow {
                 self.code().can_compare()
             }
             Command::CopyPath | Command::CopyFullPath => self.file().is_some(),
+            Command::NewFile | Command::NewFolder => self.snapshot.is_some(),
+            Command::RenameFile => self.file().is_some_and(|file| file.is_on_disk()),
             Command::Save => self.code().is_unsaved(),
             Command::SaveAll => !self.unsaved().is_empty(),
             Command::Undo | Command::Redo => {
@@ -943,6 +956,9 @@ impl VersoWindow {
             Command::CloseTab if self.tab == Tab::Statistics => self.close_statistics(cx),
             Command::CloseTab if self.tab == Tab::Remote => self.close_remote(cx),
             Command::CloseTab => self.close_settings(cx),
+            Command::NewFile => self.name_beside(What::File, window, cx),
+            Command::NewFolder => self.name_beside(What::Folder, window, cx),
+            Command::RenameFile => self.rename_current(window, cx),
             Command::CopyPath => self.copy_path(false, cx),
             Command::CopyFullPath => self.copy_path(true, cx),
             Command::SearchCommands => self.open_palette(Kind::Commands, window, cx),
@@ -1062,7 +1078,7 @@ impl VersoWindow {
                     self.review(Base::From(commit), cx);
                 }
             }
-            Command::MarkAll => self.mark_all(window, cx),
+            Command::MarkAll => self.mark_all("", window, cx),
             Command::ShowCommit => self.open_palette(Kind::Commits, window, cx),
             Command::EarlierCommit => self.step(true, window, cx),
             Command::LaterCommit => self.step(false, window, cx),
@@ -1547,6 +1563,9 @@ impl VersoWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let file = &self.files()[index];
+        if let Some(field) = self.name_field(&file.path.to_string(), 0, cx) {
+            return field;
+        }
         let open = self.file().is_some_and(|f| f.is_same(file));
         let (name, directory) = file.name_and_directory();
         let ambiguous = names[&name] > 1 && !directory.is_empty();
@@ -1580,109 +1599,6 @@ impl VersoWindow {
                 this.open(target.clone(), cx);
             }));
         self.file_menu(row, file.path.clone(), Some(file), cx)
-    }
-
-    /// Adds what can be done with a file to a right click on it.
-    fn file_menu(
-        &self,
-        row: Stateful<gpui::Div>,
-        path: RepoPath,
-        change: Option<&ChangedFile>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        // For one of a commit, as that cannot be edited.
-        let old = change.filter(|file| file.commit.is_some()).cloned();
-        let here = self.snapshot.as_ref().and_then(|s| s.file(&path)).is_some();
-        let this = cx.weak_entity();
-        let full = full_path(self.repository.root(), &path);
-        row.context_menu(move |menu, _, _| {
-            let (this, target) = (this.clone(), path.clone());
-            let menu = match &old {
-                Some(old) => {
-                    let (this, old) = (this.clone(), old.clone());
-                    let open = PopupMenuItem::new("Open").on_click(move |_, _, cx| {
-                        // Fails only if the window has closed.
-                        let _ = this.update(cx, |this, cx| {
-                            this.remember_place();
-                            this.open(old.clone(), cx);
-                        });
-                    });
-                    menu.item(open)
-                }
-                None => menu,
-            };
-            let label = match old {
-                Some(_) => "Open the file on disk",
-                None => "Open",
-            };
-            let open = PopupMenuItem::new(label)
-                .disabled(!here)
-                .on_click(move |_, _, cx| {
-                    // Fails only if the window has closed.
-                    let _ = this.update(cx, |this, cx| {
-                        this.remember_place();
-                        this.open_path(&target, cx);
-                    });
-                });
-            let menu = menu.item(open).separator();
-            path_items(menu, path.to_string(), full.clone())
-        })
-        .into_any_element()
-    }
-
-    fn tree_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let indent = |depth: usize| ui(12. + 14. * depth as f32);
-        match &self.tree[index] {
-            TreeRow::Folder {
-                depth,
-                name,
-                path,
-                changed,
-                open,
-            } => {
-                let target = path.clone();
-                // An open folder shows its changes itself.
-                let hidden = (!open && *changed > 0).then(|| muted(changed.to_string()));
-                list_row(("tree", index), false)
-                    .pl(indent(*depth))
-                    .child(fold_icon(*open))
-                    .child(ellipsis(name.clone()))
-                    .children(hidden)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_folder(target.clone(), cx);
-                    }))
-                    .into_any_element()
-            }
-            TreeRow::File {
-                depth,
-                name,
-                path,
-                change,
-            } => {
-                let change = change.and_then(|index| self.files().get(index));
-                let commit = change.and_then(|file| file.commit.as_ref());
-                let same =
-                    |file: &ChangedFile| file.path == *path && file.commit.as_ref() == commit;
-                let open = self.file().is_some_and(same);
-                let (target, changed) = (path.clone(), change.cloned());
-                let done = change.is_some_and(|file| self.is_done(file));
-                let row = list_row(("tree", index), open)
-                    .debug_selector(|| "changed-file".into())
-                    .pl(indent(*depth) + ui(20.))
-                    .child(file_icon(name))
-                    .child(ellipsis(name.clone()))
-                    .children(done.then(check_mark))
-                    .children(change.map(line_count))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.remember_place();
-                        match changed.clone() {
-                            Some(file) => this.open(file, cx),
-                            None => this.open_path(&target, cx),
-                        }
-                    }));
-                self.file_menu(row, path.clone(), change, cx)
-            }
-        }
     }
 
     fn panel_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1770,7 +1686,7 @@ impl VersoWindow {
             .children(purposes)
             .children(list_of_breakpoints)
             .children(files.then(|| {
-                uniform_list(
+                let list = uniform_list(
                     // Each view keeps its own place.
                     ("files", self.panel as usize),
                     rows,
@@ -1783,9 +1699,10 @@ impl VersoWindow {
                             .collect()
                     }),
                 )
-                .flex_1()
-                .min_h_0()
-                .py_1()
+                .track_scroll(self.file_actions.scroll(self.panel))
+                .size_full()
+                .py_1();
+                self.file_area(list, cx)
             }))
             .children(
                 (!search && !breakpoints)
@@ -2247,7 +2164,7 @@ pub(crate) fn title(repository: &Repository) -> String {
 }
 
 /// Menu items that are about where a file is.
-fn path_items(menu: PopupMenu, path: String, full: Option<PathBuf>) -> PopupMenu {
+pub(crate) fn path_items(menu: PopupMenu, path: String, full: Option<PathBuf>) -> PopupMenu {
     let copy = |label, text: String| {
         PopupMenuItem::new(label).on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
