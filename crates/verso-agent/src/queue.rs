@@ -1,16 +1,19 @@
 //! Lets heavy commands of all agents run one after the other. A build uses the
 //! whole computer anyway, so two at once are not faster but need more memory.
 
-use crate::workload::{Load, workload};
+use crate::workload::{Load, workload_in};
 use std::collections::VecDeque;
 use std::fs::{File, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// How often to look whether another Verso is done.
 const LOOK: Duration = Duration::from_millis(300);
+
+/// How long to wait before asking again about a command that nobody could judge.
+const ASK_AGAIN: Duration = Duration::from_secs(60);
 
 /// Stands for the reader instead of an agent, whose numbers start at one.
 pub const READER: u64 = 0;
@@ -59,6 +62,12 @@ struct State {
     lock: Option<File>,
     /// Another Verso runs something, and somebody looks when that is over.
     looking: bool,
+    /// Locked meanwhile, for the other one to see.
+    waiting: Option<File>,
+    /// Somebody looks whether another Verso waits for this one.
+    listening: bool,
+    /// Whether one did when somebody last looked.
+    awaited: bool,
 }
 
 struct Job {
@@ -73,6 +82,22 @@ struct Job {
 }
 
 impl State {
+    /// The file that is locked by those who wait for another Verso.
+    fn waiting_file(&self) -> Option<File> {
+        open(&self.file.as_ref()?.with_extension("waiting"))
+    }
+
+    fn is_awaited(&self) -> bool {
+        let file = self.waiting_file();
+        file.is_some_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    }
+
+    /// Whether it matters if another Verso waits, as nobody was asked about
+    /// something that runs.
+    fn should_listen(&self) -> bool {
+        self.lock.is_some() && self.jobs.iter().any(|job| job.unsure && !job.asked)
+    }
+
     /// An agent does not wait for what it runs in the background. That can be
     /// a server, which only ends once the agent is done with it.
     fn beside_own(&mut self) -> Vec<Go> {
@@ -95,6 +120,13 @@ impl State {
             .sort_by_key(|job| !job.entry.runs);
         go
     }
+}
+
+fn open(path: &Path) -> Option<File> {
+    // Windows does not lock files that are only open for appending.
+    let mut options = File::options();
+    options.create(true).write(true).truncate(false);
+    options.open(path).ok()
 }
 
 impl Job {
@@ -140,7 +172,7 @@ impl Queue {
     /// Calls `go` when the command may run, which can be at once. One that has
     /// waited before goes `first`.
     pub(crate) fn enter(&self, step: Step, first: bool, go: impl FnOnce() + Send + 'static) {
-        let found = workload(&step.command);
+        let found = workload_in(&step.command, Some(&step.root));
         if found.load == Load::Light || self.state().off {
             go();
             return;
@@ -260,7 +292,7 @@ impl Queue {
             go.extend(self.next(&mut state));
             go.extend(state.beside_own());
             // Alone it runs in any case, so nobody needs to be asked.
-            let several = state.jobs.len() > 1 || state.looking;
+            let several = state.jobs.len() > 1 || state.looking || state.awaited;
             let unsure = state.jobs.iter_mut();
             let unsure = unsure.filter(|job| several && job.unsure && !job.asked);
             let ask: Vec<_> = unsure
@@ -270,6 +302,7 @@ impl Queue {
                 })
                 .collect();
             let ask = state.judge.clone().map(|judge| (judge, ask));
+            self.listen(&mut state);
             (go, ask, state.changed.clone())
         };
         for go in go {
@@ -281,8 +314,14 @@ impl Queue {
         {
             let queue = self.clone();
             thread::spawn(move || {
-                if judge(&step) == Some(false) {
-                    queue.release(&step);
+                match judge(&step) {
+                    Some(false) => queue.release(&step),
+                    Some(true) => {}
+                    // The network may have been down.
+                    None => {
+                        thread::sleep(ASK_AGAIN);
+                        queue.forget_asking(&step);
+                    }
                 }
             });
         }
@@ -301,33 +340,67 @@ impl Queue {
         });
     }
 
+    fn forget_asking(&self, step: &Step) {
+        self.change(|state| {
+            let mut jobs = state.jobs.iter_mut();
+            if let Some(job) = jobs.find(|job| job.is(step.session, &step.id)) {
+                job.asked = false;
+            }
+            Vec::new()
+        });
+    }
+
     fn next(&self, state: &mut State) -> Option<Go> {
         let Some(first) = state.jobs.front() else {
             state.lock = None;
+            state.waiting = None;
+            state.awaited = false;
             return None;
         };
         if first.entry.runs {
             return None;
         }
         if state.lock.is_none()
-            && let Some(path) = &state.file
-        {
             // Without such a file, only this Verso is looked after.
-            // Windows does not lock files that are only open for appending.
-            let mut options = File::options();
-            options.create(true).write(true).truncate(false);
-            if let Ok(file) = options.open(path) {
-                if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
-                    self.look_later(state);
-                    return None;
+            && let Some(file) = state.file.as_deref().and_then(open)
+        {
+            if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
+                if state.waiting.is_none() {
+                    // Fails while the other one looks. Then it is tried again.
+                    let waiting = state.waiting_file();
+                    state.waiting = waiting.filter(|file| file.try_lock_shared().is_ok());
                 }
-                state.lock = Some(file);
+                self.look_later(state);
+                return None;
             }
+            state.lock = Some(file);
         }
+        state.waiting = None;
         let first = state.jobs.front_mut()?;
         first.entry.runs = true;
         first.entry.since = Instant::now();
         first.go.take()
+    }
+
+    /// Notices when another Verso begins to wait for this one.
+    fn listen(&self, state: &mut State) {
+        if !state.should_listen() || std::mem::replace(&mut state.listening, true) {
+            return;
+        }
+        let queue = self.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(LOOK);
+                let mut state = queue.state();
+                let awaited = state.is_awaited();
+                if awaited || !state.should_listen() {
+                    state.listening = false;
+                    state.awaited = awaited;
+                    break;
+                }
+            }
+            queue.change(|_| Vec::new());
+        });
     }
 
     fn look_later(&self, state: &mut State) {
@@ -469,6 +542,28 @@ mod tests {
         queue.leave(1, "c", false);
         assert_eq!(next(), "d");
         assert_eq!(queue.entries().len(), 2);
+    }
+
+    #[test]
+    fn a_command_that_only_waits_does_not_hold_up_another_program() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("queue.lock");
+        let (asked, questions) = channel();
+        let judge: Judge = Arc::new(move |step: &Step| {
+            let _ = asked.send(step.id.clone());
+            Some(step.command != "./watcher")
+        });
+        let one = Queue::new(Some(file.clone()), judge, || {});
+        let two = Queue::new(Some(file), Arc::new(|_| None), || {});
+        let (sender, started) = channel();
+        enter(&one, step(1, "a", "./watcher"), false, &sender);
+        assert_eq!(started.recv().unwrap(), "a");
+        // Nobody is asked as long as it is in nobody's way.
+        assert!(questions.recv_timeout(LOOK * 3).is_err());
+        enter(&two, step(1, "b", "make"), false, &sender);
+        let next = started.recv_timeout(Duration::from_secs(5));
+        assert_eq!(next.unwrap(), "b");
+        assert!(one.entries().is_empty());
     }
 
     #[test]

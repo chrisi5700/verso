@@ -162,7 +162,8 @@ fn question(step: &Step) -> Questions {
     let option = |name: &str, about: &str| (name.to_owned(), about.to_owned());
     Questions {
         state: "Coding agents run shell commands on one computer. Those that keep all processor \
-                cores busy have to wait for each other, the others may run at once."
+                cores busy have to wait for each other, the others may run at once. A \
+                command that mostly waits must never hold up the others, however long it takes."
             .into(),
         questions: vec![format!(
             "What does this command need?\n\nDescription: {}\n\n{command}",
@@ -176,8 +177,9 @@ fn question(step: &Step) -> Questions {
             ),
             option(
                 "light",
-                "It reads, searches or edits files, or does something else that is over quickly \
-                 or uses about one core.",
+                "It reads, searches or edits files, is over quickly or uses about one core. Or it \
+                 mostly waits: it sleeps, watches or polls something and reports later, even \
+                 after hours, or another computer does the work.",
             ),
         ],
     }

@@ -1,8 +1,16 @@
 //! Whether a shell command keeps the whole computer busy, as far as its text
-//! tells. It is read as a whole, because a build often follows an edit.
+//! tells. It is read as a whole, because a build often follows an edit, and so
+//! are the shell scripts it starts.
+
+use std::collections::HashSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 /// How deep commands within commands are looked at.
 const DEEPEST: usize = 8;
+
+/// Longer scripts are not read.
+const LONGEST: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Load {
@@ -89,8 +97,11 @@ const LIGHT: &[&str] = &[
     "rg",
     "rm",
     "rmdir",
+    "rsync",
     "rustfmt",
     "rustup",
+    // What it runs keeps another computer busy.
+    "scp",
     "sed",
     "seq",
     "set",
@@ -101,6 +112,7 @@ const LIGHT: &[&str] = &[
     "sleep",
     "sort",
     "source",
+    "ssh",
     ".",
     "stat",
     "strings",
@@ -165,21 +177,65 @@ const HEAVY: &[&str] = &[
 /// These start what follows them.
 const WRAPPERS: &[&str] = &[
     "builtin", "command", "doas", "env", "exec", "ionice", "nice", "nohup", "setsid", "stdbuf",
-    "sudo", "time", "timeout", "xargs",
+    "sudo", "time", "timeout", "watch", "xargs",
 ];
 
 const SHELLS: &[&str] = &["bash", "dash", "fish", "powershell", "pwsh", "sh", "zsh"];
 
+/// Judges a command by its text alone.
 pub fn workload(command: &str) -> Workload {
+    workload_in(command, None)
+}
+
+/// Also reads the scripts that it starts, if it runs in the folder `root`.
+pub fn workload_in(command: &str, root: Option<&Path>) -> Workload {
     let mut found = Workload {
         load: Load::Light,
         part: String::new(),
     };
-    judge(command, 0, &mut found);
+    let mut scripts = Scripts {
+        root,
+        read: HashSet::new(),
+    };
+    judge(command, 0, &mut scripts, &mut found);
     found
 }
 
-fn judge(script: &str, depth: usize, found: &mut Workload) {
+struct Scripts<'a> {
+    root: Option<&'a Path>,
+    /// Each is only read once, as they may start each other.
+    read: HashSet<PathBuf>,
+}
+
+impl Scripts<'_> {
+    /// The text of a shell script. `shell` says that a shell was told to run
+    /// it, so it need not say so itself.
+    fn text(&mut self, path: &str, shell: bool) -> Option<String> {
+        let path = self.root?.join(path);
+        if self.read.contains(&path) {
+            return Some(String::new());
+        }
+        // Reading anything else might never end.
+        let about = path.metadata().ok()?;
+        if !about.is_file() || about.len() > LONGEST {
+            return None;
+        }
+        let mut text = String::new();
+        let file = std::fs::File::open(&path).ok()?;
+        file.take(LONGEST).read_to_string(&mut text).ok()?;
+        let first = text.lines().next().and_then(|line| line.strip_prefix("#!"));
+        let own = first.is_some_and(|line| {
+            let mut words = line.split_whitespace();
+            words.any(|word| SHELLS.contains(&name(word).as_str()))
+        });
+        (own || shell && first.is_none()).then(|| {
+            self.read.insert(path);
+            text
+        })
+    }
+}
+
+fn judge(script: &str, depth: usize, scripts: &mut Scripts, found: &mut Workload) {
     let mut reader = Reader {
         rest: script,
         commands: Vec::new(),
@@ -188,7 +244,7 @@ fn judge(script: &str, depth: usize, found: &mut Workload) {
     };
     reader.read();
     for command in &reader.commands {
-        let (load, nested) = one(command);
+        let (load, nested) = one(command, scripts);
         if load > found.load {
             found.load = load;
             found.part = command.words.join(" ");
@@ -197,14 +253,14 @@ fn judge(script: &str, depth: usize, found: &mut Workload) {
     }
     for script in &reader.inner {
         match depth < DEEPEST {
-            true => judge(script, depth + 1, found),
+            true => judge(script, depth + 1, scripts, found),
             false => found.load = found.load.max(Load::Unknown),
         }
     }
 }
 
 /// What one command needs, and a script that it runs.
-fn one(command: &Command) -> (Load, Option<String>) {
+fn one(command: &Command, scripts: &mut Scripts) -> (Load, Option<String>) {
     let mut words = command.words.as_slice();
     loop {
         let Some((first, rest)) = words.split_first() else {
@@ -246,7 +302,11 @@ fn one(command: &Command) -> (Load, Option<String>) {
         }
         return match (&command.input, action) {
             (Some(input), "") => (Load::Light, Some(input.clone())),
-            _ => (Load::Unknown, None),
+            (_, "") => (Load::Unknown, None),
+            (_, script) => match scripts.text(script, true) {
+                Some(text) => (Load::Light, Some(text)),
+                None => (Load::Unknown, None),
+            },
         };
     }
     if !arguments.is_empty()
@@ -288,6 +348,12 @@ fn one(command: &Command) -> (Load, Option<String>) {
         name if LIGHT.contains(&name) => Load::Light,
         _ => Load::Unknown,
     };
+    if load == Load::Unknown
+        && words[0].contains(['/', '\\'])
+        && let Some(text) = scripts.text(&words[0], false)
+    {
+        return (Load::Light, Some(text));
+    }
     (load, None)
 }
 
@@ -564,6 +630,43 @@ mod tests {
         ] {
             assert_eq!(workload(command).load, Load::Light, "{command}");
         }
+    }
+
+    #[test]
+    fn scripts_are_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for (name, text) in [
+            (
+                "wait.sh",
+                "#!/bin/bash\nwhile [ $(date +%s) -lt $1 ]; do\n  ssh host 'make'; sleep 60\ndone\n",
+            ),
+            ("build.sh", "#!/usr/bin/env bash\ncd a && cargo build\n"),
+            ("outer.sh", "./wait.sh 5\n./build.sh\n"),
+            ("again.sh", "#!/bin/sh\n./again.sh; ./again.sh; sleep 1\n"),
+            ("pass.sh", "#!/bin/sh\nexec nice \"$@\"\n"),
+            ("tool.py", "#!/usr/bin/env python3\nprint(1)\n"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let full = root.join("wait.sh").display().to_string();
+        for (command, load) in [
+            ("./wait.sh 2700", Load::Light),
+            (&format!("{full} 2700"), Load::Light),
+            ("bash wait.sh 5 && ls", Load::Light),
+            ("./build.sh", Load::Heavy),
+            ("sh outer.sh", Load::Heavy),
+            ("./again.sh", Load::Light),
+            // What it runs is only known to its caller.
+            ("./pass.sh ./x", Load::Unknown),
+            ("./tool.py", Load::Unknown),
+            ("bash tool.py", Load::Unknown),
+            ("./missing.sh", Load::Unknown),
+        ] {
+            assert_eq!(workload_in(command, Some(root)).load, load, "{command}");
+        }
+        assert_eq!(workload("./wait.sh").load, Load::Unknown);
+        assert_eq!(workload("watch -n 2 cargo check").load, Load::Heavy);
     }
 
     #[test]

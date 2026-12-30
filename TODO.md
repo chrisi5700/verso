@@ -163,6 +163,9 @@ A phone follows the chats over the user's Tailscale network
 - [x] Find builds anywhere in a script, and ask the deciding model about what
       the rules do not know.
 - [x] Say what an agent waits for, and let it run at once.
+- [x] Commands that only wait hold up nobody, also not another Verso.
+- [ ] Without a model that decides, an unknown command that waits still holds up
+      the others.
 - [ ] Release the turn of a server that runs in the background once it is built.
 - [x] What the reader runs goes before everything that agents wait for.
 - [ ] Builds started from a terminal do not take part.
