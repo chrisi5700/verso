@@ -82,7 +82,11 @@ pub(crate) struct Runs {
     /// The same for the main worktree, which counts for the whole project.
     shared: Option<PathBuf>,
     reading: Option<Job<()>>,
+    /// What to run once this one has configured the project.
+    next: Option<(u64, Next)>,
 }
+
+type Next = Box<dyn FnOnce(&mut VersoWindow, &mut Window, &mut Context<VersoWindow>)>;
 
 /// Where the modes of a worktree are kept.
 fn modes_file(directory: &Path, root: &Path) -> PathBuf {
@@ -834,6 +838,30 @@ impl VersoWindow {
         cx.notify();
     }
 
+    pub(crate) fn can_configure(&self) -> bool {
+        self.runs.choices.iter().any(|choice| choice.configures)
+    }
+
+    /// Configures the project in the mode that is chosen.
+    pub(crate) fn configure(&mut self, anew: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (root, chosen) = (self.root(), self.runs.chosen.clone());
+        let found = cx
+            .background_executor()
+            .spawn(async move { verso_run::configure(&root, &chosen, anew) });
+        self.runs.finding = Some(cx.spawn_in(window, async move |this, cx| {
+            let found = found.await;
+            // Fails only if the window has closed.
+            let _ = this.update_in(cx, |this, window, cx| match found {
+                Ok(tasks) => {
+                    for task in tasks {
+                        this.start(task, true, Way::Run, None, window, cx);
+                    }
+                }
+                Err(problem) => warn("This could not be configured", &problem, window, cx),
+            });
+        }));
+    }
+
     /// Runs something. The same thing that still runs is stopped, and other
     /// output is dropped unless it is still coming.
     pub(crate) fn run_task(
@@ -955,11 +983,11 @@ impl VersoWindow {
             debug: debug.as_ref().map(|debug| debug.plan.clone()),
         };
         std::thread::spawn(move || worker.work());
-        let reading = cx.spawn(async move |this, cx| {
+        let reading = cx.spawn_in(window, async move |this, cx| {
             let mut changes = changes.ready_chunks(1000);
             while changes.next().await.is_some() {
                 if this
-                    .update(cx, |this, cx| this.note_output(id, cx))
+                    .update_in(cx, |this, window, cx| this.note_output(id, window, cx))
                     .is_err()
                 {
                     return;
@@ -986,7 +1014,7 @@ impl VersoWindow {
     }
 
     /// Draws new output, and shows what went wrong once it ended.
-    fn note_output(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn note_output(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         let Some(run) = self.runs.all.iter().find(|run| run.id == id) else {
             return;
@@ -1021,6 +1049,11 @@ impl VersoWindow {
         }
         // It may have configured another mode.
         self.follow_modes(cx);
+        if let Some((_, next)) = self.runs.next.take_if(|next| next.0 == id)
+            && state == State::Ended(true)
+        {
+            next(self, window, cx);
+        }
     }
 
     /// Whether the file on screen has something to run at or above the caret.
@@ -1072,19 +1105,50 @@ impl VersoWindow {
 
     fn run_when_found(
         &mut self,
-        find: impl FnOnce() -> Result<Task, String> + Send + 'static,
+        find: impl Fn() -> Result<Task, String> + Send + Sync + 'static,
         way: Way,
         origin: Option<Origin>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let task = cx.background_executor().spawn(async move { find() });
+        self.find_and_run(Arc::new(find), true, way, origin, window, cx);
+    }
+
+    /// Configures the project first if that is missing and `configures` is set.
+    fn find_and_run(
+        &mut self,
+        find: Arc<dyn Fn() -> Result<Task, String> + Send + Sync>,
+        configures: bool,
+        way: Way,
+        origin: Option<Origin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (root, chosen) = (self.root(), self.runs.chosen.clone());
+        let again = find.clone();
+        let task = cx.background_executor().spawn(async move {
+            find().map_err(|problem| {
+                let first = configures.then(|| verso_run::unprepared(&root, &chosen));
+                (problem, first.flatten())
+            })
+        });
         self.runs.finding = Some(cx.spawn_in(window, async move |this, cx| {
             let task = task.await;
             // Fails only if the window has closed.
             let _ = this.update_in(cx, |this, window, cx| match task {
                 Ok(task) => this.start(task, false, way, origin, window, cx),
-                Err(problem) => warn("This could not be run", &problem, window, cx),
+                Err((_, Some(configure))) => {
+                    this.start(configure, true, Way::Run, None, window, cx);
+                    // It is not started if a file could not be saved.
+                    let run = this.runs.all.last().filter(|run| run.aside);
+                    this.runs.next = run.map(|run| {
+                        let next: Next = Box::new(move |this, window, cx| {
+                            this.find_and_run(again, false, way, origin, window, cx);
+                        });
+                        (run.id, next)
+                    });
+                }
+                Err((problem, None)) => warn("This could not be run", &problem, window, cx),
             });
         }));
     }
@@ -1502,6 +1566,48 @@ pub(crate) mod tests {
         });
         let (found, problems) = tasks(&view.read_with(cx, |v, _| v.root()), &Chosen::new());
         assert!(problems.is_empty() && found.iter().any(|task| task.name == "All tests"));
+    }
+
+    /// Skipped where CMake or a compiler is missing.
+    #[gpui::test]
+    fn a_program_is_run_once_the_project_is_configured(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let list = "cmake_minimum_required(VERSION 3.20)\nproject(small CXX)\n\
+                    add_executable(app app.cpp)\n";
+        std::fs::write(root.join("CMakeLists.txt"), list).unwrap();
+        let text = "int main() {\n    return 0;\n}\n";
+        std::fs::write(root.join("app.cpp"), text).unwrap();
+        let (view, cx) = open(root, ["old\n", "new\n"], cx);
+        cx.executor().allow_parking();
+        view.update(cx, |view, cx| {
+            view.runs.chosen.insert("CMake".into(), "Release".into());
+            view.follow_modes(cx);
+            view.open_at(verso_core::RepoPath::new("app.cpp"), false, 5..5, cx);
+        });
+        wait(&view, cx, VersoWindow::can_run_here);
+        cx.simulate_keystrokes("ctrl-f5");
+        wait(&view, cx, VersoWindow::has_output);
+        let name = |view: &VersoWindow| view.current_run().unwrap().task.name.clone();
+        wait(&view, cx, |view| {
+            name(view) == "Run app" || state(view) == State::Ended(false)
+        });
+        if view.read_with(cx, |view, _| name(view)) == "Configure" {
+            eprintln!("CMake does not work here");
+            return;
+        }
+        wait(&view, cx, |view| state(view) == State::Ended(true));
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.can_run(Command::ConfigureAnew, cx));
+            view.run(Command::ConfigureAnew, window, cx);
+        });
+        wait(&view, cx, |view| {
+            name(view) == "Configure from scratch" && state(view) == State::Ended(true)
+        });
+        // What ran last is still the program.
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.last_task().unwrap().name, "Run app")
+        });
     }
 
     #[test]

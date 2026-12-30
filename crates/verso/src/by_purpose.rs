@@ -9,12 +9,11 @@ use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::usage;
 use crate::window::{
-    Files, VersoWindow, command_icon, count, ellipsis, file_icon, fold_icon, hint, list_row, muted,
-    segment,
+    Files, VersoWindow, command_icon, ellipsis, file_icon, fold_icon, hint, list_row, muted,
 };
 use gpui::{
     AnyElement, Context, Entity, KeyDownEvent, MouseButton, SharedString, Stateful, Subscription,
-    Task, Window, div, prelude::*, px, uniform_list,
+    Task, Window, div, prelude::*, uniform_list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
@@ -401,6 +400,19 @@ impl VersoWindow {
         let line = list_row(("purpose", row), false)
             .child(fold_icon(!view.closed.contains(&group)))
             .child(ellipsis(name).font_weight(gpui::FontWeight::SEMIBOLD))
+            .children((group == Group::New && view.sorting.is_none()).then(|| {
+                let sort = div()
+                    .id("sort")
+                    .flex_none()
+                    .text_color(rgb(theme::LINK))
+                    .hover(|text| text.underline())
+                    .child("Sort");
+                hint(sort, Command::SortChanges).on_click(cx.listener(|this, _, window, cx| {
+                    // The line around it would fold.
+                    cx.stop_propagation();
+                    this.run(Command::SortChanges, window, cx);
+                }))
+            }))
             .child(muted(changes.to_string()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let closed = &mut this.by_purpose.closed;
@@ -579,32 +591,31 @@ impl VersoWindow {
     }
 
     /// Says how far sorting is, and what can be done about it.
-    fn purpose_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn purpose_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let view = &self.by_purpose;
         let bar = div()
             .flex_none()
-            .min_h(ui(34.))
+            .min_h(ui(24.))
             .px_3()
-            .py_1()
             .flex()
             .items_center()
             .gap_2()
-            .text_size(ui(12.))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER));
+            .text_size(ui(12.));
         let new = view.new_changes();
         let sorted = view.rows.len() > new && view.purposes.used(&view.changes).next().is_some();
         if view.sorting.is_some() {
-            return bar
-                .child(muted("Sorting the changes\u{2026}"))
-                .into_any_element();
+            let bar = bar.child(muted("Sorting the changes\u{2026}"));
+            return Some(bar.into_any_element());
         }
         if view.changes.is_empty() {
             let text = match view.reading {
                 Some(_) => "Reading the changes\u{2026}",
                 None => "No changes",
             };
-            return bar.child(muted(text)).into_any_element();
+            return Some(bar.child(muted(text)).into_any_element());
+        }
+        if view.problem.is_none() && !sorted {
+            return None;
         }
         let status = match &view.problem {
             Some(Problem::Settings(why)) => div()
@@ -639,23 +650,8 @@ impl VersoWindow {
                     .children(cost)
             }
         };
-        let sort = (new > 0).then(|| {
-            let label = match sorted {
-                true => format!("Sort {new} new"),
-                false => format!("Sort {}", count(new, "change")),
-            };
-            hint(segment(label, true), Command::SortChanges)
-                .flex_none()
-                .rounded(px(4.))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.run(Command::SortChanges, window, cx);
-                }))
-        });
         let again = sorted.then(|| command_icon("refresh-cw", Command::ProposePurposes, false, cx));
-        bar.child(status)
-            .children(sort)
-            .children(again)
-            .into_any_element()
+        Some(bar.child(status).children(again).into_any_element())
     }
 
     pub(crate) fn purpose_panel(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -672,7 +668,7 @@ impl VersoWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.purpose_bar(cx))
+            .children(self.purpose_bar(cx))
             .child(list.flex_1().min_h_0().py_1())
     }
 }

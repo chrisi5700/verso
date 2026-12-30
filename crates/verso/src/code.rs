@@ -13,7 +13,7 @@ use crate::runs::run_mark;
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
     Mode, VersoWindow, command_button, command_icon, count, ellipsis, focused_notice, icon,
-    icon_segment, list_row, muted, panel_heading, segment, segments,
+    icon_segment, muted, segment, segments,
 };
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement,
@@ -760,86 +760,6 @@ impl CodePane {
         }
     }
 
-    /// The list of changes in the open file, grouped by function.
-    pub fn change_list(
-        &self,
-        reviewed: &Reviewed,
-        cx: &mut Context<VersoWindow>,
-    ) -> Option<impl IntoElement + use<>> {
-        let document = self.document()?;
-        if document.changes.is_empty() {
-            return None;
-        }
-        // Headings, which have no change of their own, and changes.
-        let mut rows = Vec::new();
-        for (index, change) in document.changes.iter().enumerate() {
-            let previous = index.checked_sub(1).map(|i| &document.changes[i]);
-            if previous.is_none_or(|previous| previous.function != change.function) {
-                let name = change.function.clone();
-                rows.push(Err(name.unwrap_or("Outside functions".into())));
-            }
-            rows.push(Ok(index));
-        }
-        let done = document.changes.iter().filter(|c| is_reviewed(c, reviewed));
-        let heading = match done.count() {
-            0 => count(document.changes.len(), "change"),
-            done => format!("{done} of {} reviewed", document.changes.len()),
-        };
-        Some(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .border_t_1()
-                .border_color(rgb(theme::BORDER))
-                .child(panel_heading("In this file", heading))
-                .child(
-                    uniform_list(
-                        "changes",
-                        rows.len(),
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            let row = |row: &Result<usize, SharedString>| match row {
-                                Ok(index) => this.code().change_row(*index, &this.reviewed, cx),
-                                Err(function) => function_heading(function.clone()),
-                            };
-                            rows[range].iter().map(row).collect()
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0(),
-                ),
-        )
-    }
-
-    fn change_row(
-        &self,
-        index: usize,
-        reviewed: &Reviewed,
-        cx: &mut Context<VersoWindow>,
-    ) -> AnyElement {
-        let Some(document) = self.document() else {
-            return div().into_any_element();
-        };
-        let kind = document.blocks[index].kind();
-        let done = is_reviewed(&document.changes[index], reviewed);
-        list_row(("change", index), index == self.current)
-            .child(bar(Some(kind)).h(ui(14.)))
-            .child(
-                ellipsis(document.changes[index].summary.clone())
-                    .font_family(theme::code_font())
-                    .when(done, |text| text.text_color(rgb(theme::MUTED)))
-                    .text_size(ui(12.)),
-            )
-            .children(done.then(check_mark))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.code_mut().select(index);
-                this.focus_code();
-                cx.notify();
-            }))
-            .into_any_element()
-    }
-
     pub fn render(
         &self,
         focus: &FocusHandle,
@@ -1393,18 +1313,6 @@ fn is_reviewed(change: &Change, reviewed: &Reviewed) -> bool {
 
 pub(crate) fn check_mark() -> gpui::Svg {
     icon("check", 14., theme::ADDED)
-}
-
-fn function_heading(name: SharedString) -> AnyElement {
-    div()
-        .w_full()
-        .h(ui(24.))
-        .px_3()
-        .pt(ui(5.))
-        .truncate()
-        .text_color(rgb(theme::MUTED))
-        .child(name)
-        .into_any_element()
 }
 
 /// Where text starts beside the line numbers and the edge.

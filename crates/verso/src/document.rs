@@ -24,8 +24,6 @@ const TAB: &str = "    ";
 /// Longer lines are drawn in pieces of this many characters. Generated files
 /// can have megabytes on one line, which would take seconds to draw whole.
 const PIECE: usize = 256;
-/// Longer than any list is wide.
-const MAX_SUMMARY: usize = 200;
 
 pub struct Document {
     pub before: Text,
@@ -44,12 +42,10 @@ pub struct Document {
     path: RepoPath,
 }
 
-/// One entry in the list of changes. There is one for every block.
+/// What is known of a change. There is one for every block.
 pub struct Change {
     /// The function containing the change.
     pub function: Option<SharedString>,
-    /// The first changed line that is not blank.
-    pub summary: SharedString,
     /// Identifies the change by its content, once it is known.
     pub fingerprint: Option<Fingerprint>,
 }
@@ -279,7 +275,6 @@ impl Document {
         let nearby = self.changes.get(index).or(self.changes.last());
         let change = Change {
             function: nearby.and_then(|change| change.function.clone()),
-            summary: self.after.lines[start].summary(),
             fingerprint: None,
         };
         self.changes.splice(index..index + replaced, [change]);
@@ -447,15 +442,10 @@ impl Source {
     fn change(&self, block: &Block, side: Side) -> (Change, &str) {
         let bytes = self.index.bytes(block.side(side)).unwrap_or(0..0);
         let text = &self.text[bytes.clone()];
-        let summary = text.lines().map(str::trim).find(|line| !line.is_empty());
         let indent = text.len() - text.trim_start().len();
         let function = self.syntax.function_at(bytes.start + indent);
         let change = Change {
             function: function.map(|function| function.name.clone().into()),
-            summary: match summary {
-                Some(line) => line.chars().take(MAX_SUMMARY).collect::<String>().into(),
-                None => "Blank lines".into(),
-            },
             fingerprint: None,
         };
         let around = function.map_or("", |function| &self.text[function.bytes.clone()]);
@@ -565,13 +555,6 @@ impl Line {
             }
         }
         Self::without_tabs(text, styles)
-    }
-
-    fn summary(&self) -> SharedString {
-        match self.text.trim() {
-            "" => "Blank lines".into(),
-            text => text.chars().take(MAX_SUMMARY).collect::<String>().into(),
-        }
     }
 
     /// Where a byte of the original line is in the text as drawn.
@@ -730,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_name_their_function_and_first_line() {
+    fn changes_name_their_function() {
         let source = source("fn a() {\n\n    one();\n}\n");
         let range = verso_core::LineRange { start: 1, len: 2 };
         let block = Block {
@@ -740,7 +723,6 @@ mod tests {
         let (change, around) = source.change(&block, Side::After);
         assert!(around.starts_with("fn a"));
         assert_eq!(change.function.as_deref(), Some("a"));
-        assert_eq!(change.summary, "one();");
     }
 
     #[test]

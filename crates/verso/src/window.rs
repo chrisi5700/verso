@@ -778,6 +778,7 @@ impl VersoWindow {
             Command::OpenSettingsFile => settings::path(cx).is_some(),
             Command::SortChanges | Command::ProposePurposes => !self.changes().is_empty(),
             Command::RunAgain => self.last_task().is_some(),
+            Command::Configure | Command::ConfigureAnew => self.can_configure(),
             Command::RunHere => self.reads_code() && self.can_run_here(),
             Command::StopRun => self.can_stop_run(),
             Command::DebugAgain => self.can_debug_again(),
@@ -839,7 +840,7 @@ impl VersoWindow {
     }
 
     /// Whether a command chooses what is already chosen.
-    fn is_on(&self, command: Command) -> bool {
+    pub(crate) fn is_on(&self, command: Command) -> bool {
         match command {
             Command::LayoutCode => self.layout == Layout::Code,
             Command::LayoutBoth => self.layout == Layout::Both,
@@ -1009,6 +1010,8 @@ impl VersoWindow {
             Command::ShowBreakpoints => self.show_breakpoints(cx),
             Command::ShowDebugLog => self.show_debug_log(window, cx),
             Command::StopRun => self.stop_run(cx),
+            Command::Configure => self.configure(false, window, cx),
+            Command::ConfigureAnew => self.configure(true, window, cx),
             Command::NewTerminal => self.new_shell(window, cx),
             Command::ToggleOutput => self.toggle_terminal(window, cx),
             Command::SendOutput => self.send_output(window, cx),
@@ -1629,12 +1632,6 @@ impl VersoWindow {
         let button = |icon, command, cx: &mut Context<Self>| {
             command_icon(icon, command, self.is_on(command), cx)
         };
-        let views = (self.panel.shows_changes() && self.no_git().is_none()).then(|| {
-            segments()
-                .child(button("list", Command::ChangesAsList, cx))
-                .child(button("list-tree", Command::ChangesAsTree, cx))
-                .child(button("shapes", Command::ChangesByPurpose, cx))
-        });
         div()
             .h(ui(34.))
             .flex_none()
@@ -1648,7 +1645,6 @@ impl VersoWindow {
                 div().flex_1().children(
                     (!matches!(self.panel, Files::Search | Files::Breakpoints)
                         && self.no_git().is_none())
-                    // There is a button more beside the changes.
                     .then(|| match self.panel.shows_changes() {
                         true => muted(self.files().len().to_string()),
                         false => muted(self.tree_note()),
@@ -1660,7 +1656,6 @@ impl VersoWindow {
                     .child(button("plus", Command::AddFunctionBreakpoint, cx))
                     .child(button("circle-off", Command::MuteBreakpoints, cx))
             }))
-            .children(views)
     }
 
     fn changes_panel(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1697,6 +1692,11 @@ impl VersoWindow {
             .children(
                 (self.panel.shows_changes() && no_git.is_none()).then(|| self.compare_bar(cx)),
             )
+            .children(
+                (self.panel.shows_changes() && no_git.is_none())
+                    .then(|| self.files_bar(cx))
+                    .flatten(),
+            )
             .children(offer)
             .children(results)
             .children(purposes)
@@ -1724,11 +1724,6 @@ impl VersoWindow {
                     .child(self.file_area(list, cx))
             }))
             .children(self.commit_box(cx))
-            .children(
-                (!search && !breakpoints)
-                    .then(|| self.code().change_list(&self.reviewed, cx))
-                    .flatten(),
-            )
             .children(self.comment_list(cx))
             .child(self.edge(Edge::Files, cx))
     }
@@ -2396,7 +2391,6 @@ pub(crate) fn icon_segment(id: &'static str, icon: &'static str, on: bool) -> St
         .child(self::icon(icon, 16., colour))
 }
 
-/// A frame around buttons of which one is on.
 /// A frame around segments. Those are known by their labels, and of two things
 /// known by the same name only one can be clicked. So each frame has a name too.
 #[track_caller]
@@ -2445,23 +2439,6 @@ pub(crate) fn list_row(id: impl Into<ElementId>, selected: bool) -> Stateful<gpu
             }))
         })
         .when(selected, |row| row.bg(rgb(theme::SELECTED)))
-}
-
-pub(crate) fn panel_heading(title: &'static str, note: String) -> impl IntoElement {
-    div()
-        .h(ui(30.))
-        .flex_none()
-        .px_3()
-        .flex()
-        .items_center()
-        .bg(rgb(theme::CHROME))
-        .child(
-            div()
-                .flex_1()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
-        .child(muted(note))
 }
 
 pub(crate) fn muted(text: impl Into<SharedString>) -> gpui::Div {

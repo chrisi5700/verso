@@ -184,7 +184,9 @@ A phone follows the chats over the user's Tailscale network
 - [x] Run a test, a module of tests or a program from its line.
 - [x] Output with links to the code, and sending it to the agent.
 - [x] Presets of CMake, and modes such as Debug and Release (Run > Preset or
-      Mode). Each worktree keeps its own.
+      Mode). All worktrees of a project share the choice.
+- [x] Configure CMake again, or from scratch (Run menu). A mode that is not
+      ready is configured before something is run in it.
 - [x] Set up Microsoft's compiler as its command prompt does, for presets that
       use Ninja.
 - [x] Check that on a real Windows.

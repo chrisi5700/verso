@@ -58,6 +58,17 @@ pub trait System: Sync {
         None
     }
 
+    /// Whether projects are configured before they are built.
+    fn configures(&self) -> bool {
+        false
+    }
+
+    /// Configures the project again. `anew` forgets what was found out before,
+    /// such as the compiler.
+    fn configure(&self, _folder: &Path, _mode: Option<&str>, _anew: bool) -> Result<Task, String> {
+        Err(format!("{} has nothing to configure.", self.name()))
+    }
+
     /// The language of the programs, as debuggers call it.
     fn language(&self) -> &'static str;
 
@@ -98,6 +109,8 @@ pub struct Choice {
     pub title: String,
     pub modes: Vec<Mode>,
     pub current: Option<String>,
+    /// Whether it is configured before it is built.
+    pub configures: bool,
 }
 
 /// A place in the code that can be run.
@@ -157,6 +170,9 @@ pub struct Step {
     /// The target that Visual Studio's compiler has to be set up for, such as
     /// `x64`. It means nothing outside Windows.
     pub visual_studio: Option<String>,
+    /// An empty file to make first, which asks the program to write down what
+    /// it finds out.
+    pub asks: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,6 +269,7 @@ impl Step {
             folder: folder.to_owned(),
             heavy,
             visual_studio: None,
+            asks: None,
         }
     }
 }
@@ -350,6 +367,7 @@ pub fn choices(root: &Path, chosen: &Chosen) -> Vec<Choice> {
             project,
             modes: all,
             current,
+            configures: system.configures(),
         })
     });
     choices.filter(|choice| !choice.modes.is_empty()).collect()
@@ -361,6 +379,24 @@ pub fn prepare(root: &Path, project: &str, chosen: &Chosen) -> Option<Task> {
     let (system, folder) =
         projects.find(|(system, folder)| key(root, *system, folder) == project)?;
     system.prepare(&folder, chosen.get(project)?)
+}
+
+/// Configures the first project in a mode that was chosen but is not ready.
+pub fn unprepared(root: &Path, chosen: &Chosen) -> Option<Task> {
+    projects(root)
+        .into_iter()
+        .find_map(|(system, folder)| system.prepare(&folder, mode(root, system, &folder, chosen)?))
+}
+
+/// Configures all projects that need it in the modes chosen now.
+pub fn configure(root: &Path, chosen: &Chosen, anew: bool) -> Result<Vec<Task>, String> {
+    let projects = projects(root).into_iter();
+    projects
+        .filter(|(system, _)| system.configures())
+        .map(|(system, folder)| {
+            system.configure(&folder, mode(root, system, &folder, chosen), anew)
+        })
+        .collect()
 }
 
 /// The same thing to run in the modes that are chosen now.
@@ -430,6 +466,7 @@ fn ask(program: &str, arguments: &[&str], folder: &Path) -> Result<Vec<u8>, Stri
 
 fn ask_step(step: &Step) -> Result<Vec<u8>, String> {
     let program = &step.program;
+    process::ask(step)?;
     let mut command = background_command(program);
     process::set_up(&mut command, step);
     let output = command.output();

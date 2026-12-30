@@ -159,6 +159,8 @@ commands! {
         RunAgain "Run again" "f5",
         RunHere "Run the test or program at the cursor" "mod-f5",
         StopRun "Stop what runs" "shift-f5",
+        Configure "Configure",
+        ConfigureAnew "Configure from scratch",
         DebugTask "Debug a program or test" "mod-alt-d",
         DebugAgain "Debug again" "shift-f9",
         DebugHere "Debug the test or program at the cursor" "mod-shift-f5",
@@ -286,6 +288,7 @@ impl Command {
                 | Self::ShowUncommitted
                 | Self::Fetch
                 | Self::StopRun
+                | Self::Configure
                 | Self::DebugTask
                 | Self::NewTerminal
                 | Self::ChooseModel

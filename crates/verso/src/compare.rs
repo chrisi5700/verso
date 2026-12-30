@@ -127,10 +127,6 @@ impl VersoWindow {
             _ => snapshot.map(|snapshot| compared(snapshot, look).into_any_element()),
         };
         let one = shown.filter(|_| look == Look::Commits && self.commit.coming.is_none());
-        let state = match self.is_reading_changes() {
-            true => Some(muted("Reading the changes\u{2026}").into_any_element()),
-            false => self.progress_bar(cx).map(IntoElement::into_any_element),
-        };
         div()
             .flex_none()
             .border_b_1()
@@ -149,7 +145,41 @@ impl VersoWindow {
             )
             .children(below)
             .children(one.map(about))
-            .child(div().px_3().pb_2().text_size(ui(12.)).children(state))
+    }
+
+    /// How much of the files below is reviewed, and how they are arranged.
+    pub(crate) fn files_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let state = match self.is_reading_changes() {
+            true => "Reading the changes\u{2026}".to_owned(),
+            false => self.review_state()?,
+        };
+        let button = |icon, command, cx: &mut Context<Self>| {
+            command_icon(icon, command, self.is_on(command), cx).px(ui(6.))
+        };
+        let mark = self.can_run(Command::MarkAll, cx);
+        let mark = mark.then(|| segments().child(button("check-check", Command::MarkAll, cx)));
+        let views = (!self.files().is_empty()).then(|| {
+            segments()
+                .child(button("list", Command::ChangesAsList, cx))
+                .child(button("list-tree", Command::ChangesAsTree, cx))
+                .child(button("shapes", Command::ChangesByPurpose, cx))
+        });
+        Some(
+            div()
+                .flex_none()
+                .h(ui(38.))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    ellipsis(state)
+                        .text_size(ui(12.))
+                        .text_color(rgb(theme::MUTED)),
+                )
+                .children(mark)
+                .children(views),
+        )
     }
 
     /// The commits of the branch, newest first, and what they came after.
@@ -245,7 +275,7 @@ fn compared(snapshot: &Snapshot, look: Look) -> impl IntoElement + use<> {
             .text_color(rgb(theme::MUTED))
             .child(text)
     };
-    let part = div().px_3().pb_1().flex().flex_col().gap_1();
+    let part = div().px_3().pb_2().flex().flex_col().gap_1();
     match (&snapshot.fork, look) {
         (Some(fork), Look::Branch) => {
             let branch = snapshot.branch.clone().unwrap_or("Detached HEAD".into());

@@ -1,12 +1,10 @@
 //! How much of what is on screen has been reviewed.
 
-use crate::command::Command;
 use crate::document::Document;
 use crate::project::ChangedFile;
 use crate::reviewed::Fingerprint;
-use crate::theme::{self, rgb, ui};
-use crate::window::{VersoWindow, command_button, ellipsis, segments, warn};
-use gpui::{Context, IntoElement, Task, Window, div, prelude::*};
+use crate::window::{VersoWindow, warn};
+use gpui::{Context, Task, Window};
 use std::collections::HashMap;
 use std::sync::Arc;
 use verso_git::Repository;
@@ -124,25 +122,14 @@ impl VersoWindow {
         }
     }
 
-    /// Says how much is reviewed.
-    pub(crate) fn progress_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let text = match self.progress() {
+    /// Says how much is reviewed, if there is anything.
+    pub(crate) fn review_state(&self) -> Option<String> {
+        Some(match self.progress() {
             None => "Reading the changes".to_owned(),
             Some((_, 0)) => return None,
-            Some((done, all)) if done == all => "Everything is reviewed".to_owned(),
+            Some((done, all)) if done == all => "All reviewed".to_owned(),
             Some((done, all)) => format!("{done} of {all} reviewed"),
-        };
-        let mark = self
-            .can_run(Command::MarkAll, cx)
-            .then(|| segments().child(command_button("Mark all", Command::MarkAll, false, cx)));
-        Some(
-            div()
-                .min_h(ui(26.))
-                .flex()
-                .items_center()
-                .child(ellipsis(text).text_color(rgb(theme::MUTED)))
-                .children(mark),
-        )
+        })
     }
 }
 
@@ -160,6 +147,7 @@ pub(crate) fn read_ahead(repository: &Repository, files: &[ChangedFile]) {
 mod tests {
     use super::*;
     use crate::code::tests::{git, open, settle};
+    use crate::command::Command;
     use crate::project::Whole;
     use crate::window::REFRESH;
     use gpui::{Entity, TestAppContext, VisualTestContext};

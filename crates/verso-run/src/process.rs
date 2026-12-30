@@ -28,12 +28,23 @@ pub(crate) fn set_up(command: &mut Command, step: &Step) {
     clean(command);
 }
 
+/// Makes the file that asks for something, if there is one.
+pub(crate) fn ask(step: &Step) -> Result<(), String> {
+    let Some(file) = &step.asks else {
+        return Ok(());
+    };
+    let folder = file.parent().unwrap_or(file);
+    let made = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(file, ""));
+    made.map_err(|error| format!("{}: {error}", file.display()))
+}
+
 /// Runs one step to its end, as [`Terminal::run`] does.
 pub fn run(
     step: &Step,
     terminal: &Terminal,
     heard: &mut dyn FnMut(Vec<String>),
 ) -> Result<bool, String> {
+    ask(step)?;
     let mut command = background_command(&step.program);
     set_up(&mut command, step);
     terminal.run(&command, heard)
