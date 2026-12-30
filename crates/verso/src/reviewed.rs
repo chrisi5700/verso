@@ -4,7 +4,6 @@
 //! to line numbers. So it survives edits elsewhere in the file, and an edit to
 //! the same function opens the change again.
 
-use crate::project::Looked;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,8 +46,6 @@ impl Fingerprint {
 struct Stored {
     /// When each mark was made, in seconds since 1970.
     marks: BTreeMap<String, u64>,
-    #[serde(default)]
-    looked: Looked,
 }
 
 /// The marks of one repository. All its worktrees share them, so that what was
@@ -88,26 +85,6 @@ impl Reviewed {
             stored.marks.retain(|_, made| *made >= oldest);
             self.stored = stored;
         }
-    }
-
-    pub fn looked(&self) -> &Looked {
-        &self.stored.looked
-    }
-
-    /// Notes that everything on a branch was looked at up to a commit.
-    pub fn set_looked(&mut self, branch: &str, commit: &str) -> std::io::Result<()> {
-        if self
-            .stored
-            .looked
-            .get(branch)
-            .is_some_and(|at| at == commit)
-        {
-            return Ok(());
-        }
-        self.read_again();
-        let looked = &mut self.stored.looked;
-        looked.insert(branch.to_owned(), commit.to_owned());
-        self.write()
     }
 
     pub fn contains(&self, change: Fingerprint) -> bool {
@@ -170,9 +147,7 @@ mod tests {
         let (mut one, mut two) = (open(), open());
         one.set([a], true).unwrap();
         two.set([b], true).unwrap();
-        two.set_looked("main", "abc").unwrap();
         one.read_again();
         assert!(one.contains(a) && one.contains(b));
-        assert_eq!(one.looked()["main"], "abc");
     }
 }

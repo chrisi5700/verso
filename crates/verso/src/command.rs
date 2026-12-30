@@ -138,14 +138,13 @@ commands! {
         OldCodeUnfolded "Show old code unfolded",
         ToggleRendered "Show page rendered or as text" "alt-m",
         OpenInBrowser "Open page in browser",
-        CompareWithLastCommit "Compare with the last commit",
-        CompareWithMain "Compare with the main branch",
-        ShowNew "Show what is new since my last look" "alt-n",
-        ShowFrom "Show everything from this commit on",
-        ShowCommit "Show what a commit changed" "mod-shift-h",
+        ShowUncommitted "Show uncommitted changes",
+        ShowBranch "Show all changes of the branch or pull request",
+        ShowCommits "Show the commits of the branch",
+        ShowCommit "Find a commit" "mod-shift-h",
         EarlierCommit "Show the commit before this one" "alt-pagedown",
         LaterCommit "Show the commit after this one" "alt-pageup",
-        ShowWorkingTree "Go back from a commit to the working tree",
+        ShowWorkingTree "Go back from a commit or another branch",
     }
     Git {
         MakeRepository "Create Git repository",
@@ -284,8 +283,7 @@ impl Command {
                 | Self::ChangesAsList
                 | Self::LayoutCode
                 | Self::ToggleOldCode
-                | Self::CompareWithLastCommit
-                | Self::ShowNew
+                | Self::ShowUncommitted
                 | Self::Fetch
                 | Self::StopRun
                 | Self::DebugTask

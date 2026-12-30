@@ -355,9 +355,9 @@ impl Palette {
         self.note = "No commit was found".into();
         // What the changes can show instead comes first.
         let others = [
-            Command::ShowNew,
-            Command::CompareWithLastCommit,
-            Command::CompareWithMain,
+            Command::ShowUncommitted,
+            Command::ShowBranch,
+            Command::ShowCommits,
         ];
         let others = others
             .into_iter()

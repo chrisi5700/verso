@@ -10,7 +10,6 @@ use crate::agent::News;
 use crate::builds;
 use crate::command::Command;
 use crate::map::{MapEvent, MapView};
-use crate::project::Base;
 use crate::recent;
 use crate::remote;
 use crate::settings;
@@ -80,7 +79,7 @@ enum What {
     Nothing,
     File(RepoPath),
     /// All changes since the branch left another one.
-    Changes(Base),
+    Changes,
     Chat(EntityId),
     /// What the reader runs there.
     Output,
@@ -92,7 +91,7 @@ impl What {
             Self::Nothing => {}
             Self::Output => view.show_output(true, cx),
             Self::File(file) => view.open_soon(file, cx),
-            Self::Changes(base) => view.review(base, cx),
+            Self::Changes => view.review(cx),
             Self::Chat(chat) => {
                 // It may have been closed since.
                 if let Some(index) = view.chats.index_of(chat) {
@@ -178,9 +177,7 @@ impl Workspaces {
                 let what = file.clone().map_or(What::Nothing, What::File);
                 this.go(path, what, window, cx);
             }
-            MapEvent::Review(path, base) => {
-                this.go(path, What::Changes(base.clone()), window, cx);
-            }
+            MapEvent::Review(path) => this.go(path, What::Changes, window, cx),
             MapEvent::Look(branch) => {
                 this.current().clone().update(cx, |view, cx| {
                     view.show_branch(branch.clone(), None, window, cx);
@@ -217,7 +214,7 @@ impl Workspaces {
         window.set_window_title(&title(&repository));
         let root = repository.root().to_owned();
         let view = cx.new(|cx| VersoWindow::new(repository, window, cx));
-        view.update(cx, |view, _| view.set_map(map.clone()));
+        view.update(cx, |view, cx| view.set_map(map.clone(), cx));
         let events = [
             cx.observe_in(&view, window, |this, _, window, cx| {
                 this.compare(window, cx)
@@ -1278,12 +1275,10 @@ mod tests {
         wait(cx);
         this.read_with(cx, |this, cx| {
             let view = this.current().read(cx);
-            let base = view.snapshot.as_ref().map(|snapshot| snapshot.base.clone());
-            let wanted = Base::Branch {
-                branch: "more".into(),
-                base: "origin/main".into(),
-            };
-            assert_eq!(base, Some(wanted));
+            let snapshot = view.snapshot.as_ref().unwrap();
+            assert_eq!(snapshot.base, crate::project::Base::Branch);
+            let fork = snapshot.fork.as_ref().unwrap();
+            assert_eq!((fork.base.as_str(), fork.pull), ("main", Some(8)));
         });
     }
 }

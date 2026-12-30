@@ -7,7 +7,7 @@ use crate::branches::{Branches, Known, Merge, Node, Tree, ago, short};
 use crate::command::Command;
 use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
 use crate::no_git;
-use crate::project::{Base, Whole, short as short_name};
+use crate::project::{Whole, short as short_name};
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, icon, muted, notice, segment, segments};
 use gpui::{
@@ -61,8 +61,8 @@ pub(crate) enum MapEvent {
     /// Something else is checked out in a worktree, or it is gone.
     Changed(PathBuf),
     Removed(PathBuf),
-    /// Go to a worktree and show its changes since it left something.
-    Review(PathBuf, Base),
+    /// Go to a worktree and show the changes of its branch.
+    Review(PathBuf),
     /// Show the changes of a branch that is not checked out.
     Look(Whole),
     /// Show what a commit changed, and a file in it.

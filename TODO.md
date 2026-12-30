@@ -239,7 +239,12 @@ A phone follows the chats over the user's Tailscale network
 - [x] Get the branch of a pull request that is not here, also from a fork.
 - [x] Look at what a single commit changed, from the changes, the map or by
       searching for it, and step to the ones before and after it.
-- [x] Look at several commits at once, and at what is new since the last look.
+- [x] Show uncommitted files, the whole branch or pull request, and single
+      commits apart, and say what each is compared with. This replaces "new
+      since the last look", which was hard to understand.
+- [x] Compare a branch with the one it goes into, also in a stack and if the
+      main branch here is old.
+- [x] Commit from beside the changes.
 - [x] Comments on lines of code, for the agent.
 - [x] Have a step of the agent explained in plain words.
 - [x] Review a branch or pull request without checking it out.

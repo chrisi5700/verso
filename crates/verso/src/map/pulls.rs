@@ -4,7 +4,7 @@ use super::git::{Entry, entry};
 use super::*;
 use crate::branches::Link;
 use crate::markdown;
-use crate::project::Base;
+use crate::project::{Goal, Goals};
 use gpui_component::input::{Textarea, TextareaState};
 use verso_github::{
     Check, Details, Draft, Hub, Method, PullRequest, Rules, State, Trouble, Verdict,
@@ -176,33 +176,43 @@ impl MapView {
         .detach();
     }
 
-    /// The branch or commit that the changes of a branch are compared with.
-    fn review_base(&self, node: &Node) -> Option<Base> {
-        let base = self.base_of(node)?;
-        // As others see it, if they do.
-        let name = match (&base.remote, &base.there) {
-            (Some(remote), Some(_)) if base.main => format!("{remote}/{}", base.name),
-            _ => base.name.clone(),
-        };
-        Some(Base::Branch {
-            branch: node.name.clone(),
-            base: name,
-        })
+    /// What each branch goes into.
+    pub(crate) fn goals(&self) -> Goals {
+        let nodes = self.branches.iter().flat_map(|branches| &branches.nodes);
+        let built = nodes.filter_map(|node| {
+            let base = self.base_of(node)?.name.clone();
+            Some((node.name.clone(), Goal { base, pull: None }))
+        });
+        let mut goals: Goals = built.collect();
+        // This is no guess.
+        goals.extend(
+            self.pulls
+                .links()
+                .into_iter()
+                .zip(&self.pulls.open)
+                .map(|(link, pull)| {
+                    let goal = Goal {
+                        base: link.base,
+                        pull: Some(pull.number),
+                    };
+                    (link.branch, goal)
+                }),
+        );
+        goals
     }
 
     /// Shows the changes of a branch, in the worktree it is checked out in if
     /// there is one.
     pub(crate) fn review(&mut self, name: &str, cx: &mut Context<Self>) {
-        let node = self.named(name);
-        let Some(base) = node.and_then(|node| self.review_base(&node)) else {
+        let Some(node) = self.named(name) else {
+            return;
+        };
+        let Some(base) = self.base_of(&node).map(|base| base.name.clone()) else {
             return;
         };
         match self.tree_of(name).map(|tree| tree.path.clone()) {
-            Some(tree) => cx.emit(MapEvent::Review(tree, base)),
+            Some(tree) => cx.emit(MapEvent::Review(tree)),
             None => {
-                let (Some(node), Base::Branch { base, .. }) = (self.named(name), base) else {
-                    return;
-                };
                 let revision = match &node.remote {
                     Some(remote) if !node.local => format!("{remote}/{name}"),
                     _ => format!("refs/heads/{name}"),

@@ -3,20 +3,27 @@
 //! edited and close with it, so nothing happens to the files being worked on.
 
 use crate::branches::ago;
-use crate::command::Command;
-use crate::project::{Base, ChangedFile, CommitChanges, Neighbours, Whole, short};
+use crate::project::{ChangedFile, CommitChanges, Neighbours, Whole};
 use crate::theme::{self, rgb, ui};
-use crate::window::{VersoWindow, command_icon, ellipsis, hint, icon, icon_segment, muted, warn};
-use gpui::{Context, FontWeight, IntoElement, SharedString, Task, Window, div, prelude::*, px};
+use crate::window::{VersoWindow, muted, warn};
+use gpui::{Context, FontWeight, IntoElement, SharedString, Task, Window, div, prelude::*};
 use verso_core::RepoPath;
-use verso_git::Commit;
+use verso_git::{Commit, Oid};
 
 /// The commit on screen, if there is one instead of the working tree.
 pub(crate) struct Shown {
     pub changes: Option<CommitChanges>,
     /// The tab to come back to.
     back: Option<usize>,
+    /// What the reader asked for, until it was read.
+    pub coming: Option<Coming>,
     reading: Task<()>,
+}
+
+pub(crate) enum Coming {
+    Commit(Oid),
+    /// Another branch, or a commit by its name.
+    Other,
 }
 
 impl Default for Shown {
@@ -24,6 +31,7 @@ impl Default for Shown {
         Self {
             changes: None,
             back: None,
+            coming: None,
             reading: Task::ready(()),
         }
     }
@@ -52,17 +60,20 @@ impl VersoWindow {
         if shown.is_some_and(|c| c.commit.oid == commit.oid && c.branch.is_none()) {
             // An earlier request must not replace it any more.
             self.commit.reading = Task::ready(());
+            self.commit.coming = None;
             self.show_files(self.changes_panel, cx);
             self.open_from_commit(path.as_ref(), cx);
             return;
         }
         let repository = self.repository.clone();
+        let coming = Coming::Commit(commit.oid.clone());
         self.show_read(
             move || CommitChanges::read(&repository, commit),
             path,
             window,
             cx,
         );
+        self.commit.coming = Some(coming);
     }
 
     /// Shows everything on a branch, which need not be checked out.
@@ -91,12 +102,15 @@ impl VersoWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit.coming = Some(Coming::Other);
+        self.show_files(self.changes_panel, cx);
         let read = cx.background_executor().spawn(async move { read() });
         self.commit.reading = cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
             // Fails only if the window has closed.
             let _ = this.update_in(cx, |this, window, cx| match read {
                 Ok(changes) => {
+                    this.commit.coming = None;
                     match &this.commit.changes {
                         Some(_) => this.close_commit_tabs(),
                         None => this.commit.back = this.current_id(),
@@ -106,12 +120,12 @@ impl VersoWindow {
                     this.follow_progress(cx);
                     this.open_from_commit(path.as_ref(), cx);
                 }
-                Err(error) => warn(
-                    "These commits could not be read",
-                    &error.to_string(),
-                    window,
-                    cx,
-                ),
+                Err(error) => {
+                    this.commit.coming = None;
+                    cx.notify();
+                    let error = error.to_string();
+                    warn("These commits could not be read", &error, window, cx);
+                }
             });
         });
     }
@@ -127,6 +141,7 @@ impl VersoWindow {
     /// Goes back to the changes in the working tree.
     pub(crate) fn leave_commit(&mut self, cx: &mut Context<Self>) {
         self.commit.reading = Task::ready(());
+        self.commit.coming = None;
         if self.commit.changes.take().is_none() {
             return;
         }
@@ -212,72 +227,6 @@ impl VersoWindow {
         })
         .detach();
     }
-
-    /// Says what the changes below it are, and leads to those of commits.
-    pub(crate) fn commit_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let shown = self.commit.changes.as_ref();
-        let label = match (shown, &self.snapshot) {
-            (Some(shown), _) => shown.name(),
-            (None, None) => String::new(),
-            (None, Some(snapshot)) => match (&snapshot.base, snapshot.main) {
-                (Base::Branch { base, .. }, _) => format!("Changes since {base}"),
-                (Base::MainBranch, Some(main)) => format!("Changes since {main}"),
-                (Base::LastLook(_), _) => "New since your last look".to_owned(),
-                (Base::From(commit), _) => format!("Everything from {} on", short(commit)),
-                _ => "Uncommitted changes".to_owned(),
-            },
-        };
-        let choose = div()
-            .id("choose-commit")
-            .flex_1()
-            .min_w_0()
-            .h(ui(24.))
-            .px(ui(6.))
-            .flex()
-            .items_center()
-            .gap_2()
-            .rounded(px(4.))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::HOVERED)))
-            .child(ellipsis(label))
-            .child(icon("chevron-down", 14., theme::MUTED));
-        let choose =
-            hint(choose, Command::ShowCommit).on_click(cx.listener(|this, _, window, cx| {
-                this.run(Command::ShowCommit, window, cx);
-            }));
-        let mut step = |icon, command, earlier| {
-            match self.can_step(earlier) {
-                true => command_icon(icon, command, false, cx),
-                false => hint(icon_segment(command.id(), icon, false), command)
-                    .opacity(0.35)
-                    .cursor_default(),
-            }
-            .px(ui(5.))
-            .rounded(px(4.))
-        };
-        let earlier = step("chevron-left", Command::EarlierCommit, true);
-        let later = step("chevron-right", Command::LaterCommit, false);
-        let bar = div()
-            .flex_none()
-            .h(ui(32.))
-            .px(ui(6.))
-            .flex()
-            .items_center()
-            .child(choose)
-            .child(earlier)
-            .child(later)
-            .children(shown.map(|_| {
-                let close = command_icon("x", Command::ShowWorkingTree, false, cx);
-                close.px(ui(5.)).rounded(px(4.))
-            }));
-        div()
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(theme::BORDER))
-            .child(bar)
-            .children(shown.map(about))
-            .children(self.progress_bar(cx))
-    }
 }
 
 /// Undoes the line breaks that only keep the lines of a message short, as the
@@ -301,11 +250,11 @@ fn joined(message: &str) -> String {
 }
 
 /// The title, author, time and message of a commit.
-fn about(shown: &CommitChanges) -> impl IntoElement + use<> {
+pub(crate) fn about(shown: &CommitChanges) -> impl IntoElement + use<> {
     let commit = &shown.commit;
     let merge = commit.parents.len() > 1 && shown.branch.is_none();
     let title = match &shown.branch {
-        Some(branch) => format!("Compared with {}", branch.base),
+        Some(branch) => format!("{} \u{2192} {}", branch.name, branch.base),
         None => commit.title.clone(),
     };
     let message = SharedString::from(joined(&shown.message));
@@ -321,13 +270,21 @@ fn about(shown: &CommitChanges) -> impl IntoElement + use<> {
                 .truncate()
                 .text_size(ui(12.)),
         )
-        .children(merge.then(|| {
-            // Otherwise the many files would be a surprise.
+        .child({
+            let text = match &shown.branch {
+                Some(branch) => format!(
+                    "Everything since it left {}. Not checked out here.",
+                    branch.base
+                ),
+                // Otherwise the many files would be a surprise.
+                None if merge => "A merge: these are all the changes it brought in.".to_owned(),
+                None => "Compared with the commit before it".to_owned(),
+            };
             div()
                 .text_size(ui(12.))
                 .text_color(rgb(theme::MUTED))
-                .child("A merge: these are all the changes it brought in.")
-        }))
+                .child(text)
+        })
         .children((!message.is_empty()).then(|| {
             div()
                 // Another commit starts at the top again.
@@ -343,6 +300,7 @@ fn about(shown: &CommitChanges) -> impl IntoElement + use<> {
 mod tests {
     use super::*;
     use crate::code::tests::{git, open, settle};
+    use crate::command::Command;
     use crate::window::Files;
     use gpui::{TestAppContext, VisualTestContext};
     use std::path::Path;

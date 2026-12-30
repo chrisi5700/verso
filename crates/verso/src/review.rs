@@ -1,16 +1,14 @@
-//! How much of what is on screen has been reviewed, and up to which commit the
-//! reader has looked at everything.
+//! How much of what is on screen has been reviewed.
 
 use crate::command::Command;
 use crate::document::Document;
-use crate::project::{ChangedFile, CommitChanges, short};
-use crate::reviewed::{Fingerprint, Reviewed};
+use crate::project::ChangedFile;
+use crate::reviewed::Fingerprint;
 use crate::theme::{self, rgb, ui};
-use crate::window::{VersoWindow, command_button, count, ellipsis, muted, segments, warn};
+use crate::window::{VersoWindow, command_button, ellipsis, segments, warn};
 use gpui::{Context, IntoElement, Task, Window, div, prelude::*};
 use std::collections::HashMap;
 use std::sync::Arc;
-use verso_git::{Oid, Repository, Result};
 
 /// Files read before the result is shown.
 const AT_ONCE: usize = 16;
@@ -20,7 +18,6 @@ pub(crate) struct Progress {
     /// By the version of the file.
     known: HashMap<Fingerprint, Arc<[Fingerprint]>>,
     reading: Task<()>,
-    looking: Task<()>,
 }
 
 impl Default for Progress {
@@ -28,7 +25,6 @@ impl Default for Progress {
         Self {
             known: HashMap::new(),
             reading: Task::ready(()),
-            looking: Task::ready(()),
         }
     }
 }
@@ -61,8 +57,6 @@ impl VersoWindow {
                     return;
                 }
             }
-            // Fails only if the window has closed.
-            let _ = this.update(cx, |this, cx| this.note_look(cx));
         });
     }
 
@@ -107,7 +101,6 @@ impl VersoWindow {
             let error = error.to_string();
             warn("The marks could not be saved", &error, window, cx);
         }
-        self.note_look(cx);
         cx.notify();
     }
 
@@ -129,173 +122,33 @@ impl VersoWindow {
         }
     }
 
-    /// Remembers how far the reader has looked. That is as far as what is on
-    /// screen if all of it is reviewed and nothing before it is left out, or
-    /// up to the last commit if they reviewed the changes before they were
-    /// committed.
-    pub(crate) fn note_look(&mut self, cx: &mut Context<Self>) {
-        let done = self.progress().is_some_and(|(done, all)| done == all);
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            return;
-        };
-        let looked = snapshot.looked.clone();
-        let Some(looked) = looked.filter(|looked| *looked != snapshot.head) else {
-            return;
-        };
-        let (start, end) = match &self.commit.changes {
-            Some(shown) => (shown.start.clone(), shown.commit.oid.clone()),
-            None => (snapshot.start.clone(), snapshot.head.clone()),
-        };
-        let head = snapshot.head.clone();
-        let branch = snapshot.branch.clone().unwrap_or_default();
-        let (repository, reviewed) = (self.repository.clone(), self.reviewed.clone());
-        let check: Task<Result<Option<Oid>>> = cx.background_executor().spawn(async move {
-            if done && goes_on(&repository, &looked, (&start, &end), &head)? {
-                return Ok(Some(end));
-            }
-            let known = is_known(&repository, &looked, &head, &reviewed)?;
-            Ok(known.then_some(head))
-        });
-        self.progress.looking = cx.spawn(async move |this, cx| {
-            let Ok(Some(to)) = check.await else {
-                return;
-            };
-            // Fails only if the window has closed.
-            let _ = this.update(cx, |this, cx| {
-                // It is only a convenience, so a failure is not worth a message.
-                let _ = this.reviewed.set_looked(&branch, to.as_str());
-                this.watch(cx);
-            });
-        });
-    }
-
-    /// Notes where to begin on a branch that was not looked at before: with
-    /// its own commits.
-    pub(crate) fn begin_looking(&mut self) {
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        if snapshot.looked.is_none() {
-            let start = snapshot.fork.as_ref().unwrap_or(&snapshot.head);
-            let branch = snapshot.branch.as_deref().unwrap_or_default();
-            let _ = self.reviewed.set_looked(branch, start.as_str());
-        }
-    }
-
-    /// Says what is new and how much is reviewed.
+    /// Says how much is reviewed.
     pub(crate) fn progress_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let new = self.snapshot.as_ref().map_or(0, |s| s.new_commits);
-        // Beside another commit or branch it would seem to be about that.
-        let here = self.commit.changes.is_none() && self.can_show_new();
-        let new = here.then(|| {
-            let commits = match new {
-                crate::project::Snapshot::MOST_NEW => format!("At least {new} new commits"),
-                new => count(new, "new commit"),
-            };
-            div()
-                .id("new-commits")
-                .cursor_pointer()
-                .text_color(rgb(theme::LINK))
-                .hover(|text| text.underline())
-                .child(format!("{commits} since your last look"))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.run(Command::ShowNew, window, cx);
-                }))
-        });
-        let progress = self.progress().filter(|(_, all)| *all > 0);
-        let progress = progress.map(|(done, all)| {
-            let text = match done {
-                _ if done == all => "Everything is reviewed".to_owned(),
-                _ => format!("{done} of {all} reviewed"),
-            };
-            let mark = (done < all)
-                .then(|| segments().child(command_button("Mark all", Command::MarkAll, false, cx)));
+        let text = match self.progress() {
+            None => "Reading the changes".to_owned(),
+            Some((_, 0)) => return None,
+            Some((done, all)) if done == all => "Everything is reviewed".to_owned(),
+            Some((done, all)) => format!("{done} of {all} reviewed"),
+        };
+        let mark = self
+            .can_run(Command::MarkAll, cx)
+            .then(|| segments().child(command_button("Mark all", Command::MarkAll, false, cx)));
+        Some(
             div()
                 .min_h(ui(26.))
                 .flex()
                 .items_center()
                 .child(ellipsis(text).text_color(rgb(theme::MUTED)))
-                .children(mark)
-        });
-        let whole = self.commit.changes.as_ref().filter(|c| c.branch.is_none());
-        let from = whole.filter(|_| self.can_run(Command::ShowFrom, cx));
-        let from = from.map(|shown| {
-            div()
-                .id("from-commit")
-                .cursor_pointer()
-                .text_color(rgb(theme::LINK))
-                .hover(|text| text.underline())
-                .child(format!("Everything from {} on", short(&shown.commit.oid)))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.run(Command::ShowFrom, window, cx);
-                }))
-        });
-        let empty = new.is_none() && progress.is_none() && from.is_none();
-        let reading = (self.progress().is_none()).then(|| muted("Reading the changes"));
-        (!empty || reading.is_some()).then(|| {
-            div()
-                .px_3()
-                .pb_2()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_size(ui(12.))
-                .children(from)
-                .children(new)
-                .children(progress)
-                .children(reading)
-        })
+                .children(mark),
+        )
     }
-}
-
-/// Whether having seen everything from `start` to `end` moves the place up to
-/// which the reader has looked, without passing over other commits.
-fn goes_on(
-    repository: &Repository,
-    looked: &Oid,
-    (start, end): (&Oid, &Oid),
-    head: &Oid,
-) -> Result<bool> {
-    // Another branch says nothing about this one.
-    if repository.merge_base(end, head)? != *end {
-        return Ok(false);
-    }
-    let seen = repository.merge_base(looked, end)?;
-    if seen == *end {
-        return Ok(false);
-    }
-    let from_the_first = *start == repository.empty_tree()?;
-    Ok(from_the_first || repository.merge_base(start, &seen)? == *start)
-}
-
-/// Whether everything committed since the last look was reviewed already.
-fn is_known(
-    repository: &Repository,
-    looked: &Oid,
-    head: &Oid,
-    reviewed: &Reviewed,
-) -> Result<bool> {
-    // The commit looked at may have been replaced since.
-    let start = repository.merge_base(looked, head)?;
-    if start == *head {
-        return Ok(false);
-    }
-    let files = CommitChanges::files(repository, &start, head)?;
-    // Most often the first file already says no.
-    Ok(files.iter().all(|file| {
-        let changes = Document::fingerprints(repository, file);
-        match changes.is_empty() {
-            true => reviewed.contains(file.fingerprint()),
-            false => changes.into_iter().all(|change| reviewed.contains(change)),
-        }
-    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::code::tests::{git, open, settle};
-    use crate::project::{Base, Whole};
+    use crate::project::Whole;
     use crate::window::REFRESH;
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use std::path::Path;
@@ -324,86 +177,24 @@ mod tests {
     }
 
     #[gpui::test]
-    fn reviewed_work_stays_reviewed_and_only_new_commits_are_shown(cx: &mut TestAppContext) {
+    fn reviewed_work_stays_reviewed_when_it_is_committed(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let (view, cx) = open(root, ["one\n", "two\n"], cx);
         refresh(cx);
-        let state = |cx: &mut VisualTestContext| {
+        run(&view, cx, Command::MarkAll);
+        commit(root, "a.txt", "two\n");
+        commit(root, "b.txt", "new\n");
+        refresh(cx);
+        view.read_with(cx, |view, _| assert_eq!(view.progress(), Some((0, 0))));
+        // One commit at a time.
+        for (name, done) in [("b.txt", 0), ("a.txt", 1)] {
+            run(&view, cx, Command::EarlierCommit);
             view.read_with(cx, |view, _| {
-                let new = view.snapshot.as_ref().unwrap().new_commits;
-                (view.progress(), new)
-            })
-        };
-        assert_eq!(state(cx), (Some((0, 1)), 0));
-        run(&view, cx, Command::MarkAll);
-        assert_eq!(state(cx), (Some((1, 1)), 0));
-
-        // What was reviewed is committed, and more is done after it.
-        commit(root, "a.txt", "two\n");
-        commit(root, "b.txt", "new\n");
-        refresh(cx);
-        assert_eq!(state(cx), (Some((0, 0)), 2));
-        run(&view, cx, Command::ShowNew);
-        view.read_with(cx, |view, _| assert_eq!(names(view), ["a.txt", "b.txt"]));
-        assert_eq!(state(cx), (Some((1, 2)), 2));
-
-        // Having seen the rest, nothing is new. The list stays.
-        run(&view, cx, Command::MarkAll);
-        assert_eq!(state(cx), (Some((2, 2)), 0));
-
-        // One commit alone does not stand for those before it.
-        commit(root, "c.txt", "new\n");
-        commit(root, "d.txt", "new\n");
-        refresh(cx);
-        run(&view, cx, Command::EarlierCommit);
-        view.read_with(cx, |view, _| assert_eq!(names(view), ["d.txt"]));
-        run(&view, cx, Command::MarkAll);
-        assert_eq!(state(cx), (Some((1, 1)), 2));
-        run(&view, cx, Command::EarlierCommit);
-        // Together they do.
-        run(&view, cx, Command::MarkAll);
-        assert_eq!(state(cx), (Some((1, 1)), 0));
-
-        // The commit itself is part of everything from it on.
-        run(&view, cx, Command::ShowFrom);
-        view.read_with(cx, |view, _| {
-            assert!(view.commit.changes.is_none());
-            assert_eq!(names(view), ["c.txt", "d.txt"]);
-        });
-        assert_eq!(state(cx), (Some((2, 2)), 0));
-    }
-
-    #[gpui::test]
-    fn commits_of_reviewed_work_are_not_new(cx: &mut TestAppContext) {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let (view, cx) = open(root, ["one\n", "two\n"], cx);
-        std::fs::write(root.join("b.txt"), "new\n").unwrap();
-        refresh(cx);
-        run(&view, cx, Command::MarkAll);
-        let new = |cx: &mut VisualTestContext| {
-            refresh(cx);
-            view.read_with(cx, |view, _| view.snapshot.as_ref().unwrap().new_commits)
-        };
-        // One commit at a time, with nobody opening them.
-        commit(root, "a.txt", "two\n");
-        assert_eq!(new(cx), 0);
-        commit(root, "b.txt", "new\n");
-        assert_eq!(new(cx), 0);
-        // Committed with one more change, it has to be looked at.
-        std::fs::write(root.join("a.txt"), "three\n").unwrap();
-        refresh(cx);
-        run(&view, cx, Command::MarkAll);
-        std::fs::write(root.join("c.txt"), "unseen\n").unwrap();
-        git(root, &["add", "."]);
-        git(root, &["commit", "-qm", "Both"]);
-        assert_eq!(new(cx), 1);
-        // So does what was not reviewed at all, on top of what was.
-        run(&view, cx, Command::ShowNew);
-        view.read_with(cx, |view, _| assert_eq!(view.progress(), Some((1, 2))));
-        run(&view, cx, Command::MarkAll);
-        assert_eq!(new(cx), 0);
+                assert_eq!(names(view), [name]);
+                assert_eq!(view.progress(), Some((done, 1)));
+            });
+        }
     }
 
     #[gpui::test]
@@ -445,21 +236,12 @@ mod tests {
             view.show_branch(branch, None, window, cx);
         });
         refresh(cx);
-        view.read_with(cx, |view, cx| {
+        view.read_with(cx, |view, _| {
             assert_eq!(names(view), ["x.txt", "y.txt"]);
             assert_eq!(view.file().unwrap().path.to_string(), "x.txt");
-            assert!(!view.can_run(Command::ShowFrom, cx));
         });
         assert!(!root.join("x.txt").exists());
-        // Another branch says nothing about what is new on this one.
         run(&view, cx, Command::MarkAll);
-        view.read_with(cx, |view, _| {
-            assert_eq!(view.progress(), Some((2, 2)));
-            let snapshot = view.snapshot.as_ref().unwrap();
-            assert_eq!(
-                (snapshot.new_commits, &snapshot.base),
-                (1, &Base::LastCommit)
-            );
-        });
+        view.read_with(cx, |view, _| assert_eq!(view.progress(), Some((2, 2))));
     }
 }

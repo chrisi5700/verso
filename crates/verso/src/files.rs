@@ -744,6 +744,7 @@ impl VersoWindow {
                 let row = list_row(("tree", index), open)
                     .debug_selector(|| "changed-file".into())
                     .pl(indent(*depth) + ui(20.))
+                    .children(change.and_then(|_| self.tick(path, index, cx)))
                     .child(file_icon(name))
                     .child(ellipsis(name.clone()))
                     .children(done.then(check_mark))

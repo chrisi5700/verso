@@ -1,7 +1,9 @@
 use crate::command::{Query, run, run_with_input};
 use crate::{ChangeSet, Content, Error, FileVersion, Oid, Result, Status, diff, status};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use verso_core::RepoPath;
 
 const SYMLINK: u32 = 0o120000;
@@ -55,6 +57,7 @@ pub struct Repository {
     root: PathBuf,
     /// Whether Git knew the folder when it was opened.
     known: bool,
+    merge_bases: Arc<Mutex<HashMap<(Oid, Oid), Oid>>>,
 }
 
 /// Why Git cannot be used in a folder.
@@ -67,13 +70,21 @@ pub enum NoGit {
 }
 
 impl Repository {
+    fn at(root: PathBuf, known: bool) -> Self {
+        Self {
+            root,
+            known,
+            merge_bases: Arc::default(),
+        }
+    }
+
     /// Finds the working tree containing `path`.
     pub fn discover(path: &Path) -> Result<Self> {
         let mut root = run(path, Query::RevParse, ["--show-toplevel"])?;
         root.pop_if(|byte| *byte == b'\n');
         let root = RepoPath::new(root);
         match root.to_path() {
-            Some(root) => Ok(Self { root, known: true }),
+            Some(root) => Ok(Self::at(root, true)),
             None => Err(Error::InvalidPath(root)),
         }
     }
@@ -86,7 +97,7 @@ impl Repository {
                 return Err(error);
             }
             let root = as_git_writes(path).map_err(Error::Spawn)?;
-            Ok(Self { root, known: false })
+            Ok(Self::at(root, false))
         })
     }
 
@@ -196,10 +207,23 @@ impl Repository {
         parse_oid(Query::HashObject, &tree)
     }
 
-    /// The commit where `a` and `b` diverged.
+    /// The commit where `a` and `b` diverged. That never changes, so it is
+    /// remembered.
     pub fn merge_base(&self, a: &Oid, b: &Oid) -> Result<Oid> {
+        if a == b {
+            return Ok(a.clone());
+        }
+        let key = (a.clone(), b.clone());
+        let known = self.merge_bases.lock().ok();
+        if let Some(known) = known.and_then(|known| known.get(&key).cloned()) {
+            return Ok(known);
+        }
         let output = run(&self.root, Query::MergeBase, [a.as_str(), b.as_str()])?;
-        parse_oid(Query::MergeBase, &output)
+        let found = parse_oid(Query::MergeBase, &output)?;
+        if let Ok(mut known) = self.merge_bases.lock() {
+            known.insert(key, found.clone());
+        }
+        Ok(found)
     }
 
     pub fn status(&self) -> Result<Status> {

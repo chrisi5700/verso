@@ -9,6 +9,7 @@ use crate::code::{CodePane, Pane, check_mark};
 use crate::command::{ChooseDebugger, ChooseMode, Command, Group, OpenRecent, Run};
 use crate::comments::{Comments, selected_lines};
 use crate::commit::Shown;
+use crate::compare::Look;
 use crate::debug::Hover;
 use crate::files::{FileActions, What};
 use crate::find::Find;
@@ -17,8 +18,9 @@ use crate::language::Languages;
 use crate::map::MapView;
 #[cfg(test)]
 use crate::model_settings::ModelSettings;
+use crate::new_commit::NewCommit;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
-use crate::project::{Base, ChangedFile, GitState, Snapshot, short};
+use crate::project::{Base, ChangedFile, GitState, Goals, Snapshot, short};
 use crate::recent;
 use crate::remote::{self, RemotePage};
 use crate::review::Progress;
@@ -92,7 +94,7 @@ pub enum Files {
 }
 
 impl Files {
-    fn shows_changes(self) -> bool {
+    pub(crate) fn shows_changes(self) -> bool {
         matches!(self, Self::List | Self::Tree | Self::Purpose)
     }
 }
@@ -161,7 +163,11 @@ pub struct VersoWindow {
     pub(crate) snapshot: Option<Snapshot>,
     pub(crate) commit: Shown,
     problem: Option<SharedString>,
-    preferred_base: Option<Base>,
+    /// What the working tree is compared with.
+    pub(crate) base: Base,
+    /// What other branches go into, as it was when that was last read.
+    goals: Goals,
+    pub(crate) new_commit: NewCommit,
     pub(crate) tabs: Vec<FileTab>,
     pub(crate) current: usize,
     /// The number given to the last tab.
@@ -281,7 +287,9 @@ impl VersoWindow {
             snapshot: None,
             commit: Shown::default(),
             problem: None,
-            preferred_base: None,
+            base: Base::default(),
+            goals: Goals::new(),
+            new_commit: NewCommit::new(window, cx),
             tabs: Vec::new(),
             current: 0,
             last_id: 0,
@@ -336,7 +344,13 @@ impl VersoWindow {
     }
 
     /// Uses the map that all worktrees of the repository share.
-    pub(crate) fn set_map(&mut self, map: Entity<MapView>) {
+    pub(crate) fn set_map(&mut self, map: Entity<MapView>, cx: &mut Context<Self>) {
+        cx.observe(&map, |this, map, cx| {
+            if this.goals != map.read(cx).goals() {
+                this.watch(cx);
+            }
+        })
+        .detach();
         self.map = Some(map);
     }
 
@@ -375,12 +389,10 @@ impl VersoWindow {
         }
     }
 
-    /// Shows the changes of the branch since it left `base`.
-    pub(crate) fn review(&mut self, base: Base, cx: &mut Context<Self>) {
+    /// Shows the changes of the branch since it left the one it goes into.
+    pub(crate) fn review(&mut self, cx: &mut Context<Self>) {
         self.map_open = false;
-        self.set_base(base, cx);
-        self.show_files(self.changes_panel, cx);
-        cx.notify();
+        self.set_base(Base::Branch, cx);
     }
 
     /// Opens a file, now or once it is known which there are.
@@ -395,8 +407,10 @@ impl VersoWindow {
 
     fn show_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repository = self.repository.clone();
-        self.map
-            .get_or_insert_with(|| cx.new(|cx| MapView::new(repository, window, cx)));
+        if self.map.is_none() {
+            let map = cx.new(|cx| MapView::new(repository, window, cx));
+            self.set_map(map, cx);
+        }
         self.map_open = true;
         self.focus.focus(window, cx);
         cx.notify();
@@ -439,7 +453,6 @@ impl VersoWindow {
     /// Reads the repository now and then regularly.
     pub(crate) fn watch(&mut self, cx: &mut Context<Self>) {
         let repository = self.repository.clone();
-        let base = self.preferred_base.clone();
         self.watching = cx.spawn(async move |this, cx| {
             let root = repository.root().to_owned();
             // Tests move a clock of their own, which files know nothing of.
@@ -460,14 +473,18 @@ impl VersoWindow {
             }
             loop {
                 let started = Instant::now();
-                let (repository, base) = (repository.clone(), base.clone());
-                let looked = this.update(cx, |this, _| this.reviewed.looked().clone());
-                let Ok(looked) = looked else {
+                let repository = repository.clone();
+                let wanted = this.update(cx, |this, cx| {
+                    let map = this.map.as_ref();
+                    this.goals = map.map_or_else(Goals::new, |map| map.read(cx).goals());
+                    (this.base, this.goals.clone())
+                });
+                let Ok((base, goals)) = wanted else {
                     return;
                 };
                 let read = cx
                     .background_executor()
-                    .spawn(async move { Snapshot::read(&repository, base, &looked) })
+                    .spawn(async move { Snapshot::read(&repository, base, &goals) })
                     .await;
                 let updated = this.update(cx, |this, cx| {
                     settings::reload(cx);
@@ -558,7 +575,6 @@ impl VersoWindow {
         let start = snapshot.files.first();
         let start = start.filter(|_| first && !self.map_open).cloned();
         self.snapshot = Some(snapshot);
-        self.begin_looking();
         self.arrange();
         self.follow_changes(cx);
         self.follow_progress(cx);
@@ -661,20 +677,6 @@ impl VersoWindow {
         cx.notify();
     }
 
-    /// Whether there are commits the reader has not seen, and others on screen.
-    pub(crate) fn can_show_new(&self) -> bool {
-        let new = self.snapshot.as_ref().is_some_and(|s| s.new_commits > 0);
-        let base = self.snapshot.as_ref().map(|s| &s.base);
-        let on = matches!(base, Some(Base::LastLook(_))) && self.commit.changes.is_none();
-        new && !on
-    }
-
-    fn set_base(&mut self, base: Base, cx: &mut Context<Self>) {
-        self.preferred_base = Some(base);
-        self.leave_commit(cx);
-        self.watch(cx);
-    }
-
     /// Whether the text of a file is on screen.
     pub(crate) fn reads_code(&self) -> bool {
         self.shows_file() && !self.code().is_rendered()
@@ -740,14 +742,13 @@ impl VersoWindow {
             Command::SearchFiles | Command::GoToSymbol => self.snapshot.is_some(),
             Command::MarkReviewed => self.reads_code() && self.code().has_changes(),
             Command::GoToFile => self.snapshot.is_some(),
-            Command::CompareWithLastCommit => self.snapshot.is_some() && self.no_git().is_none(),
-            Command::CompareWithMain => self.snapshot.as_ref().is_some_and(|s| s.main.is_some()),
-            Command::ShowNew => self.can_show_new(),
+            Command::ShowUncommitted => self.snapshot.is_some() && self.no_git().is_none(),
+            Command::ShowBranch => self.snapshot.as_ref().is_some_and(|s| s.fork.is_some()),
+            Command::ShowCommits => self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| !s.commits.is_empty()),
             Command::MakeRepository => self.no_git() == Some(&NoGit::Missing),
-            Command::ShowFrom => {
-                let shown = self.commit.changes.as_ref();
-                shown.is_some_and(|c| c.neighbours.last || c.neighbours.later.is_some())
-            }
             Command::MarkAll => self.progress().is_some_and(|(done, all)| done < all),
             Command::EarlierCommit => self.can_step(true),
             Command::LaterCommit => self.can_step(false),
@@ -823,8 +824,6 @@ impl VersoWindow {
 
     /// Whether a command chooses what is already chosen.
     fn is_on(&self, command: Command) -> bool {
-        let base = self.snapshot.as_ref().map(|s| &s.base);
-        let base = base.filter(|_| self.commit.changes.is_none());
         match command {
             Command::LayoutCode => self.layout == Layout::Code,
             Command::LayoutBoth => self.layout == Layout::Both,
@@ -838,8 +837,9 @@ impl VersoWindow {
             Command::OldCodeBelow => self.code().mode() == Mode::Below,
             Command::OldCodeInPlace => self.code().mode() == Mode::InPlace,
             Command::OldCodeUnfolded => self.code().mode() == Mode::Unfolded,
-            Command::CompareWithLastCommit => base == Some(&Base::LastCommit),
-            Command::CompareWithMain => base == Some(&Base::MainBranch),
+            Command::ShowUncommitted => self.look() == Look::Uncommitted,
+            Command::ShowBranch => self.look() == Look::Branch,
+            Command::ShowCommits => self.look() == Look::Commits,
             _ => false,
         }
     }
@@ -888,6 +888,10 @@ impl VersoWindow {
             Command::MakeRepository => self.make_repository(window, cx),
             // The map says what is missing.
             Command::ShowCommit if self.no_git().is_some() => self.show_map(window, cx),
+            // The map commits to the branch that is selected there.
+            Command::Commit if !self.map_open && self.no_git().is_none() => {
+                self.start_commit(window, cx);
+            }
             Command::Commit
             | Command::NewBranch
             | Command::Fetch
@@ -1060,20 +1064,9 @@ impl VersoWindow {
             Command::OldCodeUnfolded => {
                 settings::set(None, "old-code", Some("unfolded".into()), cx)
             }
-            Command::CompareWithLastCommit => self.set_base(Base::LastCommit, cx),
-            Command::CompareWithMain => self.set_base(Base::MainBranch, cx),
-            Command::ShowNew => {
-                let looked = self.snapshot.as_ref().and_then(|s| s.looked.clone());
-                if let Some(looked) = looked {
-                    self.review(Base::LastLook(looked), cx);
-                }
-            }
-            Command::ShowFrom => {
-                let shown = self.commit.changes.as_ref();
-                if let Some(commit) = shown.map(|shown| shown.commit.oid.clone()) {
-                    self.review(Base::From(commit), cx);
-                }
-            }
+            Command::ShowUncommitted => self.set_base(Base::LastCommit, cx),
+            Command::ShowBranch => self.set_base(Base::Branch, cx),
+            Command::ShowCommits => self.show_commits(window, cx),
             Command::MarkAll => self.mark_all("", window, cx),
             Command::ShowCommit => self.open_palette(Kind::Commits, window, cx),
             Command::EarlierCommit => self.step(true, window, cx),
@@ -1177,7 +1170,6 @@ impl VersoWindow {
             Some(next) if on => self.code_mut().select(next),
             None if on => {
                 self.next_open_file(cx);
-                self.note_look(cx);
             }
             _ => {}
         }
@@ -1568,6 +1560,7 @@ impl VersoWindow {
         let target = file.clone();
         let row = list_row(("file", index), open)
             .debug_selector(|| "changed-file".into())
+            .children(self.tick(&file.path, index, cx))
             .child(file_icon(&name))
             .child(
                 div()
@@ -1597,6 +1590,18 @@ impl VersoWindow {
         self.file_menu(row, file.path.clone(), Some(file), cx)
     }
 
+    /// Says what the marks in the tree of all files are about.
+    fn tree_note(&self) -> String {
+        let files = self.working_files().len();
+        let snapshot = self.snapshot.as_ref();
+        let fork = snapshot.and_then(|s| s.fork.as_ref().filter(|_| s.base == Base::Branch));
+        match fork {
+            Some(fork) => format!("{files} changed since {}", fork.base),
+            None if files == 0 => String::new(),
+            None => format!("{files} uncommitted"),
+        }
+    }
+
     fn panel_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let title = match self.panel {
             Files::All => "Files",
@@ -1613,9 +1618,6 @@ impl VersoWindow {
                 .child(button("list-tree", Command::ChangesAsTree, cx))
                 .child(button("shapes", Command::ChangesByPurpose, cx))
         });
-        let has_changes = self.panel.shows_changes() && self.no_git().is_none();
-        let commit = has_changes
-            .then(|| button("git-commit-horizontal", Command::Commit, cx).rounded(px(4.)));
         div()
             .h(ui(34.))
             .flex_none()
@@ -1632,7 +1634,7 @@ impl VersoWindow {
                     // There is a button more beside the changes.
                     .then(|| match self.panel.shows_changes() {
                         true => muted(self.files().len().to_string()),
-                        false => muted(format!("{} changed", self.files().len())),
+                        false => muted(self.tree_note()),
                     }),
                 ),
             )
@@ -1641,7 +1643,6 @@ impl VersoWindow {
                     .child(button("plus", Command::AddFunctionBreakpoint, cx))
                     .child(button("circle-off", Command::MuteBreakpoints, cx))
             }))
-            .children(commit)
             .children(views)
     }
 
@@ -1676,7 +1677,9 @@ impl VersoWindow {
             .border_r_1()
             .border_color(rgb(theme::BORDER))
             .child(self.panel_header(cx))
-            .children((self.panel.shows_changes() && no_git.is_none()).then(|| self.commit_bar(cx)))
+            .children(
+                (self.panel.shows_changes() && no_git.is_none()).then(|| self.compare_bar(cx)),
+            )
             .children(offer)
             .children(results)
             .children(purposes)
@@ -1698,8 +1701,12 @@ impl VersoWindow {
                 .track_scroll(self.file_actions.scroll(self.panel))
                 .size_full()
                 .py_1();
-                self.file_area(list, cx)
+                let area = div().flex_1().min_h_0().flex().flex_col();
+                let old = self.panel.shows_changes() && self.is_reading_changes();
+                area.when(old, |area| area.opacity(0.4))
+                    .child(self.file_area(list, cx))
             }))
+            .children(self.commit_box(cx))
             .children(
                 (!search && !breakpoints)
                     .then(|| self.code().change_list(&self.reviewed, cx))
@@ -1933,14 +1940,9 @@ impl VersoWindow {
                         None => format!("{branch}, showing commit {}", short(&shown.commit.oid)),
                     };
                 }
-                let base = match (&snapshot.base, snapshot.main) {
-                    (Base::Branch { base, .. }, _) => base,
-                    (Base::MainBranch, Some(main)) => main,
-                    (Base::LastLook(_), _) => "what you last looked at",
-                    (Base::From(commit), _) => {
-                        return format!("{branch}, everything from {} on", short(commit));
-                    }
-                    _ => "last commit",
+                let base = match (snapshot.base, &snapshot.fork) {
+                    (Base::Branch, Some(fork)) => &fork.base,
+                    _ => "the last commit",
                 };
                 format!("{branch}, compared with {base}")
             }))

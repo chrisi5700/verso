@@ -108,6 +108,41 @@ impl Repository {
         Ok(branches)
     }
 
+    /// Where a branch is, here and on every remote, by its full name.
+    pub fn tips(&self, branch: &str) -> Result<Vec<(String, Oid)>> {
+        let wanted = [
+            format!("refs/heads/{branch}"),
+            format!("refs/remotes/{branch}"),
+            format!("refs/remotes/*/{branch}"),
+        ];
+        let format = "--format=%(refname)%00%(objectname)".to_owned();
+        let args = std::iter::once(format).chain(wanted);
+        let output = run(self.root(), Query::ForEachRef, args)?;
+        let output = String::from_utf8_lossy(&output);
+        let tips = output.lines().filter_map(|line| {
+            let (name, tip) = line.split_once('\0')?;
+            // Git also gives those in a folder of that name.
+            let exact = name.ends_with(&format!("/{branch}"));
+            match exact {
+                true => Some((name.to_owned(), Oid::parse(tip.as_bytes())?)),
+                false => None,
+            }
+        });
+        Ok(tips.collect())
+    }
+
+    /// The branch that a remote names as the one others start from.
+    pub fn default_branch(&self) -> Result<Option<String>> {
+        let args = ["--format=%(symref)", "refs/remotes/*/HEAD"];
+        let output = run(self.root(), Query::ForEachRef, args)?;
+        let output = String::from_utf8_lossy(&output);
+        let mut names = output.lines().filter_map(|line| {
+            let (_, name) = line.strip_prefix("refs/remotes/")?.split_once('/')?;
+            Some(name.to_owned())
+        });
+        Ok(names.next())
+    }
+
     /// The worktrees of this repository, the main one first.
     pub fn worktrees(&self) -> Result<Vec<Worktree>> {
         let output = run(self.root(), Query::WorktreeList, ["--porcelain", "-z"])?;

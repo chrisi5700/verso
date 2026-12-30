@@ -20,8 +20,11 @@ repositories with a million lines.
   only when you unfold it.
 - **Sort changes by purpose.** If one change set does three things, see it as
   three groups, such as "tabs for chats" and "store the key".
-- **Tick off what you have read.** The marks survive when lines move, and
-  "what is new" shows only what was added since your last look.
+- **See three things apart:** what is not committed, what the pull request
+  changes compared with the branch it goes into, and what each commit did.
+- **Commit from beside the code.** Tick the files, write a message, done.
+- **Tick off what you have read.** The marks survive when lines move or when
+  the change is committed.
 - **Comment on lines** and send all comments to the agent together.
 - **Look at any commit, or a whole branch or pull request**, without checking
   it out.
@@ -87,7 +90,7 @@ repositories with a million lines.
 | `Alt+I` | Ask on the side |
 | `Alt+C` | Comment on code |
 | `Alt+R` | Mark a change as reviewed |
-| `Alt+N` | Show what is new since your last look |
+| `Ctrl+Alt+C` | Commit |
 | `Ctrl+Shift+B` | Show branches and worktrees |
 | `Ctrl+Shift+R` | Run a program, test or command |
 

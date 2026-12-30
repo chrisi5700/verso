@@ -112,7 +112,7 @@ mod tests {
             assert!(view.panel == Files::All);
             assert!(view.can_run(Command::GoToFile, cx));
             assert!(view.can_run(Command::SearchFiles, cx));
-            assert!(!view.can_run(Command::CompareWithLastCommit, cx));
+            assert!(!view.can_run(Command::ShowUncommitted, cx));
             view.open_path(&"a.txt".into(), cx);
             view.run(Command::SelectAll, window, cx);
         });
