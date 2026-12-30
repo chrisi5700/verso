@@ -40,6 +40,7 @@ Everything below hangs off this, so it comes first.
 - [ ] Themes made for Zed, and Base16 ones.
 - [x] Where old code appears: below, in place or unfolded. Replaces the
       buttons above the code.
+- [x] Unfold the old lines of one change in place with a click.
 - [x] Shortcuts, with a warning when two actions share one.
 - [x] Language servers: `[[server]]` entries as in
       `crates/verso-lang/servers.toml`, only in the file so far.

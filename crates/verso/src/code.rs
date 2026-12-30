@@ -12,8 +12,8 @@ use crate::reviewed::Reviewed;
 use crate::runs::run_mark;
 use crate::theme::{self, line_height, rgb, ui};
 use crate::window::{
-    Mode, VersoWindow, command_button, command_icon, count, ellipsis, focused_notice, icon,
-    icon_segment, muted, segment, segments,
+    Mode, VersoWindow, command_button, command_icon, count, ellipsis, focused_notice, fold_icon,
+    icon, icon_segment, muted, segment, segments,
 };
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, FontWeight, IntoElement,
@@ -42,6 +42,7 @@ pub(crate) struct CodePane {
     swapped: bool,
     /// In [`Mode::Below`], whether the old version is put away.
     hidden: bool,
+    /// Changes whose old lines are shown between the new ones.
     unfolded: BTreeSet<usize>,
     pub current: usize,
     main: Listing,
@@ -77,6 +78,9 @@ pub(crate) enum Pane {
     Main,
     Old,
 }
+
+/// The old version, and which of its lines are unfolded in the new one.
+type Unfolded = Option<(Arc<String>, Vec<std::ops::Range<usize>>)>;
 
 enum Content {
     /// Opening a file. The reader is told only if it takes a while, because a
@@ -308,6 +312,7 @@ impl CodePane {
                 return false;
             }
         };
+        let unfolded = self.unfolded_lines();
         let after = &document.after;
         let disk = after.exists.then(|| after.buffer.text().clone());
         let earlier = std::mem::replace(&mut self.disk, disk.clone());
@@ -352,10 +357,11 @@ impl CodePane {
                 open.compare_with(base);
                 open.before.exists = document.before.exists;
             }
+            self.unfold_again(unfolded);
             self.lay_out();
             return true;
         }
-        self.blocks_changed();
+        self.blocks_changed(unfolded);
         false
     }
 
@@ -380,9 +386,11 @@ impl CodePane {
         };
         conflict.comparing = on;
         let text = if on { disk } else { conflict.base.clone() };
+        let unfolded = self.unfolded_lines();
         if let Some(document) = self.document_mut() {
             document.compare_with(text);
         }
+        self.unfold_again(unfolded);
         self.lay_out();
     }
 
@@ -416,25 +424,53 @@ impl CodePane {
     /// Takes in lines that were prepared again. Returns whether they fit the
     /// text as it is now.
     pub fn accept(&mut self, derived: Derived) -> bool {
+        let unfolded = self.unfolded_lines();
         let Some(document) = self.document_mut() else {
             return true;
         };
         let accepted = document.accept(derived);
         if accepted {
-            self.blocks_changed();
+            self.blocks_changed(unfolded);
         }
         accepted
     }
 
     /// Lays the file out after its changes were found again. Block numbers
     /// may mean something else now.
-    fn blocks_changed(&mut self) {
-        self.unfolded.clear();
+    fn blocks_changed(&mut self, unfolded: Unfolded) {
+        self.unfold_again(unfolded);
         if let Some(document) = self.document() {
             let last = document.blocks.len().saturating_sub(1);
             self.current = self.current.min(last);
         }
         self.lay_out();
+    }
+
+    fn unfolded_lines(&self) -> Unfolded {
+        let document = self.document()?;
+        let blocks = self.unfolded.iter();
+        let blocks = blocks.filter_map(|&block| document.blocks.get(block));
+        let lines = blocks.map(|block| block.before.start..block.before.end());
+        Some((document.before.buffer.text().clone(), lines.collect()))
+    }
+
+    /// Keeps the same old lines unfolded, unless the old version is another
+    /// one now.
+    fn unfold_again(&mut self, unfolded: Unfolded) {
+        self.unfolded.clear();
+        let Content::Ready(document) = &self.content else {
+            return;
+        };
+        let Some((_, lines)) = unfolded.filter(|(text, _)| text == document.before.buffer.text())
+        else {
+            return;
+        };
+        for (index, block) in document.blocks.iter().enumerate() {
+            let (start, end) = (block.before.start, block.before.end());
+            if lines.iter().any(|old| old.start < end && start < old.end) {
+                self.unfolded.insert(index);
+            }
+        }
     }
 
     /// Changes the new version.
@@ -539,8 +575,7 @@ impl CodePane {
             // A deleted file has only an old side to read.
             _ if !document.after.exists => View::Whole(Side::Before),
             Mode::InPlace if self.swapped => View::Whole(Side::Before),
-            Mode::Unfolded => View::Unfolded(&self.unfolded),
-            _ => View::Whole(Side::After),
+            _ => View::Unfolded(&self.unfolded),
         };
         self.main.set(document, view, &self.notes);
         self.old
@@ -555,6 +590,9 @@ impl CodePane {
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
+        if self.mode != mode {
+            self.unfolded.clear();
+        }
         self.mode = mode;
         if self.document().is_some_and(|d| d.after.exists) {
             self.active = Side::After;
@@ -590,9 +628,16 @@ impl CodePane {
         };
         let change = self.main.visible_block(&document.blocks, self.current);
         let place = self.main.line_near_top(LEAD);
-        let caret = map_line(&document.blocks, self.caret_line(self.active), self.active);
-        self.active = self.active.other();
-        self.select_line_start(self.active, caret);
+        let side = match self.swapped {
+            true => Side::After,
+            false => Side::Before,
+        };
+        // Unfolded lines are of the other version already.
+        if self.active != side {
+            let caret = map_line(&document.blocks, self.caret_line(self.active), self.active);
+            self.active = side;
+            self.select_line_start(side, caret);
+        }
         self.swapped = !self.swapped;
         self.lay_out();
         let Content::Ready(document) = &self.content else {
@@ -601,10 +646,13 @@ impl CodePane {
         if let Some(down) = change {
             let row = row_of_block(&self.main.rows, &document.blocks, self.current);
             self.main.place(row, down);
-        } else if let Some((side, line, down)) = place {
-            let line = map_line(&document.blocks, line, side);
-            let last = document.side(side.other()).lines.len() - 1;
-            self.main.place_line(side.other(), line.min(last), down);
+        } else if let Some((from, line, down)) = place {
+            let line = match from == side {
+                true => line,
+                false => map_line(&document.blocks, line, from),
+            };
+            let last = document.side(side).lines.len() - 1;
+            self.main.place_line(side, line.min(last), down);
         }
     }
 
@@ -613,6 +661,10 @@ impl CodePane {
             self.unfolded.insert(block);
         }
         self.lay_out();
+        if self.pane_with(self.active).is_none() {
+            // The caret was in the old lines.
+            self.active = Side::After;
+        }
     }
 
     pub fn move_change(&mut self, forward: bool) {
@@ -662,23 +714,28 @@ impl CodePane {
     /// Puts the caret in a line of either version and shows it.
     pub fn go_to_line(&mut self, side: Side, line: usize) {
         self.rendered = false;
-        if self.pane_with(side).is_none() && self.mode == Mode::Below {
-            self.hidden = false;
-        }
+        let is_line = |row: &Row| matches!(*row, Row::Line { side: s, line: l, .. } if s == side && l == line);
         let blocks = self.document().map_or(&[][..], |d| &d.blocks);
         let block = blocks.iter().position(|block| {
             let range = block.side(side);
             (range.start..range.end()).contains(&line)
         });
-        if let Some(block) = block.filter(|_| self.mode == Mode::Unfolded && side == Side::Before) {
-            self.unfolded.insert(block);
-            self.lay_out();
+        if side == Side::Before && !self.main.rows.iter().any(is_line) {
+            match (self.mode, block) {
+                (Mode::Below, _) if !self.hidden => {}
+                (Mode::Below | Mode::Unfolded, Some(block)) => {
+                    self.unfolded.insert(block);
+                    self.lay_out();
+                }
+                (Mode::Below, None) => self.hidden = false,
+                (Mode::InPlace, _) => self.swap(),
+                (Mode::Unfolded, None) => {}
+            }
         }
         self.show_side(side);
         self.select_line_start(side, line);
         self.follow_caret();
         let pane = self.pane_with(side).map(|pane| self.pane(pane));
-        let is_line = |row: &Row| matches!(*row, Row::Line { side: s, line: l, .. } if s == side && l == line);
         let place = pane.and_then(|pane| Some((pane, pane.rows.iter().position(is_line)?)));
         if let Some((pane, row)) = place {
             pane.scroll
@@ -748,15 +805,23 @@ impl CodePane {
         self.active = side;
     }
 
+    /// Shows the old lines of a change between the new ones, or folds them
+    /// away.
+    pub fn click_fold(&mut self, block: usize) {
+        self.current = block;
+        self.toggle_fold(block);
+    }
+
     /// Handles a click beside a changed line.
     fn click(&mut self, block: usize) {
         self.current = block;
         match (self.mode, self.document()) {
-            (Mode::Unfolded, _) => self.toggle_fold(block),
-            (Mode::Below, Some(document)) => {
+            (Mode::Below, Some(document)) if !self.hidden => {
                 self.old.reveal(&document.blocks, block, OLD_LEAD);
             }
-            _ => {}
+            // All of the old version is there already.
+            (Mode::InPlace, _) if self.swapped => {}
+            _ => self.toggle_fold(block),
         }
     }
 
@@ -1025,10 +1090,11 @@ impl CodePane {
             rows.any(|row| matches!(row, Row::Line { side: s, .. } if *s == side))
         };
         let old = side == Side::Before && self.mode == Mode::Below && !self.hidden;
-        if shows(&self.main) {
-            Some(Pane::Main)
+        // The main one may have some of the old lines, and the other has all.
+        if old && self.can_compare() {
+            Some(Pane::Old)
         } else {
-            (old && self.can_compare()).then_some(Pane::Old)
+            shows(&self.main).then_some(Pane::Main)
         }
     }
 
@@ -1273,33 +1339,36 @@ fn code_row(
         }
         // Drawn elsewhere.
         Row::Note { .. } => base.into_any_element(),
-        Row::Removed { block } => {
-            let lines = count(document.blocks[block].before.len, "line");
-            base.cursor_pointer()
-                .on_click(act)
-                .border_t_1()
-                .border_color(theme::block(BlockKind::Removed))
-                .child(label(format!("{lines} removed here"), theme::REMOVED))
-                .into_any_element()
-        }
-        Row::Heading { block } => {
-            let range = document.blocks[block].before;
-            let text = match range.len {
-                1 => format!("Before, line {}", range.end()),
-                _ => format!("Before, lines {} to {}", range.start + 1, range.end()),
+        Row::Removed { block } | Row::Heading { block } => {
+            let (before, kind) = (document.blocks[block].before, document.blocks[block].kind());
+            let open = matches!(row, Row::Heading { .. });
+            // It says the same when open, so that the reader finds it again.
+            let (text, color) = match kind {
+                BlockKind::Removed => (
+                    format!("{} removed here", count(before.len, "line")),
+                    theme::REMOVED,
+                ),
+                _ if before.len == 1 => (format!("Before, line {}", before.end()), theme::OLD_TEXT),
+                _ => (
+                    format!("Before, lines {} to {}", before.start + 1, before.end()),
+                    theme::OLD_TEXT,
+                ),
             };
-            base.cursor_pointer()
-                .on_click(act)
-                .bg(rgb(theme::OLD_HEADING))
-                .child(label(text, theme::OLD_TEXT))
-                .child(
-                    div()
-                        .pl_3()
-                        .font_family(theme::ui_font())
-                        .text_size(ui(13.))
-                        .text_color(rgb(theme::LINK))
-                        .child("Fold away"),
-                )
+            let fold = cx.listener(move |this, _, _, cx| {
+                this.code_mut().click_fold(block);
+                cx.notify();
+            });
+            base.debug_selector(|| format!("fold-{block}"))
+                .items_center()
+                .cursor_pointer()
+                .on_click(fold)
+                .when(open, |row| row.bg(rgb(theme::OLD_HEADING)))
+                .when(!open, |row| {
+                    let line = theme::block(BlockKind::Removed);
+                    row.border_t_1().border_color(line)
+                })
+                .child(fold_icon(open).absolute().left(ui(29.)))
+                .child(label(text, color))
                 .into_any_element()
         }
     }
@@ -1425,6 +1494,53 @@ pub(crate) mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(visible(view, LEAD), "line two hundred");
         });
+    }
+
+    #[gpui::test]
+    fn removed_lines_unfold_where_they_were(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let old = numbered(0..60);
+        let new = old.replace("line 10\nline 11\n", "");
+        let (view, cx) = open(directory.path(), [&old, &new], cx);
+        let rows = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let rows = view.code().main.rows.iter();
+                let old = |row: &&Row| {
+                    let side = Side::Before;
+                    matches!(row, Row::Line { side: s, .. } if *s == side)
+                };
+                (rows.clone().count(), rows.filter(old).count())
+            })
+        };
+        let click = |cx: &mut VisualTestContext| {
+            let row = cx.debug_bounds("fold-0").expect("the row is there");
+            cx.simulate_click(row.center(), Default::default());
+            settle(cx);
+            let now = cx.debug_bounds("fold-0").expect("the row is still there");
+            assert_eq!(now, row, "it stays under the mouse");
+        };
+        let (all, _) = rows(cx);
+        click(cx);
+        assert_eq!(rows(cx), (all + 2, 2));
+        // Nothing else opened, and typing does not fold them away.
+        view.update(cx, |view, cx| {
+            assert!(view.code().hides_old_code());
+            view.code_mut().show_line(30);
+            cx.notify();
+        });
+        cx.simulate_input("x");
+        settle(cx);
+        assert_eq!(rows(cx), (all + 2, 2));
+        view.update(cx, |view, cx| {
+            view.code_mut().main.place(0, px(0.));
+            cx.notify();
+        });
+        settle(cx);
+        click(cx);
+        assert_eq!(rows(cx), (all, 0));
+        // A comment on an old line unfolds it.
+        view.update(cx, |view, _| view.code_mut().go_to_line(Side::Before, 11));
+        assert_eq!(rows(cx).1, 2);
     }
 
     #[gpui::test]

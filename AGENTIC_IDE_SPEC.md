@@ -192,7 +192,7 @@ As a developer, I want to open and read any file, whether or not it changed, so 
 
 As a developer, I want to fix what I notice while reading, without switching to another editor.
 
-- Support what any editor has: selection by mouse and keyboard, copy, cut, paste, undo, redo, find and replace, and a context menu for code, files and tabs. Old code can be selected and copied but not edited.
+- Support what any editor has: selection by mouse and keyboard, copy, cut, paste, undo, redo, find and replace, and a context menu for code, files and tabs. Old code can be selected and copied but not edited. Wherever old code appears otherwise, a click on "3 lines removed here" or on the edge beside a change unfolds its old lines right there, and another click folds them away.
 - Keep highlighting, change marks, comments and review marks in step while typing. An edit to a reviewed function reopens it, whoever made it.
 - Mark files with unsaved edits and ask before closing them. Preserve encoding, line endings and the final newline.
 - An agent may write to a file that has unsaved edits here. Never overwrite either version silently. Keep the buffer, say that the file changed on disk and offer both versions for comparison. This protects unsaved text and does not track who else is editing.

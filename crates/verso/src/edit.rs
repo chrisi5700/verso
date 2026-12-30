@@ -1034,10 +1034,14 @@ mod tests {
         };
         for step in 0..400 {
             let mode = [Mode::Below, Mode::InPlace, Mode::Unfolded][random(3)];
-            view.update(cx, |view, cx| match random(8) {
+            view.update(cx, |view, cx| match random(9) {
                 0 => view.set_mode(mode, cx),
                 1 => view.toggle_old_code(cx),
                 2 => view.move_change(random(2) == 0, cx),
+                3 if blocks(view) > 0 => {
+                    let block = random(blocks(view));
+                    view.code_mut().click_fold(block);
+                }
                 _ => {}
             });
             let keys = [
