@@ -107,6 +107,8 @@ pub struct Snapshot {
     pub commits: Vec<Commit>,
     /// Whether those came after the branch left the other one.
     pub own: bool,
+    /// Which of the latest commits no remote has.
+    pub unpushed: HashSet<Oid>,
     /// How many files differ from the last commit.
     pub uncommitted: usize,
     /// How many of them are staged, wholly or in part.
@@ -185,11 +187,18 @@ impl Snapshot {
                 _ => (Base::LastCommit, head.clone()),
             };
             let last = status.head.clone();
+            let unpushed = last.is_some();
+            let unpushed =
+                unpushed.then(|| scope.spawn(|| repository.unpushed("HEAD", Self::MOST_COMMITS)));
             let commits = scope.spawn(move || own_commits(repository, last.as_ref(), tip));
             let before = Endpoint::Revision(start.clone());
             let changes = repository.diff(&Comparison::new(before, Endpoint::WorkTree)?)?;
             let (commits, own) = commits.join().expect("reading commits does not panic")?;
             let all = all.join().expect("listing files does not panic")?;
+            let unpushed = match unpushed {
+                Some(read) => read.join().expect("reading commits does not panic")?,
+                None => HashSet::new(),
+            };
             let mut files: Vec<_> = changes
                 .files
                 .into_iter()
@@ -210,6 +219,7 @@ impl Snapshot {
                 fork,
                 commits,
                 own,
+                unpushed,
                 uncommitted: status.tracked.len()
                     + status.untracked.len()
                     + status.conflicted.len(),
@@ -234,6 +244,7 @@ impl Snapshot {
             fork: None,
             commits: Vec::new(),
             own: false,
+            unpushed: HashSet::new(),
             uncommitted: 0,
             staged: 0,
             files: Vec::new(),

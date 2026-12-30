@@ -226,6 +226,7 @@ A phone follows the chats over the user's Tailscale network
 - [x] Go to another worktree, with its own files, edits and chats.
 - [x] Check out a branch by dragging it onto a worktree, or from a menu.
 - [x] New worktrees, for an existing branch or a new one.
+- [x] Show which commits still have to be pushed.
 - [x] Remove a worktree.
 - [x] Get the submodules of a new worktree, or the missing ones of any.
 - [x] Make, rename and delete branches.

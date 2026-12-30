@@ -611,3 +611,38 @@ fn a_folder_without_a_repository_can_be_read() {
     let broken = Repository::open(&broken).unwrap();
     assert!(matches!(broken.no_git(), Some(NoGit::Refused(_))));
 }
+
+#[test]
+fn commits_count_as_unpushed_until_a_remote_has_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("here");
+    let there = directory.path().join("there");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&there).unwrap();
+    let git = |directory: &Path, args: &[&str]| {
+        let who = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+        let mut git = std::process::Command::new("git");
+        let output = git.arg("-C").arg(directory).args(who).args(args).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&there, &["init", "-q", "--bare"]);
+    git(&root, &["init", "-q", "-b", "main"]);
+    let commit = |name: &str| git(&root, &["commit", "-q", "--allow-empty", "-m", name]);
+    commit("one");
+    let repository = Repository::discover(&root).unwrap();
+    let count = |from| repository.unpushed(from, 100).unwrap().len();
+    // Without a remote there is nowhere to push to.
+    assert_eq!(count("HEAD"), 0);
+    git(&root, &["remote", "add", "origin", there.to_str().unwrap()]);
+    assert_eq!(count("HEAD"), 1);
+    git(&root, &["push", "-q", "origin", "main"]);
+    assert_eq!(count("HEAD"), 0);
+    // One that was never published counts too, but not what it builds on.
+    git(&root, &["switch", "-qc", "topic"]);
+    commit("two");
+    commit("three");
+    assert_eq!(count("HEAD"), 2);
+    git(&root, &["switch", "-q", "main"]);
+    assert_eq!((count("HEAD"), count("--branches")), (0, 2));
+}

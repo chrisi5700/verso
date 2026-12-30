@@ -25,6 +25,8 @@ pub struct Branches {
     /// How many branches are left out because nothing happened on them lately.
     pub hidden: usize,
     pub remotes: Vec<String>,
+    /// The commits here that no remote has.
+    unpushed: HashSet<Oid>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +67,9 @@ pub enum Merge {
     /// Git could not say.
     Unknown(String),
 }
+
+/// Enough for all that is drawn, even if a repository was never pushed.
+const MOST_UNPUSHED: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tree {
@@ -314,7 +319,26 @@ impl Branches {
             trees,
             hidden,
             remotes: repository.remotes()?,
+            unpushed: repository.unpushed("--branches", MOST_UNPUSHED)?,
         })
+    }
+
+    pub fn is_unpushed(&self, commit: &Oid) -> bool {
+        self.unpushed.contains(commit)
+    }
+
+    /// How many commits of a branch are only here.
+    pub fn to_push(&self, node: &Node) -> usize {
+        match (node.local, node.main) {
+            (false, _) => 0,
+            // Only its latest commits are listed.
+            (_, true) => node.unpushed,
+            _ => node
+                .commits
+                .iter()
+                .filter(|c| self.is_unpushed(&c.oid))
+                .count(),
+        }
     }
 
     pub fn named(&self, name: &str) -> Option<usize> {

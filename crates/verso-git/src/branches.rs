@@ -2,6 +2,7 @@
 
 use crate::command::{Query, check, command, run, run_with_input};
 use crate::{ChangeSet, Comparison, Endpoint, Error, Oid, Repository, Result};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -253,6 +254,25 @@ impl Repository {
         };
         let after = Endpoint::Revision(commit.oid.clone());
         self.diff(&Comparison::new(Endpoint::Revision(before), after)?)
+    }
+
+    /// The commits that `from` contains and no remote has, up to `most`. `from`
+    /// is a revision, or `--branches` for all branches of this repository.
+    /// There are none without a remote to push to.
+    pub fn unpushed(&self, from: &str, most: usize) -> Result<HashSet<Oid>> {
+        let most = format!("--max-count={most}");
+        let args = [&most[..], from, "--not", "--remotes", "--"];
+        let output = run(self.root(), Query::RevList, args)?;
+        let lines = output
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty());
+        let commits: HashSet<_> = lines
+            .map(|line| Oid::parse(line).ok_or_else(|| invalid(Query::RevList, line)))
+            .collect::<Result<_>>()?;
+        match commits.is_empty() || self.remotes()?.is_empty() {
+            true => Ok(HashSet::new()),
+            false => Ok(commits),
+        }
     }
 
     /// Which of the given references, such as `refs/heads/main`, contain a

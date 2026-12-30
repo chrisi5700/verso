@@ -316,7 +316,8 @@ impl MapView {
                             .map(|index| {
                                 let (name, note) = label(&branches, index);
                                 let number = numbers.get(&branches.nodes[index].name);
-                                let number = number.map_or(String::new(), |n| format!("#{n} "));
+                                let number =
+                                    number.map_or(String::new(), |n| format!("#{n} \u{b7} "));
                                 (name, number + &note)
                             })
                             .collect();
@@ -1069,10 +1070,10 @@ impl MapView {
             .border(px(1.5))
             .border_color(rgb(theme::TEXT))
             .child(dot(8., theme::ACCENT));
-        let commits = div()
-            .flex()
-            .gap(ui(2.))
-            .children((0..3).map(|_| dot(6., theme::ACCENT)));
+        let commits = |colour| {
+            let dots = (0..3).map(|_| dot(6., colour));
+            div().flex().gap(ui(2.)).children(dots).into_any_element()
+        };
         let line = |colour| div().w(ui(7.)).h(px(2.)).bg(rgb(colour));
         let bar = |colour| div().w(px(2.)).h(ui(12.)).bg(rgb(colour));
         let conflicts = div()
@@ -1121,7 +1122,8 @@ impl MapView {
             .child(row(branch(DRAFT), "Draft pull request"))
             .child(row(branch(NO_PULL), "No pull request"))
             .child(row(checked_out.into_any_element(), "Checked out"))
-            .child(row(commits.into_any_element(), "Commits"))
+            .child(row(commits(theme::ACCENT), "Pushed commits"))
+            .child(row(commits(theme::PARTIAL), "Commits to push"))
             .child(row(conflicts.into_any_element(), "Conflicts"))
     }
 
@@ -1177,6 +1179,11 @@ impl MapView {
         Some(line.child(message.occlude()))
     }
 
+    fn is_unpushed(&self, commit: &Commit) -> bool {
+        let branches = self.branches.as_ref();
+        branches.is_some_and(|branches| branches.is_unpushed(&commit.oid))
+    }
+
     /// The commits on the line between a branch and its base.
     fn dots(
         &self,
@@ -1207,6 +1214,7 @@ impl MapView {
             let open = self.commit.as_ref() == Some(&commit.oid);
             let colour = match (open, on) {
                 (true, _) => theme::TEXT,
+                _ if self.is_unpushed(commit) => theme::PARTIAL,
                 (_, true) => theme::LINK,
                 _ => theme::ACCENT,
             };
@@ -1346,6 +1354,7 @@ impl MapView {
                         _ if changes => theme::LINK,
                         (true, _) => theme::ADDED,
                         (_, true) => theme::CONFLICT,
+                        _ if branches.to_push(node) > 0 => theme::PARTIAL,
                         _ => theme::MUTED,
                     }))
                     .child(note),
@@ -2043,7 +2052,11 @@ impl MapView {
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme::HOVERED)))
             .child(commit_dot(
-                if open { theme::TEXT } else { theme::ACCENT },
+                match open {
+                    true => theme::TEXT,
+                    false if self.is_unpushed(commit) => theme::PARTIAL,
+                    false => theme::ACCENT,
+                },
                 index > 0,
                 false,
             ))
@@ -2489,6 +2502,7 @@ fn label(branches: &Branches, index: usize) -> (String, String) {
             merge: Merge::Conflicts(_),
             ..
         } => "conflicts".into(),
+        _ if branches.to_push(node) > 0 => format!("{} to push", branches.to_push(node)),
         Node { default: true, .. } => "default branch".into(),
         Node { main: true, .. } => match branches.on(index).count() {
             0 => ago(node.time),

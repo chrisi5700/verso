@@ -209,6 +209,20 @@ impl VersoWindow {
             .cursor_pointer()
             .hover(|text| text.underline())
             .child("Find another commit\u{2026}");
+        let push = Some(snapshot.unpushed.len()).filter(|&count| count > 0);
+        let push = push.map(|count| {
+            // Not all of them are listed.
+            let more = if count < Snapshot::MOST_COMMITS {
+                ""
+            } else {
+                "+"
+            };
+            div()
+                .ml_auto()
+                .text_size(ui(12.))
+                .text_color(rgb(theme::PARTIAL))
+                .child(format!("{count}{more} to push"))
+        });
         let more = hint(more, Command::ShowCommit).on_click(cx.listener(|this, _, window, cx| {
             this.run(Command::ShowCommit, window, cx);
         }));
@@ -218,7 +232,14 @@ impl VersoWindow {
                 div().px_3().pb_1().child(note)
             }))
             .child(list.h(ui(24. * rows.min(ROWS) as f32)))
-            .child(more)
+            .child(
+                div()
+                    .pr_3()
+                    .flex()
+                    .items_center()
+                    .child(more)
+                    .children(push),
+            )
             .into_any_element()
     }
 
@@ -245,9 +266,13 @@ impl VersoWindow {
         let on = self.chosen_commit() == Some(&commit.oid);
         let last = index + 1 == snapshot.commits.len() && !snapshot.own;
         let target: Commit = commit.clone();
+        let colour = match snapshot.unpushed.contains(&commit.oid) {
+            true => theme::PARTIAL,
+            false => theme::ACCENT,
+        };
         list_row(("commit", index), on)
             .debug_selector(move || format!("commit-line-{index}"))
-            .child(commit_dot(theme::ACCENT, index > 0, last))
+            .child(commit_dot(colour, index > 0, last))
             .child(ellipsis(commit.title.clone()))
             .children((index == 0).then(|| tag("Newest")))
             .child(muted(ago(commit.time)).text_size(ui(11.)))
@@ -356,5 +381,31 @@ mod tests {
             assert!(view.is_reading_changes() && view.look() == Look::Uncommitted);
         });
         assert_eq!(state(cx), (Look::Uncommitted, names(&["loose.txt"])));
+    }
+
+    #[gpui::test]
+    fn commits_to_push_are_known_until_they_are_pushed(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let there = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let (view, cx) = open(root, ["one\n", "one\n"], cx);
+        git(there.path(), &["init", "-q", "--bare"]);
+        git(root, &["switch", "-qc", "topic"]);
+        git(
+            root,
+            &["remote", "add", "origin", there.path().to_str().unwrap()],
+        );
+        git(root, &["push", "-q", "origin", "topic"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "more"]);
+        let unpushed = |cx: &mut VisualTestContext| {
+            for _ in 0..2 {
+                cx.executor().advance_clock(REFRESH);
+                settle(cx);
+            }
+            view.read_with(cx, |view, _| view.snapshot.as_ref().unwrap().unpushed.len())
+        };
+        assert_eq!(unpushed(cx), 1);
+        git(root, &["push", "-q", "origin", "topic"]);
+        assert_eq!(unpushed(cx), 0);
     }
 }
