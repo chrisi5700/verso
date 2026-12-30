@@ -18,7 +18,7 @@ Start with a small C++ fixture containing a declaration, definition, caller, tes
 
 | Step | Build | Exit test |
 |---|---|---|
-| 1 | Git reader, explicit comparison endpoints, raw diff and source locations | Display staged and unstaged edits to the same file correctly, including a deletion. Opening the diff leaves the Git index untouched. |
+| 1 | Git reader, explicit comparison endpoints, raw diff and source locations | Display staged and unstaged edits to the same file correctly, including a deletion. Opening the diff never changes what is staged. Git may note in the index when files were last read, at the first look and after a slow one, as it would read them again every time otherwise. |
 | 2 | Function ranges, full-context viewer, review marks and comment anchors | Inserting lines above a reviewed function preserves its mark. Changing its body reopens it. |
 | 3 | One agent adapter, persistent side panel, batch feedback and editable PR draft | Submit three comments in one turn, inspect the correction and copy the exact edited draft. |
 | 4 | Run the same scenario with one real provider | Verify event ordering, interruption, reconnect behavior and the provider's actual capabilities. |
@@ -224,6 +224,7 @@ As a developer, I want to see how my branches, worktrees and pull requests relat
 - Git does not record what a branch was started from. Use the base of its pull request if it has one, and otherwise the commits it contains. Never present a guess as a fact.
 - Predict conflicts with the branch below without changing the working tree, the index or the object database. Say when this could not be determined.
 - Dragging a branch onto a worktree checks it out there. Refuse, with the reason, if the worktree has uncommitted files, unsaved edits or a working agent, or if the branch is checked out elsewhere. Offer to undo. Every action by mouse is also in a menu.
+- Whatever takes a moment says so at once, on the branch or worktree it is about, with its steps and how long it has taken: switching, merging, fetching, pushing and opening a worktree. What is certain afterwards is shown before everything was read again. A second action meanwhile is refused with a reason. The last answers of GitHub are kept and shown until there are new ones.
 - Clicking a worktree shows its branch beside the map, and a double click goes there. Each worktree keeps its own open files, edits, chats and scroll positions, and agents go on working in those out of view. A chat learns about it if its worktree has another branch than when it last spoke.
 - A new worktree names its folder and starting commit first, and says that uncommitted changes stay behind. Removing one shows what would be lost and never forces it.
 - Make, rename and delete branches, commit, fetch, pull, push, and merge or rebase onto the base from the menu of a branch. An action that cannot be used says why. Offer to undo what Git can take back. A merge or rebase that meets a conflict leaves everything as it was. Deleting says how many commits are on no other branch.

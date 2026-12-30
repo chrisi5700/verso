@@ -245,6 +245,11 @@ A phone follows the chats over the user's Tailscale network
 - [x] Compare a branch with the one it goes into, also in a stack and if the
       main branch here is old.
 - [x] Commit from beside the changes.
+- [x] Say at once what Git or GitHub is doing, on the branch it is about.
+- [x] Keep the last answers of GitHub, and ask it several things at once.
+- [x] Do not have Git read files again at every look. In a project with Git LFS
+      this took 20 seconds each time.
+- [ ] Push from beside the changes after committing.
 - [x] Comments on lines of code, for the agent.
 - [x] Have a step of the agent explained in plain words.
 - [x] Review a branch or pull request without checking it out.
@@ -271,7 +276,7 @@ Found by an agent by reading. The serious ones are fixed. These are likely:
       the other one is idle and its queue waits.
 - [x] A chat is not saved while its agent writes without a pause.
 - [ ] The time shown is wrong for turns that an agent begins by itself.
-- [ ] An action on the map is dropped without a word while another one runs.
+- [x] An action on the map is dropped without a word while another one runs.
 - [ ] Chats are read on the UI thread when a worktree opens.
 
 Not confirmed:

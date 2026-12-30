@@ -1,9 +1,12 @@
-use crate::command::{Query, run, run_with_input};
+use crate::command::{Query, check, command, run, run_with_input};
+use crate::known::{Known, Stamp};
+use crate::pace;
 use crate::{ChangeSet, Content, Error, FileVersion, Oid, Result, Status, diff, status};
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 use verso_core::RepoPath;
 
 const SYMLINK: u32 = 0o120000;
@@ -57,7 +60,8 @@ pub struct Repository {
     root: PathBuf,
     /// Whether Git knew the folder when it was opened.
     known: bool,
-    merge_bases: Arc<Mutex<HashMap<(Oid, Oid), Oid>>>,
+    /// What was asked before.
+    pub(crate) answers: Arc<Known>,
 }
 
 /// Why Git cannot be used in a folder.
@@ -74,7 +78,7 @@ impl Repository {
         Self {
             root,
             known,
-            merge_bases: Arc::default(),
+            answers: Arc::default(),
         }
     }
 
@@ -214,31 +218,38 @@ impl Repository {
             return Ok(a.clone());
         }
         let key = (a.clone(), b.clone());
-        let known = self.merge_bases.lock().ok();
+        let known = self.answers.merge_bases.lock().ok();
         if let Some(known) = known.and_then(|known| known.get(&key).cloned()) {
             return Ok(known);
         }
         let output = run(&self.root, Query::MergeBase, [a.as_str(), b.as_str()])?;
         let found = parse_oid(Query::MergeBase, &output)?;
-        if let Ok(mut known) = self.merge_bases.lock() {
+        if let Ok(mut known) = self.answers.merge_bases.lock() {
             known.insert(key, found.clone());
         }
         Ok(found)
     }
 
     pub fn status(&self) -> Result<Status> {
-        let output = run(
-            &self.root,
-            Query::Status,
-            [
-                "--porcelain=v2",
-                "-z",
-                "--branch",
-                "--untracked-files=all",
-                "--find-renames",
-            ],
-        )?;
-        status::parse(&output)
+        let args = [
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+            "--find-renames",
+        ];
+        let mut git = command(&self.root, Query::Status, args);
+        if pace::should_refresh(&self.root) {
+            // Git remembers when it last read each file, and reads those again
+            // that were written since. Only here may it note that down, which
+            // it skips if anyone else is using the index. Otherwise it would
+            // read them every time, and with Git LFS that can take minutes.
+            git.env("GIT_OPTIONAL_LOCKS", "1");
+        }
+        let started = Instant::now();
+        let output = git.stdin(Stdio::null()).output().map_err(Error::Spawn)?;
+        pace::note(&self.root, started.elapsed());
+        status::parse(&check(Query::Status, output)?)
     }
 
     /// Every file in the index or the working tree, except ignored ones. This
@@ -309,17 +320,129 @@ impl Repository {
             return Err(Error::Submodule(version.path.clone()));
         }
         match &version.content {
-            Content::Blob(oid) => run(&self.root, Query::CatFile, ["blob", oid.as_str()]),
-            Content::WorkTree { compared } => {
-                let text = self.read_work_tree(version)?;
-                if let Some(compared) = compared
-                    && self.hash(version, &text)? != *compared
-                {
-                    return Err(Error::Stale(version.path.clone()));
+            Content::Blob(oid) => {
+                if let Some(text) = self.answers.blob(oid) {
+                    return Ok(text.to_vec());
                 }
+                let text = run(&self.root, Query::CatFile, ["blob", oid.as_str()])?;
+                self.answers.keep_blob(oid, &text);
                 Ok(text)
             }
+            Content::WorkTree { compared } => {
+                let before = self.stamp(version);
+                let text = self.read_work_tree(version)?;
+                let Some(compared) = compared else {
+                    return Ok(text);
+                };
+                // Written meanwhile, it may be neither the old nor the new one.
+                let stamp = before.filter(|_| before == self.stamp(version));
+                let known = stamp.and_then(|stamp| self.answers.hash(&version.path, stamp));
+                let hash = match known {
+                    Some(hash) => hash,
+                    None => {
+                        let hash = self.hash(version, &text)?;
+                        if let Some(stamp) = stamp {
+                            self.answers.keep_hash(&version.path, stamp, hash.clone());
+                        }
+                        hash
+                    }
+                };
+                match hash == *compared {
+                    true => Ok(text),
+                    false => Err(Error::Stale(version.path.clone())),
+                }
+            }
         }
+    }
+
+    /// Asks Git about many versions at once, so that [`Self::read`] need not
+    /// ask about each of them. What goes wrong here will do so there again.
+    pub fn read_ahead<'a>(&self, versions: impl IntoIterator<Item = &'a FileVersion>) {
+        let mut blobs = Vec::new();
+        let mut files = Vec::new();
+        for version in versions {
+            match &version.content {
+                _ if version.mode == SUBMODULE => {}
+                Content::Blob(oid) if !self.answers.has_blob(oid) => blobs.push(oid),
+                Content::WorkTree { compared: Some(_) } if version.mode != SYMLINK => {
+                    let stamp = self.stamp(version);
+                    let stamp =
+                        stamp.filter(|stamp| self.answers.hash(&version.path, *stamp).is_none());
+                    // They are given to Git line by line.
+                    let line = !version.path.as_bytes().contains(&b'\n')
+                        && !version.path.as_bytes().starts_with(b"\"");
+                    if let Some(stamp) = stamp.filter(|_| line) {
+                        files.push((version, stamp));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if blobs.len() > 1 {
+            // Without them they are asked for one by one.
+            let _ = self.read_blobs(&blobs);
+        }
+        if files.len() > 1 {
+            let _ = self.hash_files(&files);
+        }
+    }
+
+    fn read_blobs(&self, blobs: &[&Oid]) -> Result<()> {
+        let input: String = blobs.iter().map(|oid| format!("{oid}\n")).collect();
+        let output = run_with_input(&self.root, Query::CatFile, ["--batch"], input.as_bytes())?;
+        let mut rest = &output[..];
+        for oid in blobs {
+            // Each begins with its hash, kind and length.
+            let Some(end) = rest.iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+            rest = &rest[end + 1..];
+            let mut fields = head.split(' ');
+            let (name, kind, length) = (fields.next(), fields.next(), fields.next());
+            let Some(length) = length.and_then(|length| length.parse::<usize>().ok()) else {
+                // Such as "missing".
+                continue;
+            };
+            let Some(text) = rest.get(..length) else {
+                break;
+            };
+            if name == Some(oid.as_str()) && kind == Some("blob") {
+                self.answers.keep_blob(oid, text);
+            }
+            rest = rest.get(length + 1..).unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    fn hash_files(&self, files: &[(&FileVersion, Stamp)]) -> Result<()> {
+        let mut input = Vec::new();
+        for (version, _) in files {
+            input.extend_from_slice(version.path.as_bytes());
+            input.push(b'\n');
+        }
+        let args = ["--stdin-paths"];
+        let output = run_with_input(&self.root, Query::HashObject, args, &input)?;
+        let hashes = output.split(|&b| b == b'\n').map(Oid::parse);
+        for ((version, stamp), hash) in files.iter().zip(hashes) {
+            if let Some(hash) = hash
+                && self.stamp(version) == Some(*stamp)
+            {
+                self.answers.keep_hash(&version.path, *stamp, hash);
+            }
+        }
+        Ok(())
+    }
+
+    /// When a file was written and how long it is. `None` if that was so
+    /// recently that another edit could look the same.
+    fn stamp(&self, version: &FileVersion) -> Option<Stamp> {
+        const SURE: Duration = Duration::from_millis(100);
+        let path = self.root.join(native_path(&version.path).ok()?);
+        let data = std::fs::symlink_metadata(path).ok()?;
+        let written = data.modified().ok()?;
+        let age = SystemTime::now().duration_since(written).ok()?;
+        (age > SURE).then_some((written, data.len()))
     }
 
     /// How many bytes [`Self::read`] would return, without reading them.

@@ -431,6 +431,8 @@ impl Workspaces {
             return;
         }
         let path = path.to_owned();
+        let opening = Some(path.clone());
+        self.map.update(cx, |map, cx| map.set_opening(opening, cx));
         self.going = cx.spawn_in(window, async move |this, cx| {
             let found = path.clone();
             let found = cx
@@ -438,27 +440,30 @@ impl Workspaces {
                 .spawn(async move { Repository::discover(&found) });
             let found = found.await;
             // Fails only if the window has closed.
-            let _ = this.update_in(cx, |this, window, cx| match found {
-                Ok(repository) => {
-                    // An agent may have opened it in the meantime.
-                    let mut open = this.open.iter();
-                    if let Some(index) = open.position(|open| open.root == repository.root()) {
-                        this.show(index, window, cx);
-                        what.show(this.current(), window, cx);
-                        return;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.map.update(cx, |map, cx| map.set_opening(None, cx));
+                match found {
+                    Ok(repository) => {
+                        // An agent may have opened it in the meantime.
+                        let mut open = this.open.iter();
+                        if let Some(index) = open.position(|open| open.root == repository.root()) {
+                            this.show(index, window, cx);
+                            what.show(this.current(), window, cx);
+                            return;
+                        }
+                        let map = this.map.clone();
+                        let new = Self::workspace(repository, &map, window, cx);
+                        what.show(&new.view, window, cx);
+                        this.open.push(new);
+                        this.show(this.open.len() - 1, window, cx);
                     }
-                    let map = this.map.clone();
-                    let new = Self::workspace(repository, &map, window, cx);
-                    what.show(&new.view, window, cx);
-                    this.open.push(new);
-                    this.show(this.open.len() - 1, window, cx);
+                    Err(error) => warn(
+                        "This worktree could not be opened",
+                        &error.to_string(),
+                        window,
+                        cx,
+                    ),
                 }
-                Err(error) => warn(
-                    "This worktree could not be opened",
-                    &error.to_string(),
-                    window,
-                    cx,
-                ),
             });
         });
     }
@@ -596,6 +601,29 @@ mod tests {
         });
         settle(cx);
         settle(cx);
+    }
+
+    #[gpui::test]
+    fn the_map_says_at_once_what_is_being_done(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let map = this.read_with(cx, |this, _| this.map.clone());
+        let second = first.with_file_name("second");
+        map.update(cx, |map, cx| {
+            map.check_out("fix/four", &second, cx);
+            assert_eq!(map.progress().unwrap(), "Switching to four\u{2026}");
+            // Another one has to wait, and is told so.
+            map.check_out("feat/two", &second, cx);
+            let message = map.busy_message().unwrap();
+            assert!(message.contains("Please wait"), "{message}");
+        });
+        settle(cx);
+        settle(cx);
+        assert_eq!(head(&second), "fix/four");
+        map.read_with(cx, |map, _| {
+            assert!(map.progress().is_none() && map.is_settled());
+        });
     }
 
     #[gpui::test]

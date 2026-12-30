@@ -163,63 +163,63 @@ impl Snapshot {
     /// Reads the repository. Compares with the last commit if there is nothing
     /// else.
     pub fn read(repository: &Repository, base: Base, goals: &Goals) -> Result<Self> {
-        const LATEST: usize = 50;
-        let status = match repository.status_if_any()? {
-            Ok(status) => status,
-            Err(why) => return Ok(Self::without_git(repository, why)),
-        };
-        let head = repository.head()?;
-        let goal = status.branch.as_ref().and_then(|name| goals.get(name));
-        let found = match &status.head {
-            Some(head) => find_fork(repository, status.branch.as_deref(), head, goal)?,
-            None => None,
-        };
-        let mut commits = match (&found, &status.head) {
-            (Some((_, tip)), Some(head)) => {
-                repository.commits(&[head], &[tip], Self::MOST_COMMITS)?
-            }
-            _ => Vec::new(),
-        };
-        let own = !commits.is_empty();
-        if let Some(head) = status.head.as_ref().filter(|_| !own) {
-            commits = repository.commits(&[head], &[], LATEST)?;
-        }
-        let fork = found.map(|(fork, _)| fork);
-        let (base, start) = match (base, &fork) {
-            (Base::Branch, Some(fork)) => (base, fork.start.clone()),
-            _ => (Base::LastCommit, head.clone()),
-        };
-        let before = Endpoint::Revision(start.clone());
-        let comparison = Comparison::new(before, Endpoint::WorkTree)?;
-        let changes = repository.diff(&comparison)?;
-
-        let mut files: Vec<_> = changes
-            .files
-            .into_iter()
-            .filter_map(|change| ChangedFile::tracked(change, &status))
-            .collect();
-        files.extend(
-            status
-                .untracked
-                .iter()
-                .map(|path| ChangedFile::untracked(repository, path)),
-        );
-        let (changed_tree, full_tree) = trees(repository.root(), &files, repository.files()?);
-        Ok(Self {
-            head,
-            branch: status.branch,
-            base,
-            start,
-            fork,
-            commits,
-            own,
-            uncommitted: status.tracked.len() + status.untracked.len() + status.conflicted.len(),
-            staged: status.tracked.iter().filter(|entry| entry.staged).count(),
-            files,
-            changed_tree,
-            full_tree: Arc::new(full_tree),
-            no_git: None,
-            more_files: false,
+        // Every one of these starts a program, which takes a while on Windows.
+        std::thread::scope(|scope| {
+            let all = scope.spawn(|| repository.files());
+            let status = match repository.status_if_any()? {
+                Ok(status) => status,
+                Err(why) => return Ok(Self::without_git(repository, why)),
+            };
+            let head = match &status.head {
+                Some(head) => head.clone(),
+                None => repository.head()?,
+            };
+            let goal = status.branch.as_ref().and_then(|name| goals.get(name));
+            let found = match &status.head {
+                Some(head) => find_fork(repository, status.branch.as_deref(), head, goal)?,
+                None => None,
+            };
+            let (fork, tip) = found.unzip();
+            let (base, start) = match (base, &fork) {
+                (Base::Branch, Some(fork)) => (base, fork.start.clone()),
+                _ => (Base::LastCommit, head.clone()),
+            };
+            let last = status.head.clone();
+            let commits = scope.spawn(move || own_commits(repository, last.as_ref(), tip));
+            let before = Endpoint::Revision(start.clone());
+            let changes = repository.diff(&Comparison::new(before, Endpoint::WorkTree)?)?;
+            let (commits, own) = commits.join().expect("reading commits does not panic")?;
+            let all = all.join().expect("listing files does not panic")?;
+            let mut files: Vec<_> = changes
+                .files
+                .into_iter()
+                .filter_map(|change| ChangedFile::tracked(change, &status))
+                .collect();
+            files.extend(
+                status
+                    .untracked
+                    .iter()
+                    .map(|path| ChangedFile::untracked(repository, path)),
+            );
+            let (changed_tree, full_tree) = trees(repository.root(), &files, all);
+            Ok(Self {
+                head,
+                branch: status.branch,
+                base,
+                start,
+                fork,
+                commits,
+                own,
+                uncommitted: status.tracked.len()
+                    + status.untracked.len()
+                    + status.conflicted.len(),
+                staged: status.tracked.iter().filter(|entry| entry.staged).count(),
+                files,
+                changed_tree,
+                full_tree: Arc::new(full_tree),
+                no_git: None,
+                more_files: false,
+            })
         })
     }
 
@@ -374,6 +374,25 @@ fn trees(root: &Path, files: &[ChangedFile], all: Vec<RepoPath>) -> (Folder, Fol
             .all(|name| folder.strip_suffix('/') != Some(name))
     });
     (changed_tree(files), Folder::with_empty(full, empty))
+}
+
+/// The commits after `tip`, or else the latest ones. Says which of these it is.
+fn own_commits(
+    repository: &Repository,
+    head: Option<&Oid>,
+    tip: Option<Oid>,
+) -> Result<(Vec<Commit>, bool)> {
+    const LATEST: usize = 50;
+    let Some(head) = head else {
+        return Ok((Vec::new(), false));
+    };
+    if let Some(tip) = tip {
+        let own = repository.commits(&[head], &[&tip], Snapshot::MOST_COMMITS)?;
+        if !own.is_empty() {
+            return Ok((own, true));
+        }
+    }
+    Ok((repository.commits(&[head], &[], LATEST)?, false))
 }
 
 /// The places a branch is at, here and on the remotes. The one that is checked

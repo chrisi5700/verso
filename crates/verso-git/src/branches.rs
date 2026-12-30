@@ -133,6 +133,9 @@ impl Repository {
 
     /// The branch that a remote names as the one others start from.
     pub fn default_branch(&self) -> Result<Option<String>> {
+        if let Some(name) = self.answers.default.get() {
+            return Ok(Some(name.clone()));
+        }
         let args = ["--format=%(symref)", "refs/remotes/*/HEAD"];
         let output = run(self.root(), Query::ForEachRef, args)?;
         let output = String::from_utf8_lossy(&output);
@@ -140,7 +143,8 @@ impl Repository {
             let (_, name) = line.strip_prefix("refs/remotes/")?.split_once('/')?;
             Some(name.to_owned())
         });
-        Ok(names.next())
+        let name = names.next();
+        Ok(name.map(|name| self.answers.default.get_or_init(|| name).clone()))
     }
 
     /// The worktrees of this repository, the main one first.

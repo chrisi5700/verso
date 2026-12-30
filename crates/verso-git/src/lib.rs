@@ -8,6 +8,8 @@
 mod branches;
 mod command;
 mod diff;
+mod known;
+mod pace;
 mod repository;
 mod status;
 

@@ -1,8 +1,10 @@
 //! The map of branches, with the worktrees as tiles below it.
 
+mod doing;
 mod git;
 mod pulls;
 
+use self::doing::what;
 use crate::branches::{Branches, Known, Merge, Node, Tree, ago, short};
 use crate::command::Command;
 use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
@@ -145,8 +147,10 @@ pub(crate) struct MapView {
     files: HashMap<Oid, Option<Vec<FileLines>>>,
     sheet: Sheet,
     message: Option<Message>,
-    /// Whether Git is changing something.
-    busy: bool,
+    /// What Git is changing.
+    doing: Option<doing::Doing>,
+    /// The worktree that is being opened.
+    opening: Option<PathBuf>,
     /// How far the reader has moved the map.
     moved: Point<Pixels>,
     moving: Option<Point<Pixels>>,
@@ -208,7 +212,7 @@ impl MapView {
         ];
         Self {
             here: repository.root().to_owned(),
-            pulls: pulls::Pulls::new(repository.root()),
+            pulls: pulls::Pulls::new(&repository, cx),
             repository,
             known: Arc::default(),
             branches: None,
@@ -228,7 +232,8 @@ impl MapView {
             files: HashMap::new(),
             sheet: Sheet::Closed,
             message: None,
-            busy: false,
+            doing: None,
+            opening: None,
             moved: Point::default(),
             moving: None,
             zoom: 1.,
@@ -277,6 +282,7 @@ impl MapView {
     /// Reads the repository now, and regularly while the map is on screen.
     pub(crate) fn follow(&mut self, cx: &mut Context<Self>) {
         self.asleep = false;
+        self.recall_pulls(cx);
         let days = self.days.read(cx).value().trim().parse().unwrap_or(0);
         let (repository, known) = (self.repository.clone(), self.known.clone());
         self.reading = cx.spawn(async move |this, cx| {
@@ -323,6 +329,7 @@ impl MapView {
                             this.labels = labels;
                             this.layout = layout;
                             this.show(branches);
+                            this.settle();
                             this.ready = this.pending.take().or(this.ready.take());
                         }
                         Err(Trouble::Other(error)) => this.problem = Some(error.to_string().into()),
@@ -350,7 +357,8 @@ impl MapView {
 
     fn show(&mut self, branches: Branches) {
         // It is not there if it could not be made.
-        if let Some(name) = self.wanted.take_if(|_| !self.busy)
+        let busy = self.is_busy();
+        if let Some(name) = self.wanted.take_if(|_| !busy)
             && branches.named(&name).is_some()
         {
             self.selected = Some(name);
@@ -425,33 +433,6 @@ impl MapView {
         }
     }
 
-    /// Has Git change something, says how it went and reads everything again.
-    fn change<T: Send + 'static>(
-        &mut self,
-        work: impl FnOnce() -> Result<T, String> + Send + 'static,
-        done: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.message = None;
-        let work = cx.background_executor().spawn(async move { work() });
-        cx.spawn(async move |this, cx| {
-            let result = work.await;
-            // Fails only if the window has closed.
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                done(this, result, cx);
-                this.follow(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn say(&mut self, text: impl Into<SharedString>, failed: bool) {
         self.message = Some(Message {
             text: text.into(),
@@ -515,13 +496,20 @@ impl MapView {
         before: Option<Target>,
         cx: &mut Context<Self>,
     ) {
-        let tree = path.clone();
-        let work = move || verso_worktree::check_out(&tree, &target);
+        let (tree, now) = (path.clone(), target.clone());
+        let work = move |_: &doing::Steps| verso_worktree::check_out(&tree, &target);
+        let name = match &now {
+            Target::Branch(name) | Target::Remote { name, .. } => name.clone(),
+            Target::Commit(commit) => commit.get(..8).unwrap_or(commit).to_owned(),
+        };
+        let what = what(format!("Switching to {}", short(&name)));
         self.change(
+            what.to(&name).in_tree(Some(path.clone())),
             work,
             move |this, result, cx| {
                 match result {
                     Ok(()) => {
+                        this.note_checkout(&path, &now);
                         this.say(text, false);
                         cx.emit(MapEvent::Changed(path.clone()));
                         if let Some(message) = &mut this.message {
@@ -626,8 +614,9 @@ impl MapView {
         let root = self.repository.root().to_owned();
         // This leaves a full path as it is.
         let folder = self.beside().join(folder);
-        let work = move || verso_worktree::add(&root, &folder, &start);
+        let work = move |_: &doing::Steps| verso_worktree::add(&root, &folder, &start);
         self.change(
+            what("Making a worktree").to(&shown),
             work,
             move |this, result, _| match result {
                 Ok(()) => {
@@ -678,8 +667,9 @@ impl MapView {
                     return;
                 };
                 let folder = path.clone();
-                let work = move || verso_worktree::remove(&root, &folder);
+                let work = move |_: &doing::Steps| verso_worktree::remove(&root, &folder);
                 this.change(
+                    what(format!("Removing {name}")).in_tree(Some(path.clone())),
                     work,
                     move |this, result, cx| match result {
                         Ok(()) => {
@@ -876,6 +866,11 @@ impl MapView {
             .children(place)
             .children(fetch)
             .children(self.other_pulls(branches, cx))
+            .children(
+                self.pulls
+                    .is_asking()
+                    .then(|| muted("Asking GitHub\u{2026}")),
+            )
             .children(trouble)
             .child(div().flex_1())
             .children(hidden.map(muted))
@@ -1081,7 +1076,7 @@ impl MapView {
 
     fn message(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (text, failed, undo) = match &self.message {
-            _ if self.busy => ("Working".into(), false, false),
+            _ if self.is_busy() => (self.busy_message().unwrap_or_default(), false, false),
             // It is said beside the button that was pressed.
             Some(message) if message.failed && self.has_button() => return None,
             Some(message) => (message.text.clone(), message.failed, message.undo.is_some()),
@@ -1100,7 +1095,7 @@ impl MapView {
                 this.undo(cx);
             }))
         });
-        let close = (!self.busy).then(|| {
+        let close = (!self.is_busy()).then(|| {
             button("Dismiss").on_click(cx.listener(|this, _, _, cx| {
                 this.message = None;
                 cx.notify();
@@ -1252,7 +1247,10 @@ impl MapView {
         });
         let working = tree.and_then(|t| self.news.get(&t.path).or(self.occupied.get(&t.path)));
         let (name, note) = &self.labels[index];
+        let doing = self.on_branch(&node.name);
+        let changes = doing.is_some();
         let note = working.map_or(note.clone(), |why| (*why).to_owned());
+        let note = doing.map_or(note, |doing| doing.to_string());
         let (width, away) = (
             zoomed(spot.label_width + 10.),
             zoomed(spot.label_distance()),
@@ -1292,6 +1290,7 @@ impl MapView {
                 div()
                     .text_size(zoomed(11.5))
                     .text_color(rgb(match (working.is_some(), clash) {
+                        _ if changes => theme::LINK,
                         (true, _) => theme::ADDED,
                         (_, true) => theme::CONFLICT,
                         _ => theme::MUTED,
@@ -1525,6 +1524,14 @@ impl MapView {
                                 .font_family(theme::code_font()),
                             ),
                     )
+                    .children(self.on_tree(&tree.path).map(|doing| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_color(rgb(theme::LINK))
+                            .child(icon("loader", 14., theme::LINK).mt(ui(3.)))
+                            .child(div().flex_1().min_w_0().child(doing))
+                    }))
                     .children(agent)
                     .child(
                         div()
@@ -2459,7 +2466,7 @@ impl Render for MapView {
             return page.child(notice("Reading the branches"));
         };
         let top = self.top_bar(branches, cx).into_any_element();
-        if !self.busy {
+        if !self.is_busy() {
             self.let_message_go(cx);
         }
         let map = self.map(window, cx);

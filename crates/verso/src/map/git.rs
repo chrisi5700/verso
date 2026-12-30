@@ -1,6 +1,7 @@
 //! What can be done with a branch: making, renaming and deleting it,
 //! committing, exchanging commits with a remote and joining it with others.
 
+use super::doing::{Steps, What, what};
 use super::*;
 use crate::command::Command;
 use gpui_component::input::{Textarea, TextareaState};
@@ -136,15 +137,31 @@ impl MapView {
     /// worktree whose files may be others afterwards.
     pub(super) fn act(
         &mut self,
+        what: What,
         tree: Option<PathBuf>,
         work: impl FnOnce() -> Outcome + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.act_in_steps(what.in_tree(tree.clone()), tree, |_| work(), |_| (), cx);
+    }
+
+    /// Does the same with work that has several steps. `after` is called if it
+    /// went well, to show what is certain before everything was read again.
+    pub(super) fn act_in_steps(
+        &mut self,
+        what: What,
+        tree: Option<PathBuf>,
+        work: impl FnOnce(&Steps) -> Outcome + Send + 'static,
+        after: impl FnOnce(&mut Self) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.change(
+            what,
             work,
             move |this, result, cx| {
                 match result {
                     Ok((text, undo)) => {
+                        after(this);
                         this.sheet = Sheet::Closed;
                         this.message = Some(Message {
                             text: text.into(),
@@ -226,7 +243,7 @@ impl MapView {
             };
             Ok((text, None))
         };
-        self.act(changed, work, cx);
+        self.act(what("Taking it back"), changed, work, cx);
     }
 
     pub(super) fn tree_of(&self, branch: &str) -> Option<&Tree> {
@@ -562,7 +579,7 @@ impl MapView {
         if name.is_empty() {
             return;
         }
-        let commit = node.tip.to_string();
+        let (from, commit) = (node.name.clone(), node.tip.to_string());
         let go = self.goes(new).then(|| self.can_go(node).ok()).flatten();
         let (root, here) = (self.repository.root().to_owned(), self.here.clone());
         let trees = self.branches.iter().flat_map(|b| &b.trees);
@@ -587,7 +604,8 @@ impl MapView {
             };
             Ok((text, undo))
         };
-        self.act(go.map(|_| self.here.clone()), work, cx);
+        let doing = what(format!("Making {shown}")).to(&from);
+        self.act(doing, go.map(|_| self.here.clone()), work, cx);
         self.wanted = Some(shown);
     }
 
@@ -618,6 +636,7 @@ impl MapView {
         let root = self.repository.root().to_owned();
         let there = node.remote.clone();
         let shown = to.clone();
+        let doing = what(format!("Renaming it to {to}")).to(&from);
         let work = move || {
             verso_worktree::rename(&root, &from, &to)?;
             let still = there.map(|remote| format!(" On {remote} it is still {from}."));
@@ -626,7 +645,7 @@ impl MapView {
                 None,
             ))
         };
-        self.act(tree, work, cx);
+        self.act(doing, tree, work, cx);
         self.wanted = Some(shown);
     }
 
@@ -657,12 +676,13 @@ impl MapView {
                 let title = format!("Delete {name}?");
                 let root = this.repository.root().to_owned();
                 let delete = move |this: &mut Self, cx: &mut Context<Self>| {
+                    let doing = what(format!("Deleting {}", short(&name))).to(&name);
                     let work = move || {
                         verso_worktree::delete(&root, &name, &tip)?;
                         let text = format!("{name} is gone. It was at {}.", brief(&tip));
                         Ok((text, Some(Undo::Delete(name, tip))))
                     };
-                    this.act(None, work, cx);
+                    this.act(doing, None, work, cx);
                 };
                 match detail {
                     // Nothing is lost, and it can be undone.
@@ -685,7 +705,7 @@ impl MapView {
             verso_worktree::fetch(&root)?;
             Ok(("Everything new on the remotes is here.".into(), None))
         };
-        self.act(None, work, cx);
+        self.act(what("Fetching from the remotes"), None, work, cx);
     }
 
     pub(super) fn pull(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -695,11 +715,12 @@ impl MapView {
         };
         let tree = self.tree_of(name).map(|tree| tree.path.clone());
         let (root, name, at) = (self.repository.root().to_owned(), node.name, tree.clone());
+        let doing = what(format!("Pulling from {remote}")).to(&name);
         let work = move || {
             verso_worktree::pull(&root, at.as_deref(), &remote, &name)?;
             Ok((format!("{name} has everything from {remote}."), None))
         };
-        self.act(tree, work, cx);
+        self.act(doing, tree, work, cx);
     }
 
     pub(super) fn push(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -713,11 +734,12 @@ impl MapView {
         let detail = format!("Others start from {name}.");
         let (root, name) = (self.repository.root().to_owned(), node.name);
         let push = move |this: &mut Self, cx: &mut Context<Self>| {
+            let doing = what(format!("Pushing to {remote}")).to(&name);
             let work = move || {
                 verso_worktree::push(&root, &remote, &name, &Push::Add)?;
                 Ok((format!("{name} is on {remote}."), None))
             };
-            this.act(None, work, cx);
+            this.act(doing, None, work, cx);
         };
         match node.main {
             true => self.ask((title, detail, "Push"), window, cx, push),
@@ -744,6 +766,7 @@ impl MapView {
         );
         let (root, name) = (self.repository.root().to_owned(), node.name);
         self.ask((title, detail, "Replace"), window, cx, move |this, cx| {
+            let doing = what(format!("Replacing it on {remote}")).to(&name);
             let work = move || {
                 let how = Push::Replace(there.to_string());
                 verso_worktree::push(&root, &remote, &name, &how)?;
@@ -753,16 +776,16 @@ impl MapView {
                 );
                 Ok((text, None))
             };
-            this.act(None, work, cx);
+            this.act(doing, None, work, cx);
         });
     }
 
-    /// Brings other commits into a branch. `what` names them.
+    /// Brings other commits into a branch. `onto` names them.
     pub(crate) fn join(
         &mut self,
         name: &str,
         other: &str,
-        what: &str,
+        onto: &str,
         how: Join,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -789,23 +812,28 @@ impl MapView {
             });
         }
         let question = (
-            format!("Rebase {name} onto {what}?"),
+            format!("Rebase {name} onto {onto}?"),
             notes.join(" "),
             "Rebase",
         );
-        let (name, other, what) = (name.to_owned(), other.to_owned(), what.to_owned());
+        let (name, other, what_name) = (name.to_owned(), other.to_owned(), onto.to_owned());
         let join = move |this: &mut Self, cx: &mut Context<Self>| {
             let at = tree.clone();
+            let doing = match rebase {
+                true => what(format!("Rebasing onto {}", short(&what_name))),
+                false => what(format!("Merging {} into it", short(&what_name))),
+            };
+            let doing = doing.to(&name);
             let work = move || {
                 let (before, now) = verso_worktree::join(&at, &name, &other, &how)?;
                 let text = match rebase {
-                    true => format!("{name} is on top of {what} now."),
-                    false => format!("{name} has everything from {what}."),
+                    true => format!("{name} is on top of {what_name} now."),
+                    false => format!("{name} has everything from {what_name}."),
                 };
                 let moved = before != now;
                 Ok((text, moved.then_some(Undo::Join(at, now, before))))
             };
-            this.act(Some(tree), work, cx);
+            this.act(doing, Some(tree), work, cx);
         };
         match rebase && !notes.is_empty() {
             true => self.ask(question, window, cx, join),
@@ -840,12 +868,13 @@ impl MapView {
         let (name, tip) = (node.name, node.tip.to_string());
         self.ask(question, window, cx, move |this, cx| {
             let at = tree.clone();
+            let doing = what(format!("Merging into {}", short(&base.name))).to(&name);
             let work = move || {
                 let (before, now) = verso_worktree::join(&at, &base.name, &tip, &Join::Merge)?;
                 let text = format!("{name} is merged into {}.", base.name);
                 Ok((text, Some(Undo::Join(at, now, before))))
             };
-            this.act(Some(tree), work, cx);
+            this.act(doing, Some(tree), work, cx);
         });
     }
 
@@ -909,12 +938,13 @@ impl MapView {
         // There is nothing to go back to from the first one.
         let first = tree.head.is_none();
         let at = path.clone();
+        let doing = what("Committing").to(&branch);
         let work = move || {
             let commit = verso_worktree::commit(&at, &branch, &message, &files)?;
             let text = format!("Committed as {}.", brief(&commit));
             Ok((text, (!first).then_some(Undo::Commit(at, commit))))
         };
-        self.act(Some(path), work, cx);
+        self.act(doing, Some(path), work, cx);
     }
 
     /// The branch of the worktree on screen, if nothing was ever committed.
@@ -1000,10 +1030,12 @@ impl MapView {
         act: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Div {
-        let shown = if self.busy { "Working\u{2026}" } else { label };
+        let progress = self.progress();
+        let busy = progress.is_some();
+        let shown = progress.unwrap_or(label.into());
         let button = button(label, shown, true)
             .debug_selector(|| "act".into())
-            .when(!ready || self.busy, |button| button.opacity(0.5))
+            .when(!ready || busy, |button| button.opacity(0.5))
             .on_click(cx.listener(move |this, _, _, cx| act(this, cx)));
         let failed = self.message.as_ref().filter(|message| message.failed);
         let failed = failed.map(|message| {

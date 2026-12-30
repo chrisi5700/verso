@@ -9,6 +9,7 @@ use crate::window::{VersoWindow, command_button, ellipsis, segments, warn};
 use gpui::{Context, IntoElement, Task, Window, div, prelude::*};
 use std::collections::HashMap;
 use std::sync::Arc;
+use verso_git::Repository;
 
 /// Files read before the result is shown.
 const AT_ONCE: usize = 16;
@@ -41,6 +42,7 @@ impl VersoWindow {
             for files in new.chunks(AT_ONCE) {
                 let (files, repository) = (files.to_vec(), repository.clone());
                 let read = cx.background_executor().spawn(async move {
+                    read_ahead(&repository, &files);
                     let files = files.iter();
                     let read = files.map(|file| {
                         let changes = Document::fingerprints(&repository, file);
@@ -142,6 +144,16 @@ impl VersoWindow {
                 .children(mark),
         )
     }
+}
+
+/// Gets the texts of many files at once.
+pub(crate) fn read_ahead(repository: &Repository, files: &[ChangedFile]) {
+    let versions = files.iter().filter(|file| !file.binary && !file.outside);
+    repository.read_ahead(
+        versions
+            .flat_map(|file| [&file.before, &file.after])
+            .flatten(),
+    );
 }
 
 #[cfg(test)]

@@ -167,6 +167,10 @@ pub struct VersoWindow {
     pub(crate) base: Base,
     /// What other branches go into, as it was when that was last read.
     goals: Goals,
+    /// The branch that was checked out last.
+    branch: Option<String>,
+    /// What is being done with branches.
+    map_progress: Option<SharedString>,
     pub(crate) new_commit: NewCommit,
     pub(crate) tabs: Vec<FileTab>,
     pub(crate) current: usize,
@@ -289,6 +293,8 @@ impl VersoWindow {
             problem: None,
             base: Base::default(),
             goals: Goals::new(),
+            branch: None,
+            map_progress: None,
             new_commit: NewCommit::new(window, cx),
             tabs: Vec::new(),
             current: 0,
@@ -348,6 +354,11 @@ impl VersoWindow {
         cx.observe(&map, |this, map, cx| {
             if this.goals != map.read(cx).goals() {
                 this.watch(cx);
+            }
+            let progress = map.read(cx).progress();
+            if this.map_progress != progress {
+                this.map_progress = progress;
+                cx.notify();
             }
         })
         .detach();
@@ -595,6 +606,11 @@ impl VersoWindow {
             self.open_path(&path, cx);
         }
         let branch = self.snapshot.as_ref().and_then(|s| s.branch.clone());
+        if let Some(map) = self.map.clone().filter(|_| self.branch != branch) {
+            // It knows what the branch goes into.
+            map.update(cx, |map, cx| map.follow(cx));
+        }
+        self.branch.clone_from(&branch);
         self.chats.on_branch(branch.as_deref(), cx);
         cx.notify();
     }
@@ -1597,6 +1613,7 @@ impl VersoWindow {
         let fork = snapshot.and_then(|s| s.fork.as_ref().filter(|_| s.base == Base::Branch));
         match fork {
             Some(fork) => format!("{files} changed since {}", fork.base),
+            None if snapshot.is_none() => "Reading the files\u{2026}".to_owned(),
             None if files == 0 => String::new(),
             None => format!("{files} uncommitted"),
         }
@@ -1947,6 +1964,7 @@ impl VersoWindow {
                 format!("{branch}, compared with {base}")
             }))
             .child(div().flex_1())
+            .children(self.map_progress.clone())
             .children(remote::is_on(cx).then(|| {
                 div()
                     .id("remote-on")

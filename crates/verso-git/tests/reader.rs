@@ -193,7 +193,7 @@ fn staged_and_unstaged_edits_to_one_file_stay_separate() {
 }
 
 #[test]
-fn touched_file_is_not_a_change_and_does_not_rewrite_the_index() {
+fn a_touched_file_is_not_a_change_and_a_locked_index_is_left_alone() {
     let repo = TestRepo::with_files(&[("a", "a\n"), ("b", "b\n")]);
     let file = std::fs::File::options()
         .write(true)
@@ -203,12 +203,44 @@ fn touched_file_is_not_a_change_and_does_not_rewrite_the_index() {
     repo.write("b", "B\n");
     let index = std::fs::read(repo.path(".git/index")).unwrap();
 
-    let changes = repo.unstaged();
-    repo.open().status().unwrap();
+    let index_now = || std::fs::read(repo.path(".git/index")).unwrap();
 
+    let changes = repo.unstaged();
     assert_eq!(changes.files.len(), 1);
     assert_eq!(path_of(&changes.files[0]), "b");
-    assert_eq!(index, std::fs::read(repo.path(".git/index")).unwrap());
+    assert_eq!(index, index_now());
+
+    // While someone else uses the index, it is left alone.
+    let lock = repo.path(".git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    assert_eq!(repo.open().status().unwrap().tracked.len(), 1);
+    assert_eq!(index, index_now());
+    std::fs::remove_file(lock).unwrap();
+}
+
+#[test]
+fn the_first_look_notes_times_and_later_ones_do_not() {
+    let repo = TestRepo::with_files(&[("a", "a\n")]);
+    let touch = |seconds| {
+        let file = std::fs::File::options().write(true).open(repo.path("a"));
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        file.unwrap().set_modified(time).unwrap();
+    };
+    let index = || std::fs::read(repo.path(".git/index")).unwrap();
+    let staged = || {
+        let mut git = verso_core::git_command(&repo.path(""));
+        git.args(["ls-files", "--stage"]).output().unwrap().stdout
+    };
+    touch(1000);
+    let (before, files) = (index(), staged());
+    assert!(repo.open().status().unwrap().tracked.is_empty());
+    let noted = index();
+    assert_ne!(before, noted);
+    touch(2000);
+    assert!(repo.open().status().unwrap().tracked.is_empty());
+    assert_eq!(noted, index());
+    // What is staged is never touched.
+    assert_eq!(files, staged());
 }
 
 #[test]

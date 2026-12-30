@@ -1,17 +1,38 @@
 //! Pull requests on GitHub: what they say, making, merging and reviewing them.
 
+use super::doing::{Steps, What, what};
 use super::git::{Entry, entry};
 use super::*;
 use crate::branches::Link;
 use crate::markdown;
 use crate::project::{Goal, Goals};
+use crate::reviewed::Fingerprint;
+use crate::settings;
 use gpui_component::input::{Textarea, TextareaState};
+use serde::{Deserialize, Serialize};
 use verso_github::{
     Check, Details, Draft, Hub, Method, PullRequest, Rules, State, Trouble, Verdict,
 };
 
 /// How often GitHub is asked while the map is on screen.
 const ASK_AGAIN: Duration = Duration::from_secs(60);
+
+/// The answers that are kept for the next start.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    open: Vec<PullRequest>,
+    merged: Vec<PullRequest>,
+    rules: Rules,
+}
+
+/// The file for the answers about a repository, whichever worktree asks.
+fn kept_file(directory: &Path, repository: &Repository) -> PathBuf {
+    let trees = repository.worktrees().unwrap_or_default();
+    let first = trees.first().map(|tree| tree.path.as_path());
+    let root = first.unwrap_or(repository.root());
+    let name = Fingerprint::new([root.as_os_str().as_encoded_bytes()]);
+    directory.join(format!("{name}.json"))
+}
 
 /// What GitHub has said.
 #[derive(Default)]
@@ -26,16 +47,28 @@ pub(crate) struct Pulls {
     details: HashMap<u64, (String, Details)>,
     pub trouble: Option<Trouble>,
     asked: Option<Instant>,
+    /// The folder for the last answers, until they were read. They are shown
+    /// until there are new ones.
+    kept: Option<PathBuf>,
+    /// The file they are in.
+    file: Option<PathBuf>,
     asking: Option<Task<()>>,
 }
 
 impl Pulls {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(repository: &Repository, cx: &App) -> Self {
+        // Tests keep nothing.
+        let directory = settings::path(cx).and(dirs::data_local_dir());
         Self {
             // Tests must not reach the network.
-            hub: (!cfg!(test)).then(|| Hub::new(root)),
+            hub: (!cfg!(test)).then(|| Hub::new(repository.root())),
+            kept: directory.map(|directory| directory.join("verso").join("pulls")),
             ..Self::default()
         }
+    }
+
+    pub fn is_asking(&self) -> bool {
+        self.asking.is_some()
     }
 
     /// The one that a branch belongs to.
@@ -65,6 +98,15 @@ impl Pulls {
         });
         links.collect()
     }
+}
+
+fn keep(file: &Path, kept: &Kept) -> std::io::Result<()> {
+    if let Some(directory) = file.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let temporary = file.with_extension("new");
+    std::fs::write(&temporary, serde_json::to_vec(kept)?)?;
+    std::fs::rename(temporary, file)
 }
 
 /// The name here for a branch of another repository.
@@ -107,30 +149,72 @@ impl MapView {
         };
         self.pulls.asked = Some(Instant::now());
         let known = self.pulls.rules.clone();
+        let file = self.pulls.file.clone();
+        // Each of them takes about a second.
+        self.read_details(true, cx);
         let answer = cx.background_executor().spawn(async move {
-            let open = hub.list()?;
-            let merged = hub.merged()?;
-            let rules = known.map_or_else(|| hub.rules(), Ok)?;
-            Ok((open, merged, rules))
+            let (open, merged, rules) = std::thread::scope(|scope| {
+                let merged = scope.spawn(|| hub.merged());
+                let rules = scope.spawn(|| known.map_or_else(|| hub.rules(), Ok));
+                let open = hub.list();
+                let merged = merged.join().expect("asking does not panic");
+                (open, merged, rules.join().expect("asking does not panic"))
+            });
+            let kept = Kept {
+                open: open?,
+                merged: merged?,
+                rules: rules?,
+            };
+            if let Some(file) = file {
+                // They are only there to save time.
+                let _ = keep(&file, &kept);
+            }
+            Ok(kept)
         });
         self.pulls.asking = Some(cx.spawn(async move |this, cx| {
             let answer = answer.await;
             // Fails only if the window has closed.
             let _ = this.update(cx, |this, cx| {
+                this.pulls.asking = None;
                 match answer {
-                    Ok((open, merged, rules)) => {
+                    Ok(kept) => {
                         this.pulls.trouble = None;
-                        this.pulls.rules = Some(rules);
-                        this.set_pulls(open, merged, cx);
+                        this.pulls.rules = Some(kept.rules);
+                        this.set_pulls(kept.open, kept.merged, cx);
                     }
                     // What was known stays on screen.
                     Err(trouble) => this.pulls.trouble = Some(trouble),
                 }
-                // Checks and comments change without a new commit.
-                this.read_details(true, cx);
+                this.read_details(false, cx);
                 cx.notify();
             });
         }));
+    }
+
+    /// Shows what GitHub said last time, before it is asked again.
+    pub(super) fn recall_pulls(&mut self, cx: &mut Context<Self>) {
+        let Some(directory) = self.pulls.kept.take() else {
+            return;
+        };
+        let repository = self.repository.clone();
+        let read = cx.background_executor().spawn(async move {
+            let file = kept_file(&directory, &repository);
+            let kept = std::fs::read(&file).ok();
+            let kept = kept.and_then(|text| serde_json::from_slice::<Kept>(&text).ok());
+            (file, kept)
+        });
+        cx.spawn(async move |this, cx| {
+            let (file, kept) = read.await;
+            // Fails only if the window has closed.
+            let _ = this.update(cx, |this, cx| {
+                this.pulls.file = Some(file);
+                if let Some(kept) = kept.filter(|_| this.pulls.rules.is_none()) {
+                    this.set_pulls(kept.open, kept.merged, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn set_pulls(
@@ -389,14 +473,17 @@ impl MapView {
     /// Does something on GitHub and then asks it for the outcome.
     fn on_hub(
         &mut self,
-        work: impl FnOnce(&Hub) -> Result<String, String> + Send + 'static,
+        what: What,
+        work: impl FnOnce(&Hub, &Steps) -> Result<String, String> + Send + 'static,
+        after: impl FnOnce(&mut Self) + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(hub) = self.pulls.hub.clone() else {
             return;
         };
         self.pulls.asked = None;
-        self.act(None, move || Ok((work(&hub)?, None)), cx);
+        let work = move |steps: &Steps| Ok((work(&hub, steps)?, None));
+        self.act_in_steps(what, None, work, after, cx);
     }
 
     pub(crate) fn send(&mut self, cx: &mut Context<Self>) {
@@ -409,11 +496,12 @@ impl MapView {
                 return;
             };
             if !text.is_empty() {
-                let work = move |hub: &Hub| {
+                let work = move |hub: &Hub, _: &Steps| {
                     hub.comment(number, &text).map_err(|why| why.to_string())?;
                     Ok(format!("Your comment is on #{number}."))
                 };
-                self.on_hub(work, cx);
+                let doing = what(format!("Commenting on #{number}")).to(&node.name);
+                self.on_hub(doing, work, |_| (), cx);
             }
             return;
         };
@@ -433,24 +521,34 @@ impl MapView {
         };
         let push = node.local && node.there.as_ref() != Some(&node.tip);
         let root = self.repository.root().to_owned();
-        let work = move |hub: &Hub| {
+        let doing = what("Creating a pull request").to(&node.name);
+        let work = move |hub: &Hub, steps: &Steps| {
             if push {
+                steps.say(format!("Pushing to {remote}"));
                 let how = verso_worktree::Push::Add;
                 verso_worktree::push(&root, &remote, &new.head, &how)?;
             }
+            steps.say("Creating a pull request");
             let url = hub.create(&new).map_err(|why| why.to_string())?;
             let number = url.rsplit('/').next().unwrap_or_default();
             Ok(format!("Pull request #{number} is open."))
         };
-        self.on_hub(work, cx);
+        self.on_hub(doing, work, |_| (), cx);
     }
 
     fn ready(&mut self, number: u64, cx: &mut Context<Self>) {
-        let work = move |hub: &Hub| {
+        let work = move |hub: &Hub, _: &Steps| {
             hub.ready(number).map_err(|why| why.to_string())?;
             Ok(format!("#{number} is ready for review."))
         };
-        self.on_hub(work, cx);
+        let after = move |this: &mut Self| {
+            let mut open = this.pulls.open.iter_mut();
+            if let Some(pull) = open.find(|pull| pull.number == number) {
+                pull.state = State::Open;
+            }
+        };
+        let doing = what(format!("Marking #{number} as ready"));
+        self.on_hub(doing, work, after, cx);
     }
 
     pub(crate) fn start_merge(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -471,25 +569,43 @@ impl MapView {
         };
         let above = self.above(&pull);
         let root = self.repository.root().to_owned();
-        let work = move |hub: &Hub| {
+        let doing = what(format!("Merging #{} on GitHub", pull.number)).to(&node.name);
+        let number = pull.number;
+        // GitHub is asked again, but takes a moment to answer.
+        let after = move |this: &mut Self| {
+            let pulls = &mut this.pulls;
+            if let Some(at) = pulls.open.iter().position(|pull| pull.number == number) {
+                let mut pull = pulls.open.remove(at);
+                for above in &mut pulls.open {
+                    if above.base == pull.head && !pull.fork {
+                        above.base.clone_from(&pull.base);
+                    }
+                }
+                pull.state = State::Merged;
+                pulls.merged.insert(0, pull);
+            }
+        };
+        let work = move |hub: &Hub, steps: &Steps| {
             // Refused if the branch has changed since it was shown.
             let number = pull.number;
             hub.merge(number, method, &pull.commit)
                 .map_err(|why| why.to_string())?;
             let mut text = format!("#{number} is merged into {}.", pull.base);
             for (above, _) in above {
+                steps.say(format!("Pointing #{above} to {}", pull.base));
                 // GitHub does this itself when it deletes the branch.
                 match hub.set_base(above, &pull.base) {
                     Ok(()) => text += &format!(" #{above} goes into {} now.", pull.base),
                     Err(why) => text += &format!(" #{above} could not be changed: {why}"),
                 }
             }
+            steps.say(format!("Fetching {}", pull.base));
             if let Err(why) = verso_worktree::fetch(&root) {
                 text += &format!(" Fetching it failed: {why}");
             }
             Ok(text)
         };
-        self.on_hub(work, cx);
+        self.on_hub(doing, work, after, cx);
     }
 
     /// The pull requests that go into the branch of this one.
@@ -519,6 +635,7 @@ impl MapView {
             false => pull.head.clone(),
         };
         let shown = name.clone();
+        let doing = what(format!("Getting the branch of #{}", pull.number));
         let work = move || {
             match pull.fork {
                 true => verso_worktree::fetch_request(&root, &remote, pull.number, &name)?,
@@ -526,7 +643,7 @@ impl MapView {
             }
             Ok((format!("#{} is on the map as {name}.", pull.number), None))
         };
-        self.act(None, work, cx);
+        self.act(doing, None, work, cx);
         self.wanted = Some(shown);
     }
 
@@ -621,10 +738,14 @@ impl MapView {
             ))
         });
         let commits = count(node.commits.len(), "commit");
+        let (go, new) = match node.commits.len() {
+            1 => ("goes", "a new one"),
+            _ => ("go", "new ones"),
+        };
         let mut notes = vec![match method {
             Method::Merge => format!("{commits} and a merge commit go into {}.", pull.base),
-            Method::Squash => format!("{commits} go into {} as a single new one.", pull.base),
-            Method::Rebase => format!("{commits} go into {} as new ones.", pull.base),
+            Method::Squash => format!("{commits} {go} into {} as a single new one.", pull.base),
+            Method::Rebase => format!("{commits} {go} into {} as {new}.", pull.base),
         }];
         for (number, _) in self.above(pull) {
             let mut note = format!("#{number} builds on it and will go into {}.", pull.base);
