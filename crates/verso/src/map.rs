@@ -82,6 +82,12 @@ enum Part {
     Commits,
 }
 
+/// How the circle of a branch is filled and what surrounds it, which tells
+/// whether there is a pull request for it.
+const OPEN: (theme::Color, theme::Color) = (theme::ACCENT, theme::ACCENT);
+const DRAFT: (theme::Color, theme::Color) = (theme::SELECTED, theme::ACCENT);
+const NO_PULL: (theme::Color, theme::Color) = (theme::EDITOR, theme::LINK);
+
 /// What the lower end of the side panel asks for.
 enum Sheet {
     Closed,
@@ -1092,7 +1098,11 @@ impl MapView {
                 )
                 .child(muted(text))
         };
-        let drag = icon("move", 15., theme::MUTED);
+        let branch = |(fill, line)| {
+            let circle = div().size(ui(12.)).rounded_full().bg(rgb(fill));
+            let circle = circle.border(px(1.5)).border_color(rgb(line));
+            circle.into_any_element()
+        };
         div()
             .absolute()
             .left(ui(12.))
@@ -1107,21 +1117,12 @@ impl MapView {
             .border_1()
             .border_color(rgb(theme::ROW_LINE))
             .text_size(ui(11.5))
+            .child(row(branch(OPEN), "Pull request"))
+            .child(row(branch(DRAFT), "Draft pull request"))
+            .child(row(branch(NO_PULL), "No pull request"))
             .child(row(checked_out.into_any_element(), "Checked out"))
             .child(row(commits.into_any_element(), "Commits"))
             .child(row(conflicts.into_any_element(), "Conflicts"))
-            .child(row(
-                drag.into_any_element(),
-                "Drag a branch onto a worktree to check it out",
-            ))
-            .child(row(
-                icon("zoom-in", 15., theme::MUTED).into_any_element(),
-                "Scroll to zoom, double-click to reset",
-            ))
-            .child(row(
-                icon("folder", 15., theme::MUTED).into_any_element(),
-                "Double-click a worktree to go there",
-            ))
     }
 
     fn message(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -1245,14 +1246,16 @@ impl MapView {
         let here = tree.is_some_and(|tree| tree.path == self.here);
         let selected = self.selected.as_ref() == Some(&node.name);
         let pull = self.pulls.of(&node.name);
-        let open = pull.is_some_and(|pull| pull.state == verso_github::State::Open);
+        let draft = pull.is_some_and(|pull| pull.state == verso_github::State::Draft);
+        let open = pull.is_some() && !draft;
         let clash = matches!(node.merge, Merge::Conflicts(_));
         let (fill, line) = match node {
             _ if clash => (theme::CONFLICT, theme::CONFLICT),
             Node { default: true, .. } => (theme::ACCENT, theme::ACCENT),
             Node { main: true, .. } => (theme::SELECTED, theme::ACCENT),
-            _ if open => (theme::ACCENT, theme::ACCENT),
-            _ => (theme::EDITOR, theme::LINK),
+            _ if open => OPEN,
+            _ if draft => DRAFT,
+            _ => NO_PULL,
         };
         let zoomed = |length| theme::zoomed(length, self.zoom);
         let radius = zoomed(spot.radius);
