@@ -12,6 +12,7 @@ use crate::reviewed::Fingerprint;
 use crate::settings;
 use crate::theme::{self, rgb, ui};
 use crate::times;
+use crate::tree::Folder;
 use crate::window::{count, ellipsis, fold_icon, hint, icon, muted, segment};
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -59,6 +60,8 @@ const STEP: &str = "step-row";
 pub(crate) struct AgentPane {
     pub(crate) root: PathBuf,
     pub(crate) choices: Choices,
+    /// The files of the project, to find them by name.
+    pub(crate) files: Option<Arc<Folder>>,
     /// Where the conversation is kept. `None` in tests.
     file: Option<PathBuf>,
     /// How many chats about this folder another Verso has open, as this one
@@ -171,7 +174,7 @@ impl AgentPane {
             TextareaState::new(window, cx)
                 .auto_grow(2, 12)
                 .submit_on_enter(true)
-                .placeholder("Message the agent")
+                .placeholder("Message the agent. @ finds files, / skills")
                 .default_value(talk.draft.clone())
         });
         let events = [
@@ -217,6 +220,7 @@ impl AgentPane {
             send_when_added: false,
             root,
             choices: Choices::default(),
+            files: None,
             file,
             elsewhere: 0,
             talk,

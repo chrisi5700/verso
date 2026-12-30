@@ -631,6 +631,9 @@ impl VersoWindow {
         self.follow_changes(cx);
         self.follow_progress(cx);
         self.follow_modes(cx);
+        if let Some(snapshot) = &self.snapshot {
+            self.chats.set_files(&snapshot.full_tree, cx);
+        }
         if first {
             self.look_for_debuggers(cx);
         }

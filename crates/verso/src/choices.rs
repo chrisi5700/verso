@@ -1,12 +1,14 @@
-//! The list above the message to the agent: models, permissions or skills.
+//! The list above the message to the agent: models, permissions, skills or paths.
 //! The caret stays in the message, whose arrow keys then move in the list.
 
 use crate::agent::{AgentPane, CLEAR, action_button};
 use crate::command::Command;
+use crate::paths::{Completion, Search, being_written};
 use crate::theme::{self, rgb, ui};
-use crate::window::{ellipsis, icon, list_row, muted};
+use crate::window::{ellipsis, file_icon, icon, list_row, muted};
 use gpui::{
-    App, Context, KeyBinding, ScrollHandle, SharedString, Window, actions, div, prelude::*, px,
+    App, Context, KeyBinding, ScrollHandle, SharedString, Task, Window, actions, div, prelude::*,
+    px,
 };
 use gpui_component::input::InputEvent;
 use verso_agent::{Event, Offer, Pick, Skill};
@@ -32,6 +34,8 @@ pub(crate) enum Panel {
     Model,
     Permissions,
     Skills,
+    /// Those that the one being written may become.
+    Paths,
 }
 
 /// What the agent offers, and the part of it that is shown.
@@ -41,8 +45,10 @@ pub(crate) struct Choices {
     pub panel: Option<Panel>,
     selected: usize,
     scroll: ScrollHandle,
-    /// The list of skills was closed for the message being written.
+    /// The list was closed for the skill or path being written.
     dismissed: bool,
+    paths: Completion,
+    finding: Option<Task<()>>,
     /// Why the agent did not start.
     pub problem: Option<String>,
 }
@@ -61,6 +67,8 @@ struct Row {
 enum Choice {
     Pick(Pick, String),
     Skill(String),
+    /// Which of those that were found.
+    Path(usize),
 }
 
 /// `/name`, as long as nothing follows it.
@@ -103,7 +111,29 @@ fn capitalized(word: &str) -> String {
 }
 
 impl AgentPane {
+    fn path_rows(&self) -> Vec<Row> {
+        let found = self.choices.paths.found.iter().enumerate();
+        let rows = found.map(|(index, found)| {
+            let path = found.path.trim_end_matches(['/', '\\']);
+            let start = path.rfind(['/', '\\']).map_or(0, |slash| slash + 1);
+            Row {
+                heading: None,
+                name: found.path[start..].to_owned(),
+                about: match found.by_name {
+                    true => path[..start].to_owned(),
+                    false => String::new(),
+                },
+                on: false,
+                choice: Choice::Path(index),
+            }
+        });
+        rows.collect()
+    }
+
     fn rows(&self) -> Vec<Row> {
+        if self.choices.panel == Some(Panel::Paths) {
+            return self.path_rows();
+        }
         let (Some(panel), Some(offer)) = (self.choices.panel, &self.choices.offer) else {
             return Vec::new();
         };
@@ -156,6 +186,7 @@ impl AgentPane {
                     choice: Choice::Pick(Pick::Mode, mode.id.into()),
                 })
                 .collect(),
+            Panel::Paths => Vec::new(),
             Panel::Skills => {
                 let text = skill_being_written(&talk.draft).unwrap_or_default();
                 let mut skills = offer.skills.clone();
@@ -306,8 +337,13 @@ impl AgentPane {
         let Some(row) = self.rows().into_iter().nth(index) else {
             return;
         };
+        if let Choice::Path(index) = row.choice {
+            self.choose_path(index, window, cx);
+            return;
+        }
         self.set_panel(None);
         match row.choice {
+            Choice::Path(_) => {}
             Choice::Pick(pick, value) => self.pick(pick, value, cx),
             Choice::Skill(name) => {
                 let rest = match skill_being_written(&self.talk.draft) {
@@ -326,6 +362,61 @@ impl AgentPane {
         cx.notify();
     }
 
+    fn choose_path(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let message = self.message.read(cx);
+        let now = being_written(&message.value(), message.cursor());
+        if now != self.choices.paths.writing {
+            // More was typed since these were found, and others are on their
+            // way, unless the caret went elsewhere.
+            if self.choices.finding.is_none() {
+                self.set_panel(None);
+                cx.notify();
+            }
+            return;
+        }
+        self.set_panel(None);
+        let paths = std::mem::take(&mut self.choices.paths);
+        if let Some((writing, found)) = paths.writing.zip(paths.found.get(index)) {
+            let text = writing.replacement(found);
+            self.message.update(cx, |message, cx| {
+                message.set_selected_range(writing.range, cx);
+                message.replace(text, window, cx);
+            });
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Looks for what the path in front of the caret may become. Returns
+    /// whether there is one.
+    fn find_paths(&mut self, cx: &mut Context<Self>) -> bool {
+        let message = self.message.read(cx);
+        let Some(writing) = being_written(&message.value(), message.cursor()) else {
+            self.choices.finding = None;
+            return false;
+        };
+        let search = Search {
+            writing,
+            root: self.root.clone(),
+            files: self.files.clone(),
+        };
+        let found = cx.background_executor().spawn(async move { search.run() });
+        self.choices.finding = Some(cx.spawn(async move |this, cx| {
+            let paths = found.await;
+            // Fails only if the chat has closed.
+            let _ = this.update(cx, |this, cx| {
+                this.choices.finding = None;
+                let any = !paths.found.is_empty();
+                this.choices.paths = paths;
+                if !this.choices.dismissed {
+                    this.set_panel(any.then_some(Panel::Paths));
+                }
+                cx.notify();
+            });
+        }));
+        true
+    }
+
     /// Reacts to the message, and returns whether it can still be sent.
     pub(crate) fn follow_message(
         &mut self,
@@ -337,14 +428,24 @@ impl AgentPane {
             InputEvent::Focus => self.prepare(cx),
             InputEvent::Change => {
                 let writing = skill_being_written(&self.talk.draft).is_some();
-                self.choices.dismissed &= writing;
+                let path = !writing && self.find_paths(cx);
+                self.choices.dismissed &= writing || path;
                 if writing && !self.choices.dismissed {
+                    self.choices.finding = None;
                     self.set_panel(Some(Panel::Skills));
                     self.prepare(cx);
-                } else if self.choices.panel == Some(Panel::Skills) {
+                } else if self.choices.panel == Some(Panel::Skills)
+                    || self.choices.panel == Some(Panel::Paths) && !path
+                {
                     self.set_panel(None);
                 }
                 cx.notify();
+            }
+            InputEvent::PressEnter { shift: false, .. }
+                if self.choices.panel == Some(Panel::Paths) && !self.choices.paths.marked =>
+            {
+                self.choices.finding = None;
+                self.set_panel(None);
             }
             InputEvent::PressEnter { shift: false, .. } if self.choices.panel.is_some() => {
                 let rows = self.rows();
@@ -367,7 +468,11 @@ impl AgentPane {
 
     fn step_choice(&mut self, forward: bool, cx: &mut Context<Self>) {
         let count = self.rows().len();
-        if count > 0 {
+        let paths = self.choices.panel == Some(Panel::Paths);
+        if paths && !self.choices.paths.marked {
+            self.choices.paths.marked = true;
+            self.select(if forward { 0 } else { count.saturating_sub(1) });
+        } else if count > 0 {
             let step = if forward { 1 } else { count - 1 };
             self.select((self.choices.selected + step) % count);
         }
@@ -375,7 +480,8 @@ impl AgentPane {
     }
 
     pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.choices.dismissed = self.choices.panel == Some(Panel::Skills);
+        let written = [Panel::Skills, Panel::Paths].map(Some);
+        self.choices.dismissed = written.contains(&self.choices.panel);
         self.set_panel(None);
         cx.notify();
     }
@@ -402,12 +508,14 @@ impl AgentPane {
         let panel = self.choices.panel?;
         let rows = self.rows();
         let note = match (&self.choices.offer, &self.choices.problem) {
+            _ if panel == Panel::Paths => None,
             (None, Some(problem)) => Some(problem.clone()),
             (None, None) => Some("Asking the agent what it offers\u{2026}".into()),
             (Some(_), _) if rows.is_empty() => Some("No skill has this name".into()),
             _ => None,
         };
         let selected = self.choices.selected;
+        let marked = panel != Panel::Paths || self.choices.paths.marked;
         let about = rows.get(selected).filter(|_| panel == Panel::Skills);
         let about = about.map(|row| {
             // One line is too short for what many skills say about themselves.
@@ -423,12 +531,19 @@ impl AgentPane {
                 .child(SharedString::from(row.about.clone()))
         });
         let rows = rows.into_iter().enumerate().map(|(index, row)| {
-            let code = matches!(row.choice, Choice::Skill(_));
-            let mark = (panel != Panel::Skills)
+            let code = !matches!(row.choice, Choice::Pick(..));
+            let kind = matches!(row.choice, Choice::Path(_)).then(|| {
+                match row.name.ends_with(['/', '\\']) {
+                    true => icon("folder", 14., theme::MUTED),
+                    false => file_icon(&row.name),
+                }
+            });
+            let mark = matches!(row.choice, Choice::Pick(..))
                 .then(|| icon("check", 14., theme::ACCENT).when(!row.on, |mark| mark.opacity(0.)));
-            let line = list_row(("choice", index), index == selected)
+            let line = list_row(("choice", index), marked && index == selected)
                 .h(ui(ROW_HEIGHT))
                 .children(mark)
+                .children(kind)
                 .child(
                     div()
                         .flex_none()
@@ -517,8 +632,66 @@ impl AgentPane {
 mod tests {
     use super::*;
     use crate::code::tests::{open, settle};
+    use crate::window::VersoWindow;
     use gpui::{TestAppContext, VisualTestContext};
     use verso_agent::{Agent, Mode, Model};
+
+    #[gpui::test]
+    fn paths_are_completed_while_typing(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("src/deep")).unwrap();
+        std::fs::write(directory.path().join("src/deep/one.rs"), "").unwrap();
+        std::fs::write(directory.path().join("src/two.rs"), "").unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
+        let agent = view.read_with(cx, |view: &VersoWindow, _| view.agent().clone());
+        view.update_in(cx, |view, window, cx| {
+            view.run(Command::WriteToAgent, window, cx);
+        });
+        settle(cx);
+        let press = |keys: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            settle(cx);
+        };
+        let write = |text: &str, cx: &mut VisualTestContext| {
+            cx.simulate_input(text);
+            settle(cx);
+        };
+        let state = |cx: &mut VisualTestContext| {
+            agent.read_with(cx, |agent, _| {
+                (agent.talk.draft.clone(), agent.choices.panel)
+            })
+        };
+        write("see @one", cx);
+        assert_eq!(state(cx).1, Some(Panel::Paths));
+        press("enter", cx);
+        assert_eq!(state(cx), ("see src/deep/one.rs ".into(), None));
+
+        // A folder goes on with what is in it.
+        write("and src/de", cx);
+        press("tab", cx);
+        let folder = "see src/deep/one.rs and src/deep/";
+        assert_eq!(state(cx), (folder.into(), Some(Panel::Paths)));
+        press("down tab", cx);
+        assert_eq!(state(cx), (format!("{folder}one.rs "), None));
+
+        // Escape keeps the list away from this path only.
+        write("./sr", cx);
+        press("escape", cx);
+        write("c", cx);
+        assert_eq!(state(cx).1, None);
+        write(" ./sr", cx);
+        assert_eq!(state(cx).1, Some(Panel::Paths));
+
+        // What is typed is sent as it is.
+        press("ctrl-a backspace", cx);
+        write("list src/", cx);
+        assert_eq!(state(cx).1, Some(Panel::Paths));
+        press("enter", cx);
+        assert_eq!(state(cx), (String::new(), None));
+        agent.read_with(cx, |agent, _| {
+            assert_eq!(agent.talk.title(), Some("list src/"));
+        });
+    }
 
     fn offer() -> Offer {
         let model = |id: &str, older: bool| Model {

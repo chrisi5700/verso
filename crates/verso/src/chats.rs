@@ -20,6 +20,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use verso_agent::{Agent, Chat, Conversation, Letter};
 
 pub(crate) const CLAUDE_ICON: &str = "icons/claude.svg";
@@ -56,6 +57,8 @@ pub(crate) struct Chats {
     /// Whether commands for tabs are about chats and not files.
     pub focused: bool,
     strip: TabStrip,
+    /// The files of the project.
+    files: Option<Arc<crate::tree::Folder>>,
     /// The tab that was clicked for its menu, until the mouse leaves it. What
     /// it says about itself would cover the menu.
     menu_on: Option<usize>,
@@ -100,6 +103,7 @@ impl Chats {
             focus: cx.focus_handle(),
             focused: false,
             strip: TabStrip::default(),
+            files: None,
             menu_on: None,
             opening: Task::ready(()),
         };
@@ -172,7 +176,11 @@ impl Chats {
         window: &mut Window,
         cx: &mut Context<VersoWindow>,
     ) {
-        let pane = cx.new(|cx| AgentPane::new(root.to_owned(), file, talk, window, cx));
+        let pane = cx.new(|cx| {
+            let mut pane = AgentPane::new(root.to_owned(), file, talk, window, cx);
+            pane.files.clone_from(&self.files);
+            pane
+        });
         self.tabs.insert(index, ChatTab::new(pane, window, cx));
     }
 
@@ -191,6 +199,15 @@ impl Chats {
 
     pub fn panes<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = &'a AgentPane> {
         self.tabs.iter().map(|tab| tab.pane.read(cx))
+    }
+
+    /// Tells all of them which files there are.
+    pub fn set_files(&mut self, files: &Arc<crate::tree::Folder>, cx: &mut App) {
+        for tab in &self.tabs {
+            tab.pane
+                .update(cx, |pane, _| pane.files = Some(files.clone()));
+        }
+        self.files = Some(files.clone());
     }
 
     /// Tells all of them which branch is checked out.

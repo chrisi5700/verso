@@ -92,6 +92,8 @@ Everything below hangs off this, so it comes first.
       still open elsewhere is continued as a copy.
 - [x] Formulas in LaTeX, in answers, plans and Markdown files.
 - [x] Select text across messages with the mouse.
+- [x] Complete paths in messages, with `@` by name or as they are typed.
+- [ ] The same while a queued message is edited.
 - [x] Pictures in messages, pasted or dropped, shown small above the text.
 - [x] Pictures that the agent looked at, shown small in their step.
 - [x] The time beside every message and step, and how long a step has been

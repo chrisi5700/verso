@@ -796,18 +796,18 @@ fn find_files(files: &Folder, query: &str) -> Vec<Found> {
     found.into_iter().map(file).collect()
 }
 
-fn pattern(query: &str) -> Pattern {
+pub(crate) fn pattern(query: &str) -> Pattern {
     let (case, accents) = (CaseMatching::Ignore, Normalization::Smart);
     Pattern::new(query, case, accents, AtomKind::Fuzzy)
 }
 
-fn score(pattern: &Pattern, text: &str, matcher: &mut Matcher) -> Option<u32> {
+pub(crate) fn score(pattern: &Pattern, text: &str, matcher: &mut Matcher) -> Option<u32> {
     pattern.score(Utf32Str::new(text, &mut Vec::new()), matcher)
 }
 
 /// How well the name of a file fits, whatever folder it is in: 2 if it is the
 /// name, with or without the extension, and 1 if it starts the name.
-fn name_match(path: &str, query: &str) -> u8 {
+pub(crate) fn name_match(path: &str, query: &str) -> u8 {
     let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
     let stem = name.rsplit_once('.').map_or(&*name, |(stem, _)| stem);
     if name == query || stem == query {

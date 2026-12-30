@@ -37,6 +37,7 @@ mod model_settings;
 mod new_commit;
 mod no_git;
 mod palette;
+mod paths;
 mod project;
 mod prompts;
 mod purpose;
