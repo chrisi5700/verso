@@ -11,6 +11,7 @@ use crate::rendered::follow_link;
 use crate::reviewed::Fingerprint;
 use crate::settings;
 use crate::theme::{self, rgb, ui};
+use crate::times;
 use crate::window::{count, ellipsis, fold_icon, hint, icon, muted, segment};
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -424,7 +425,10 @@ impl AgentPane {
             Some(first) => builds::named(first),
             None => "another Verso".into(),
         };
-        let text = format!("Waiting {} for {before}", duration(own.since));
+        let text = format!(
+            "Waiting {} for {before}",
+            times::duration(own.since.elapsed().as_secs())
+        );
         let now = framed(segment("Run now", false)).on_click(cx.listener(move |_, _, _, cx| {
             builds::queue(cx).clone().run_now(session);
         }));
@@ -907,11 +911,21 @@ impl AgentPane {
             .checked_sub(1)
             .and_then(|above| self.talk.items().get(above));
         let row = div().w_full();
+        // Beside the text it would make the layout ask how narrow the text
+        // can be, which is slow if that is long.
+        let time = |item: gpui::Div, right: f32| match times::stamp(index, self.talk.time(index)) {
+            Some((stamp, space)) => item.relative().pr(ui(right + space)).child(
+                stamp
+                    .absolute()
+                    .top(ui(if right > 0. { 10.5 } else { 0.5 }))
+                    .right(ui(right)),
+            ),
+            None => item,
+        };
         let item = match item {
             Item::User(text) => row
                 .child(
-                    div()
-                        .px_3()
+                    time(div().px_3(), 12.)
                         .py(ui(10.))
                         .rounded(px(8.))
                         .bg(rgb(theme::CHROME))
@@ -921,7 +935,8 @@ impl AgentPane {
                 .into_any_element(),
             Item::Agent(text) => {
                 let text = self.markdown(index, text, cx);
-                row.max_w(ui(LONGEST_LINE)).child(text).into_any_element()
+                let text = div().w_full().max_w(ui(LONGEST_LINE)).child(text);
+                time(row, 0.).child(text).into_any_element()
             }
             Item::From(letter) => self.letter(index, letter, cx),
             Item::Tool(tool) => match &tool.sends {
@@ -1014,6 +1029,10 @@ impl AgentPane {
         };
         let has_helper = helper.is_some();
         let id = tool.id.clone();
+        let sent = self.talk.time(index);
+        // Otherwise nothing draws it again every second.
+        let ticks = tool_state == ToolState::Running && self.is_working();
+        let lasts = ticks.then(|| times::running_for(sent)).flatten();
         let state = match tool_state {
             ToolState::Running if waits => Some(("waiting", theme::MUTED)),
             ToolState::Running => Some(("running", theme::MUTED)),
@@ -1083,7 +1102,14 @@ impl AgentPane {
                     .text_size(ui(12.))
                     .text_color(rgb(theme::LINE_NUMBER)),
             )
-            .children(state.map(|(label, colour)| muted(label).text_color(rgb(colour))))
+            .children(state.map(|(label, colour)| {
+                let label = match &lasts {
+                    Some(lasts) => format!("{label} {lasts}"),
+                    None => label.to_owned(),
+                };
+                muted(label).text_color(rgb(colour))
+            }))
+            .children(times::stamp(index, sent).map(|(stamp, _)| stamp))
             // Kept free in every row, so that the states line up.
             .child(div().size(ui(20.)).flex_none().children(to_file))
             .child(match has_helper {
@@ -1332,7 +1358,10 @@ impl AgentPane {
             Turn::Thinking => "Thinking",
             Turn::Stopping => "Stopping",
         };
-        Some(format!("{doing}, {}", duration(self.since)))
+        Some(format!(
+            "{doing}, {}",
+            times::duration(self.since.elapsed().as_secs())
+        ))
     }
 
     /// What it has used, as far as that is known.
@@ -1348,14 +1377,6 @@ impl AgentPane {
             _ => format!("about ${cost:.2} at API prices"),
         });
         context.into_iter().chain(cost).collect()
-    }
-}
-
-fn duration(since: Instant) -> String {
-    let seconds = since.elapsed().as_secs();
-    match seconds {
-        0..60 => format!("{seconds} s"),
-        _ => format!("{} min {} s", seconds / 60, seconds % 60),
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::letters::{self, Letter, Sender, Sends};
+use crate::times::{Times, now};
 use crate::{Agent, Ask, Event, Helper, Image, Notice, Picks, image_names};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -98,6 +99,11 @@ pub struct Conversation {
     /// Who it is with.
     pub agent: Agent,
     items: Vec<Item>,
+    times: Times,
+    /// When that happened which is read from an earlier chat. The time in it
+    /// may be missing.
+    #[serde(skip)]
+    past: Option<Option<u64>>,
     queue: Vec<Queued>,
     last_id: u64,
     /// After an interruption or error the queue waits for the reader.
@@ -182,6 +188,7 @@ impl Conversation {
     /// first item that changed.
     pub fn follow(&mut self, helper: &Helper) -> usize {
         let old = std::mem::replace(&mut self.items, helper.items.clone());
+        self.times = helper.times.clone();
         self.title = Some(helper.about.clone());
         for (new, old) in self.items.iter_mut().zip(&old) {
             if let (Item::Tool(new), Item::Tool(old)) = (new, old)
@@ -299,13 +306,24 @@ impl Conversation {
         }
     }
 
+    fn push(&mut self, item: Item) {
+        let time = self.past.unwrap_or_else(|| Some(now()));
+        self.times.add(self.items.len(), time);
+        self.items.push(item);
+    }
+
+    /// When an item was sent or began, in seconds since 1970, if known.
+    pub fn time(&self, index: usize) -> Option<u64> {
+        self.times.get(index)
+    }
+
     /// Begins a turn, and returns what the agent gets to read.
     fn begin(&mut self, text: String, from: Option<Sender>, alone: u32) -> String {
         self.alone = alone;
         self.told = false;
-        if let Some(Notice::Branch(name)) = &self.notice {
-            self.items.push(Item::Note(on_branch(name)));
-            self.branch = Some(name.clone());
+        if let Some(Notice::Branch(name)) = self.notice.clone() {
+            self.push(Item::Note(on_branch(&name)));
+            self.branch = Some(name);
         }
         self.turn_start = self.items.len();
         if self.side.is_some() && self.title.is_none() {
@@ -314,12 +332,12 @@ impl Conversation {
         }
         self.turn = Turn::Sent;
         let Some(from) = from else {
-            self.items.push(Item::User(text.clone()));
+            self.push(Item::User(text.clone()));
             return text;
         };
         let letter = Letter { from, text };
         let sealed = letter.sealed();
-        self.items.push(Item::From(letter));
+        self.push(Item::From(letter));
         sealed
     }
 
@@ -457,7 +475,7 @@ impl Conversation {
                     last.push_str(&text);
                     return unchanged - 1;
                 }
-                self.items.push(Item::Agent(text));
+                self.push(Item::Agent(text));
                 self.writing = true;
             }
             Event::TextDone(text) => {
@@ -466,12 +484,12 @@ impl Conversation {
                     *last = text;
                     return unchanged - 1;
                 }
-                self.items.push(Item::Agent(text));
+                self.push(Item::Agent(text));
             }
             Event::Tool(tool) => {
                 self.turn = working(self.turn, Turn::Working);
                 self.writing = false;
-                self.items.push(Item::Tool(tool));
+                self.push(Item::Tool(tool));
             }
             Event::HelperStarted {
                 step,
@@ -543,7 +561,7 @@ impl Conversation {
             Event::Context(used) => self.context = Some(used),
             Event::Note(note) => {
                 self.writing = false;
-                self.items.push(Item::Note(note));
+                self.push(Item::Note(note));
             }
             Event::Ended {
                 error,
@@ -560,7 +578,7 @@ impl Conversation {
                     && !self.items[start..].iter().any(answered)
                 {
                     // Commands such as /help answer only here.
-                    self.items.push(Item::Agent(result));
+                    self.push(Item::Agent(result));
                 }
                 return self.end(error);
             }
@@ -688,25 +706,32 @@ impl Conversation {
             }
         }
         if stopped {
-            self.items.push(Item::Note(STOPPED.into()));
+            self.push(Item::Note(STOPPED.into()));
         } else if let Some(error) = error {
-            self.items.push(Item::Error(error));
+            self.push(Item::Error(error));
         }
         start
+    }
+
+    /// Everything up to the next call happened at this time, if it is known.
+    pub(crate) fn recall_at(&mut self, time: Option<u64>) {
+        self.past = Some(time);
     }
 
     /// Adds something that was said before this program took part.
     pub(crate) fn recall(&mut self, item: Item) {
         self.writing = false;
-        self.items.push(item);
+        self.push(item);
     }
 
     /// Leaves out the beginning if there are more items than this.
     pub(crate) fn shorten(&mut self, limit: usize) {
         if self.items.len() > limit {
             let note = "The beginning of this long chat is not shown.";
-            self.items.drain(..self.items.len() - limit);
+            let first = self.items.len() - limit;
+            self.items.drain(..first);
             self.items.insert(0, Item::Note(note.into()));
+            self.times.replace_first(first);
         }
     }
 
@@ -733,7 +758,14 @@ impl Conversation {
             items.pop();
         }
         // The copy does not get to see how these end.
-        items.retain(|item| !matches!(item, Item::Tool(tool) if tool.state == ToolState::Running));
+        let mut times = Times::default();
+        let mut kept = Vec::new();
+        for (index, item) in items.into_iter().enumerate() {
+            if !matches!(&item, Item::Tool(tool) if tool.state == ToolState::Running) {
+                times.add(kept.len(), self.times.get(index));
+                kept.push(item);
+            }
+        }
         let mut note = "Side chat. It knows what was said up to here, and nothing you say below \
                         reaches the original."
             .to_owned();
@@ -741,9 +773,11 @@ impl Conversation {
             note += " The original was in the middle of its work. What it does after this point \
                      is not known here.";
         }
-        items.push(Item::Note(note));
+        times.add(kept.len(), Some(now()));
+        kept.push(Item::Note(note));
         Some(Self {
-            items,
+            items: kept,
+            times,
             images: self.images.clone(),
             fork_of: Some(session),
             side: Some(Side {
@@ -779,8 +813,7 @@ impl Conversation {
             let of = side.of.unwrap_or_default();
             self.title = Some(format!("Copy of {of}"));
         }
-        self.items
-            .push(Item::Note("This is an ordinary chat from here on.".into()));
+        self.push(Item::Note("This is an ordinary chat from here on.".into()));
     }
 
     /// Whether nothing was said or written yet.
@@ -802,6 +835,7 @@ impl Conversation {
 
     /// Prepares a conversation that was saved while a turn was running.
     pub fn restored(mut self) -> Self {
+        self.past = None;
         let unfinished =
             |item: &Item| matches!(item, Item::Tool(tool) if tool.state == ToolState::Running);
         if self.items.iter().any(unfinished) {
@@ -1184,5 +1218,57 @@ mod tests {
         assert!(!tell(&mut task(), true, false, Some("no network")));
         assert!(tell(&mut task(), true, true, None));
         assert!(tell(&mut task(), false, false, Some("no network")));
+    }
+
+    #[test]
+    fn items_keep_their_times() {
+        let times = |talk: &Conversation| -> Vec<_> {
+            (0..talk.items.len())
+                .map(|index| talk.time(index))
+                .collect()
+        };
+        let step = |id: &str, state| {
+            Item::Tool(Tool {
+                id: id.into(),
+                state,
+                ..Tool::default()
+            })
+        };
+        let mut talk = Conversation::default();
+        for (time, item) in [
+            (Some(10), Item::User("Go".into())),
+            (Some(20), step("a", ToolState::Running)),
+            (None, step("b", ToolState::Done)),
+            (Some(40), Item::Agent("Done".into())),
+        ] {
+            talk.recall_at(time);
+            talk.recall(item);
+        }
+        assert_eq!(times(&talk), [Some(10), Some(20), None, Some(40)]);
+
+        // The step that still runs is left out of a copy, and a note is added.
+        talk.session = Some("s".into());
+        let copy = times(&talk.forked().unwrap());
+        assert_eq!(copy[..3], [Some(10), None, Some(40)]);
+        assert!(copy[3] > Some(40));
+
+        let saved = serde_json::to_value(&talk).unwrap();
+        let read: Conversation = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(times(&read), times(&talk));
+
+        // The note in the place of the beginning has none.
+        talk.shorten(2);
+        assert_eq!(times(&talk), [None, None, Some(40)]);
+
+        // Saved by an earlier Verso.
+        let mut old = saved;
+        old.as_object_mut().unwrap().remove("times");
+        let old: Conversation = serde_json::from_value(old).unwrap();
+        let mut old = old.restored();
+        assert_eq!(times(&old), [None; 4]);
+        let before = now();
+        old.submit("More".into());
+        assert!(times(&old)[4] >= Some(before));
+        assert_eq!(times(&old)[..4], [None; 4]);
     }
 }

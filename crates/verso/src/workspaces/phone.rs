@@ -13,9 +13,13 @@ const ANSWERED: &str = "This question is not open any more";
 
 fn open(pane: &AgentPane, count: usize) -> Open {
     let items = pane.talk.items();
+    let first = items.len().saturating_sub(count);
     Open {
         total: items.len(),
-        items: items[items.len().saturating_sub(count)..].to_vec(),
+        items: items[first..].to_vec(),
+        times: (first..items.len())
+            .map(|index| pane.talk.time(index))
+            .collect(),
         queue: pane.talk.queue().to_vec(),
         paused: pane.talk.is_paused(),
         ask: pane.talk.ask().cloned(),

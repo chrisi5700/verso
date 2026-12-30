@@ -19,6 +19,7 @@ mod queue;
 mod read_only;
 mod relay;
 mod session;
+mod times;
 mod usage;
 mod workload;
 

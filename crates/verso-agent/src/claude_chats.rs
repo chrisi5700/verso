@@ -7,7 +7,7 @@
 
 use crate::conversation::on_branch;
 use crate::letters::Letter;
-use crate::{Agent, Conversation, Event, Item, Notice, Side, claude, image_names};
+use crate::{Agent, Conversation, Event, Item, Notice, Side, claude, image_names, usage};
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 use verso_core::background_command;
 
 /// The files can be huge. What a list needs is near both ends.
@@ -298,6 +298,9 @@ pub fn open_chat(chat: &Chat, root: &Path) -> io::Result<Conversation> {
     }
     let mut talk = Conversation::default();
     for record in current(&records, &parents) {
+        let time = record["timestamp"].as_str().and_then(usage::time);
+        let time = time.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        talk.recall_at(time.map(|time| time.as_secs()));
         if let Some(notice) = claude::notice(record) {
             recall_notice(&mut talk, notice);
         }
@@ -425,9 +428,11 @@ mod tests {
         command["origin"] = json!({});
         let mut meta = user("n", json!("m"), "internal");
         meta["isMeta"] = json!(true);
+        let mut first = user("a", Value::Null, "first\nline");
+        first["timestamp"] = json!("2000-02-29T12:00:01.5Z");
         let records = [
             json!({ "type": "ai-title", "aiTitle": "Old title" }),
-            user("a", Value::Null, "first\nline"),
+            first,
             user("x", json!("a"), "taken back"),
             // Two steps side by side: the path goes only through the second.
             agent("b", "a", "answer-1", step("one")),
@@ -471,6 +476,7 @@ mod tests {
             (Some("id-1"), "m")
         );
         assert!(!talk.is_working());
+        assert_eq!((talk.time(0), talk.time(1)), (Some(951_825_601), None));
         chat.file = folder.join("missing.jsonl");
         assert!(open_chat(&chat, root).is_err());
     }

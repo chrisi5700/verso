@@ -1,6 +1,7 @@
 //! Subagents: helpers that an agent starts for a piece of its own work.
 
 use crate::letters::Letter;
+use crate::times::{Times, now};
 use crate::{Event, Item, ToolState};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,8 @@ pub struct Helper {
     pub background: bool,
     pub state: ToolState,
     pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Times::is_empty")]
+    pub(crate) times: Times,
     /// Changes with everything else.
     #[serde(skip)]
     pub version: u64,
@@ -35,8 +38,14 @@ impl Helper {
             background: false,
             state: ToolState::Running,
             items: Vec::new(),
+            times: Times::default(),
             version: 0,
         }
+    }
+
+    fn push(&mut self, item: Item) {
+        self.times.add(self.items.len(), Some(now()));
+        self.items.push(item);
     }
 
     pub fn is_running(&self) -> bool {
@@ -48,7 +57,7 @@ impl Helper {
         self.state = ToolState::Running;
         self.version += 1;
         if !letter.text.is_empty() {
-            self.items.push(Item::From(letter));
+            self.push(Item::From(letter));
         }
     }
 
@@ -70,8 +79,8 @@ impl Helper {
     pub(crate) fn apply(&mut self, event: Event) {
         self.version += 1;
         match event {
-            Event::TextDone(text) => self.items.push(Item::Agent(text)),
-            Event::Tool(tool) => self.items.push(Item::Tool(tool)),
+            Event::TextDone(text) => self.push(Item::Agent(text)),
+            Event::Tool(tool) => self.push(Item::Tool(tool)),
             Event::ToolDone {
                 id,
                 failed,
@@ -97,6 +106,7 @@ impl Helper {
         }
         if self.items.len() > MAX_ITEMS {
             self.items.remove(1);
+            self.times.remove(1);
         }
     }
 

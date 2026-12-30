@@ -55,6 +55,8 @@ main h2 { margin: 14px 2px 6px; font-size: 13px; font-weight: 600; color: var(--
 }
 .waiting { opacity: .6; }
 .from { padding: 8px 12px; border-left: 3px solid var(--line); }
+time { flex: none; color: var(--muted); font-size: 12px; font-weight: 400; }
+.item > time { float: right; margin: 2px 0 0 10px; }
 .note { color: var(--muted); font-size: 14px; }
 .error { color: var(--failed); white-space: pre-wrap; }
 .step { margin: 0 0 6px; }

@@ -101,10 +101,14 @@ fn recalled(chat: &Chat, thread: &Value, root: &Path) -> Conversation {
     talk.agent = Agent::Codex;
     let turns = thread["turns"].as_array().into_iter().flatten();
     for turn in turns {
+        let began = turn["startedAt"].as_u64();
         for item in turn["items"].as_array().into_iter().flatten() {
             if item["type"] == "userMessage" {
+                talk.recall_at(began);
                 said(&mut talk, item);
             }
+            // Only the turn has a time, and this may be much later.
+            talk.recall_at(None);
             for event in codex::recalled(item, root) {
                 talk.apply(event);
             }

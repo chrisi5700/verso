@@ -402,7 +402,24 @@ function drawList() {
   main.replaceChildren(...inside);
 }
 
+/** When it was sent, with the day unless that is today. */
+function time(item) {
+  if (!item.time) return "";
+  const at = new Date(item.time * 1000);
+  const clock = { hour: "2-digit", minute: "2-digit" };
+  const today = at.toDateString() === new Date().toDateString();
+  const label = at.toLocaleString([], today ? clock : { day: "numeric", month: "short", ...clock });
+  return make("time", "", label);
+}
+
 function drawItem(item, index) {
+  const node = drawInside(item, index);
+  // A step has it in its row.
+  if (["user", "from", "agent"].includes(item.kind)) node.prepend(time(item));
+  return node;
+}
+
+function drawInside(item, index) {
   switch (item.kind) {
     case "user":
       return make("div", "item user", item.text);
@@ -433,6 +450,7 @@ function drawStep(item, index) {
   });
   row.append(make("b", "", item.name), make("span", "", item.text));
   if (item.state === "running") row.append(make("i", "works", "\u2026"));
+  row.append(time(item));
   const node = make("div", `step ${item.state}`, row);
   return node;
 }

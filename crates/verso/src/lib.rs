@@ -52,6 +52,7 @@ mod status;
 mod tabs;
 mod terminal;
 mod theme;
+mod times;
 mod tree;
 mod usage;
 mod watch;

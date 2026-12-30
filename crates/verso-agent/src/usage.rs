@@ -370,7 +370,7 @@ fn read_codex(file: &Path, found: &mut Found) -> std::io::Result<()> {
 }
 
 /// Reads a time such as `2026-12-27T17:56:14.737Z`, to the second.
-fn time(text: &str) -> Option<SystemTime> {
+pub(crate) fn time(text: &str) -> Option<SystemTime> {
     let part = |range: std::ops::Range<usize>| text.get(range)?.parse::<u64>().ok();
     let (year, month, day) = (part(0..4)?, part(5..7)?, part(8..10)?);
     let (hour, minute, second) = (part(11..13)?, part(14..16)?, part(17..19)?);

@@ -80,7 +80,10 @@ fn ask(ask: &Ask, words: &Text, drawings: &mut Drawings) -> Value {
 
 fn open(open: &Open, words: &Text, drawings: &mut Drawings) -> Value {
     let items = open.items.iter().enumerate().map(|(index, of)| {
-        let item = item(of, index + 1 == open.items.len(), words, drawings);
+        let mut item = item(of, index + 1 == open.items.len(), words, drawings);
+        if let Some(Some(time)) = open.times.get(index) {
+            item["time"] = json!(time);
+        }
         json!({ "hash": hash(&item), "item": item })
     });
     let queue = open.queue.iter().map(|queued| {
@@ -143,6 +146,7 @@ mod tests {
             let open = Some(Open {
                 total: 5,
                 items,
+                times: vec![Some(7), None],
                 ..Open::default()
             });
             super::look(
@@ -161,6 +165,8 @@ mod tests {
         let mut next = look("b c");
         assert_ne!(hash(&first), hash(&next));
         without(&mut next, &hashes.collect());
+        assert_eq!(first["open"]["items"][0]["item"]["time"], 7);
+        assert!(first["open"]["items"][1]["item"]["time"].is_null());
         assert!(next["open"]["items"][0]["item"].is_null());
         assert_eq!(next["open"]["items"][1]["item"]["html"], "<p>b c</p>");
     }

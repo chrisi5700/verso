@@ -2,6 +2,7 @@
 
 use crate::agent::{AgentEvent, AgentPane, framed};
 use crate::theme::{self, Color, rgb, ui};
+use crate::times;
 use crate::window::{ellipsis, icon, muted, segment};
 use crate::workspaces::agent_called;
 use gpui::{AnyElement, Context, FontWeight, IntoElement, Rgba, div, prelude::*, px};
@@ -163,7 +164,9 @@ impl AgentPane {
             .child(icon(heading.icon, 14., colour))
             .child(div().flex_none().child(heading.before))
             .child(name)
-            .child(muted(heading.after));
+            .child(muted(heading.after))
+            .child(div().flex_1())
+            .children(times::stamp(index, self.talk.time(index)).map(|(stamp, _)| stamp));
         div()
             .w_full()
             .px_3()

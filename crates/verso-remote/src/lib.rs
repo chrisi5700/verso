@@ -115,6 +115,8 @@ pub struct Open {
     /// How many items there are, of which `items` are the last.
     pub total: usize,
     pub items: Vec<Item>,
+    /// When these were sent, in seconds since 1970, where that is known.
+    pub times: Vec<Option<u64>>,
     pub queue: Vec<Queued>,
     /// Whether the queue waits for the reader.
     pub paused: bool,
