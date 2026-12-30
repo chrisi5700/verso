@@ -944,6 +944,9 @@ impl AgentPane {
                 .into_any_element(),
         };
         inset(item)
+            // Otherwise its buttons take the clicks for those with the same
+            // name in other items.
+            .id(("item", index))
             .pt(ui(space_above(above, &self.talk.items()[index])))
             .into_any_element()
     }

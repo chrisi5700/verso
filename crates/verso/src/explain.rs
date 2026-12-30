@@ -295,9 +295,11 @@ impl AgentPane {
             None => "Explain",
         };
         let button = segment(label, false).bg(rgb(theme::PANEL));
-        let button = framed(button).on_click(cx.listener(move |this, _, _, cx| {
-            this.explain(index, cx);
-        }));
+        let button = framed(button)
+            .debug_selector(move || format!("explain-{index}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.explain(index, cx);
+            }));
         Some(corner(button))
     }
 
@@ -354,8 +356,9 @@ fn corner(child: impl IntoElement) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code::tests::git;
-    use verso_agent::ToolState;
+    use crate::code::tests::{git, open, settle};
+    use gpui::{Modifiers, TestAppContext};
+    use verso_agent::{Event, ToolState};
 
     fn step(name: &str, detail: &str, output: &str) -> Item {
         Item::Tool(Tool {
@@ -434,6 +437,43 @@ mod tests {
         assert!(text.contains("own code") && text.contains("own script"));
         for kept in ["ignored", "secret", "elsewhere"] {
             assert!(!text.contains(kept), "{kept}");
+        }
+    }
+
+    #[gpui::test]
+    fn every_open_step_can_be_explained(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = open(directory.path(), ["a\n", "b\n"], cx);
+        let agent = view.update(cx, |view, cx| {
+            view.set_layout(crate::window::Layout::Agent, cx);
+            view.agent().clone()
+        });
+        agent.update(cx, |agent, cx| {
+            agent.send_text("Go".into(), cx);
+            let steps = ["one", "two"].map(|id| {
+                Event::Tool(Tool {
+                    id: id.into(),
+                    name: "Bash".into(),
+                    detail: "command: sleep 5".into(),
+                    ..Tool::default()
+                })
+            });
+            agent.apply(steps.into(), cx);
+            for index in [1, 2] {
+                agent.unfolded.insert(index);
+                agent.step_changed(index, cx);
+            }
+        });
+        settle(cx);
+        // The lower one first, while both buttons still say the same.
+        for (selector, id) in [("explain-2", "two"), ("explain-1", "one")] {
+            let button = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(button, Modifiers::none());
+            settle(cx);
+            agent.read_with(cx, |agent, _| {
+                // Without permission to send code, it says so.
+                assert!(agent.explaining.contains_key(id), "{id} got no click");
+            });
         }
     }
 
