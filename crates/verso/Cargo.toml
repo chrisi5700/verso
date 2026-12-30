@@ -83,6 +83,9 @@ oo7 = { version = "0.7", default-features = false, features = ["async-std", "nat
 gpui_platform = { version = "0.3", features = ["font-kit"] }
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 
+[build-dependencies]
+embed-resource = "3"
+
 [dev-dependencies]
 dunce = "1"
 gpui = { version = "0.3", features = ["test-support"] }

@@ -28,6 +28,8 @@ Everything below hangs off this, so it comes first.
 - [x] Vertical scroll bars.
 - [ ] Until the agent has said what it offers, its model and permissions are
       shown by their raw names, such as `claude-opus-5-6` and `auto`.
+- [x] A logo, and an icon on Windows.
+- [ ] Icons on Linux, which take a desktop entry, and on macOS.
 
 ## 3. Settings (US15)
 

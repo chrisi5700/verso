@@ -1,4 +1,9 @@
-# Verso
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="crates/verso/assets/logo/verso-dark.svg">
+    <img src="crates/verso/assets/logo/verso-light.svg" alt="Verso" width="380">
+  </picture>
+</h1>
 
 An IDE for working with coding agents. Claude Code or Codex writes in one half
 of the window, and you read, question, edit, run and debug the result in the
@@ -8,8 +13,8 @@ Agents write code faster than anyone can review it, so Verso puts reading
 first. It is a native program written in Rust, meant to stay quick in
 repositories with a million lines.
 
-> Verso is young. It is developed on Linux, inside itself. It should also run on
-> Windows and macOS, but has not been tried there yet.
+> Verso is young. It is developed on Linux, inside itself, and also used on
+> Windows. It should run on macOS, but has not been tried there yet.
 
 ## What you can do with it
 
