@@ -48,7 +48,6 @@ mod settings;
 mod settings_page;
 mod sources;
 mod statistics;
-mod status;
 mod tabs;
 mod terminal;
 mod theme;

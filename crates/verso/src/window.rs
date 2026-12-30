@@ -18,7 +18,7 @@ use crate::map::MapView;
 #[cfg(test)]
 use crate::model_settings::ModelSettings;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
-use crate::project::{Base, ChangedFile, Snapshot, short};
+use crate::project::{Base, ChangedFile, GitState, Snapshot, short};
 use crate::recent;
 use crate::remote::{self, RemotePage};
 use crate::review::Progress;
@@ -69,7 +69,6 @@ const GATHER: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Code,
-    Status,
     Settings,
     Statistics,
     Remote,
@@ -757,7 +756,6 @@ impl VersoWindow {
             Command::CloseTab if self.in_chats() => self.chats.can_close(cx),
             Command::CloseTab => match self.tab {
                 Tab::Code => !self.tabs.is_empty(),
-                Tab::Status => false,
                 Tab::Settings | Tab::Statistics | Tab::Remote => true,
             },
             Command::OpenSettingsFile => settings::path(cx).is_some(),
@@ -808,7 +806,6 @@ impl VersoWindow {
             | Command::ChangesAsList
             | Command::ChangesAsTree
             | Command::ChangesByPurpose
-            | Command::ShowGitStatus
             | Command::WriteToAgent
             | Command::ChooseModel
             | Command::UseSkill
@@ -1052,7 +1049,6 @@ impl VersoWindow {
             }
             Command::SortChanges => self.sort_changes(false, cx),
             Command::ProposePurposes => self.sort_changes(true, cx),
-            Command::ShowGitStatus => self.set_tab(Tab::Status, cx),
             Command::LayoutCode => self.set_layout(Layout::Code, cx),
             Command::LayoutBoth => self.set_layout(Layout::Both, cx),
             Command::LayoutAgent => self.set_layout(Layout::Agent, cx),
@@ -1751,14 +1747,6 @@ impl VersoWindow {
                 }));
             tabs.push(self.tab_menu(tab, index, cx));
         }
-        let status = tab(
-            "status".into(),
-            "Git status",
-            tab_icon("git-branch"),
-            self.tab == Tab::Status,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Status, cx)));
-        tabs.push(status.into_any_element());
         if self.settings.is_some() {
             let close = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
@@ -1801,8 +1789,7 @@ impl VersoWindow {
         }
         let shown = match self.tab {
             Tab::Code => self.current,
-            Tab::Status => self.tabs.len(),
-            Tab::Settings => self.tabs.len() + 1,
+            Tab::Settings => self.tabs.len(),
             Tab::Statistics => statistics,
             // The last one.
             Tab::Remote => tabs.len() - 1,
@@ -1857,9 +1844,6 @@ impl VersoWindow {
         if let Some(problem) = &self.problem {
             return focused_notice(problem.clone(), &self.code_focus).into_any_element();
         }
-        if let (Some(why), Tab::Status) = (self.no_git(), self.tab) {
-            return self.offer_repository(why, cx).into_any_element();
-        }
         match (&self.snapshot, self.tab) {
             (Some(_), Tab::Code) if self.commit.changes.is_some() && self.tabs.is_empty() => {
                 let text = match self.changes().is_empty() {
@@ -1871,14 +1855,14 @@ impl VersoWindow {
             (None, _) => {
                 focused_notice("Reading the repository", &self.code_focus).into_any_element()
             }
-            (Some(snapshot), tab)
+            (Some(snapshot), _)
                 if snapshot.no_git.is_none()
                     && snapshot.files.is_empty()
-                    && (tab == Tab::Status || self.tabs.is_empty()) =>
+                    && self.panel == self.changes_panel
+                    && self.tabs.is_empty() =>
             {
                 focused_notice("Nothing has changed", &self.code_focus).into_any_element()
             }
-            (_, Tab::Status) => self.status_table(cx).into_any_element(),
             _ if self.tabs.is_empty() => {
                 focused_notice("No file is open", &self.code_focus).into_any_element()
             }
@@ -2516,6 +2500,10 @@ pub(crate) fn line_count(file: &ChangedFile) -> impl IntoElement {
         })
     };
     let count = div().flex_none().flex().gap(ui(6.));
+    if file.git == GitState::Conflicted {
+        let conflict = div().text_color(rgb(theme::REMOVED)).child("conflict");
+        return count.child(conflict);
+    }
     match file.lines {
         None => count.child(div().text_color(rgb(theme::ADDED)).child("new")),
         Some(_) if file.binary => count.child(muted("binary")),

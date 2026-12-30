@@ -115,10 +115,7 @@ pub struct Snapshot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitState {
-    Committed,
-    Staged,
-    PartlyStaged,
-    Unstaged,
+    Tracked,
     Untracked,
     Conflicted,
 }
@@ -398,18 +395,9 @@ fn choose_base(preferred: Option<&Base>, head: Oid, fork: Option<&Oid>) -> (Base
 impl ChangedFile {
     fn tracked(change: FileChange, status: &Status) -> Option<Self> {
         let mut file = Self::compared(change)?;
-        let path = &file.path;
-        let entry = status
-            .tracked
-            .iter()
-            .find(|entry| entry.path == *path || entry.original.as_ref() == Some(path));
-        file.git = match entry {
-            _ if status.conflicted.contains(path) => GitState::Conflicted,
-            Some(entry) if entry.staged && entry.unstaged => GitState::PartlyStaged,
-            Some(entry) if entry.staged => GitState::Staged,
-            Some(_) => GitState::Unstaged,
-            None => GitState::Committed,
-        };
+        if status.conflicted.contains(&file.path) {
+            file.git = GitState::Conflicted;
+        }
         Some(file)
     }
 
@@ -438,7 +426,7 @@ impl ChangedFile {
             before: change.before,
             after: change.after,
             binary,
-            git: GitState::Committed,
+            git: GitState::Tracked,
             lines: Some(lines),
             blocks: verso_review::blocks(&hunks),
             outside: false,
@@ -458,7 +446,7 @@ impl ChangedFile {
             }),
             path,
             binary: false,
-            git: GitState::Committed,
+            git: GitState::Tracked,
             lines: Some(LineCount {
                 added: 0,
                 removed: 0,

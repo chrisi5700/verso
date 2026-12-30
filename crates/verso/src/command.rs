@@ -129,7 +129,6 @@ commands! {
         ChangesByPurpose "Show changes by purpose",
         SortChanges "Sort new changes by purpose",
         ProposePurposes "Propose purposes again and sort all changes",
-        ShowGitStatus "Show Git status",
         LayoutCode "Show only code",
         LayoutBoth "Show code and agent",
         LayoutAgent "Show only the agent",

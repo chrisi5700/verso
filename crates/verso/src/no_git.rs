@@ -130,7 +130,6 @@ mod tests {
         assert!(offers(cx).is_none());
         for command in [
             Command::ShowChanges,
-            Command::ShowGitStatus,
             Command::ShowBranches,
             Command::Commit,
             Command::ShowCommit,

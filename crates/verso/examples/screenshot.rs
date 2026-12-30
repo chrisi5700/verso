@@ -105,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     window.update(&mut cx, |view, window, cx| {
         view.run(Command::CloseTab, window, cx);
     })?;
-    let steps: [(&str, Command); 13] = [
+    let steps: [(&str, Command); 12] = [
         ("1-start", Command::LayoutCode),
         ("2-next", Command::NextChange),
         ("3-in-place", Command::OldCodeInPlace),
@@ -113,7 +113,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("5-unfolded", Command::OldCodeUnfolded),
         ("6-tree", Command::ChangesAsTree),
         ("7-all-files", Command::ShowFiles),
-        ("8-status", Command::ShowGitStatus),
         ("9-settings", Command::OpenSettings),
         ("10-map", Command::ShowBranches),
         ("11-agent", Command::LayoutBoth),
