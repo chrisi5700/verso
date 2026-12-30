@@ -9,6 +9,7 @@ mod branch;
 mod check;
 mod commit;
 mod remote;
+mod submodules;
 
 pub use branch::{Join, create, delete, go_back, join, rename, start};
 pub use commit::{Files, commit, uncommit};
@@ -127,12 +128,18 @@ pub fn add(repository: &Path, folder: &Path, start: &Start) -> Done {
 /// Deletes the folder of a worktree, with what Git ignores in it. Its branch
 /// stays.
 pub fn remove(repository: &Path, folder: &Path) -> Done {
+    let mut args = vec![OsStr::new("worktree"), OsStr::new("remove")];
     if folder.exists() {
         check_clean(folder)?;
         check_commits(folder)?;
+        // Git refuses all that have submodules, whatever is in them. One that
+        // is locked stays even so.
+        if submodules::check_submodules(folder)? {
+            args.push(OsStr::new("--force"));
+        }
     }
-    let args = ["worktree", "remove", "--"].map(OsStr::new);
-    run(repository, args.into_iter().chain([folder.as_os_str()]))
+    args.extend([OsStr::new("--"), folder.as_os_str()]);
+    run(repository, args)
 }
 
 /// Commits that no branch has would be lost with the worktree.

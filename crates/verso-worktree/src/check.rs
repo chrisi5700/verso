@@ -145,7 +145,7 @@ fn merged(tree: &Path, commit: &str) -> Option<String> {
         .then(|| first.to_owned())
 }
 
-fn read(tree: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn read(tree: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     succeeded(git_command(tree).args(args).output())
 }
 

@@ -125,3 +125,71 @@ fn worktrees_come_and_go_without_losing_work() {
     // The one with the repository in it cannot.
     assert!(remove(&root, &root).is_err());
 }
+
+#[test]
+fn a_worktree_with_submodules_goes_only_if_nothing_in_them_is_lost() {
+    let directory = tempfile::tempdir().unwrap();
+    let make = |name: &str| {
+        let root = directory.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        root
+    };
+    let commit = |root: &Path, text: &str| {
+        std::fs::write(root.join("a.txt"), text).unwrap();
+        git(root, &["add", "-A"]);
+        let who = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+        let args = ["-c", "commit.gpgsign=false", "commit", "-qm", text];
+        git(root, &[&who[..], &args].concat());
+    };
+    let (library, root) = (make("library"), make("project"));
+    commit(&library, "library");
+    let url = library.to_str().unwrap();
+    let local = ["-c", "protocol.file.allow=always", "submodule"];
+    git(
+        &root,
+        &[&local[..], &["add", "-q", url, "libs/one"]].concat(),
+    );
+    commit(&root, "project");
+    let head = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let tree = directory.path().join("tree");
+    let fill = || {
+        add(&root, &tree, &Start::Existing(Target::Commit(head.clone()))).unwrap();
+        git(&tree, &[&local[..], &["update", "-q", "--init"]].concat());
+        tree.join("libs/one")
+    };
+
+    let inner = fill();
+    std::fs::write(inner.join("new.txt"), "").unwrap();
+    git(&tree, &["config", "submodule.libs/one.ignore", "all"]);
+    let refused = |why: &str| {
+        let error = remove(&root, &tree).unwrap_err();
+        assert!(error.contains("libs/one") && error.contains(why), "{error}");
+        assert!(inner.join("a.txt").exists());
+    };
+    refused("uncommitted");
+    std::fs::remove_file(inner.join("new.txt")).unwrap();
+    git(&inner, &["switch", "-qc", "work"]);
+    commit(&inner, "only here");
+    git(&inner, &["switch", "-q", "--detach", "origin/main"]);
+    refused("not pushed");
+    // The main worktree can have them as well.
+    let main = root.join("libs/one");
+    let from = [inner.to_str().unwrap(), "work:work"];
+    git(&main, &[&["fetch", "-q"][..], &from].concat());
+    git(&tree, &["worktree", "lock", "."]);
+    assert!(remove(&root, &tree).unwrap_err().contains("locked"));
+    git(&tree, &["worktree", "unlock", "."]);
+    remove(&root, &tree).unwrap();
+    assert!(!tree.exists() && main.join("a.txt").exists());
+
+    // Not checked out any more, but the commit is still there.
+    let inner = fill();
+    git(&inner, &["switch", "-q", "--detach"]);
+    commit(&inner, "not checked out");
+    git(&inner, &["switch", "-qc", "more"]);
+    git(&inner, &["switch", "-q", "--detach", "origin/main"]);
+    git(&tree, &["submodule", "--quiet", "deinit", "libs/one"]);
+    let error = remove(&root, &tree).unwrap_err();
+    assert!(error.contains("not pushed"), "{error}");
+}
