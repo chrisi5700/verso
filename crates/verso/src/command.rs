@@ -124,6 +124,7 @@ commands! {
         ShowBreakpoints "Show breakpoints" "mod-shift-d",
         ShowBranches "Show branches and worktrees" "mod-shift-b",
         ToggleSidebar "Show or hide the sidebar" "mod-b",
+        ToggleIgnored "Show or hide files that Git ignores",
         ChangesAsList "Show changes as a list",
         ChangesAsTree "Show changes as a tree",
         ChangesByPurpose "Show changes by purpose",

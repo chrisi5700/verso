@@ -145,9 +145,11 @@ pub struct ChangedFile {
     pub blocks: Vec<Block>,
     /// Whether it is outside the repository. Its path is the full one then.
     pub outside: bool,
+    /// Whether it is a file of the project that Git does not list.
+    pub ignored: bool,
     /// The commit whose version this is, instead of the one on disk.
     pub commit: Option<Oid>,
-    /// Detects edits to untracked files, for which Git reports no hash.
+    /// Detects edits to untracked and ignored files, for which Git reports no hash.
     modified: Option<(SystemTime, u64)>,
 }
 
@@ -521,6 +523,7 @@ impl ChangedFile {
             lines: Some(lines),
             blocks: verso_review::blocks(&hunks),
             outside: false,
+            ignored: false,
             commit: None,
             modified: None,
         })
@@ -544,6 +547,7 @@ impl ChangedFile {
             }),
             blocks: Vec::new(),
             outside: false,
+            ignored: false,
             commit: None,
             modified: None,
         }
@@ -555,6 +559,22 @@ impl ChangedFile {
             outside: true,
             ..Self::unchanged(path)
         }
+    }
+
+    /// A file that Git does not list, if there is one.
+    pub fn ignored(root: &Path, path: &RepoPath) -> Option<Self> {
+        let full = root.join(path.to_path()?);
+        let metadata = full.metadata().ok().filter(|m| m.is_file())?;
+        if path.as_bytes().starts_with(b".git/") {
+            // Nobody should edit these by accident.
+            let full = full.as_os_str().as_encoded_bytes();
+            return Some(Self::outside(RepoPath::new(full)));
+        }
+        Some(Self {
+            ignored: true,
+            modified: Some((metadata.modified().ok()?, metadata.len())),
+            ..Self::unchanged(path.clone())
+        })
     }
 
     /// Identifies what was compared, for marking the whole file as reviewed.
@@ -582,6 +602,7 @@ impl ChangedFile {
             lines: None,
             blocks: Vec::new(),
             outside: false,
+            ignored: false,
             commit: None,
             modified,
         }

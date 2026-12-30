@@ -421,7 +421,7 @@ impl VersoWindow {
         }
         let made = match &change {
             Change::File(path) | Change::Copy(_, path) => {
-                if listed {
+                if listed || self.shows_ignored {
                     self.remember_place();
                     // It is opened as soon as it has been found.
                     self.wanted = Some(RepoPath::new(path.as_str()));
@@ -440,9 +440,10 @@ impl VersoWindow {
         };
         if let Some(path) = made {
             self.unfold(path);
-            if !listed {
+            if !listed && !self.shows_ignored {
                 let title = format!("{} is not shown", disk::split(path).1);
-                let detail = "It is there, but Git is told to ignore files with this name.";
+                let detail = "It is there, but Git is told to ignore files with this name. \
+                              The eye above the files shows them.";
                 warn(&title, detail, window, cx);
             }
         }
@@ -456,7 +457,10 @@ impl VersoWindow {
         for index in 0..self.tabs.len() {
             let file = &self.tabs[index].file;
             if let Some(path) = follow(&file.path).filter(|_| file.is_on_disk()) {
-                self.tabs[index].file = ChangedFile::unchanged(path);
+                let ignored = file.ignored;
+                let mut file = ChangedFile::unchanged(path);
+                file.ignored = ignored;
+                self.tabs[index].file = file;
                 self.load(index, cx);
             }
         }
@@ -709,9 +713,11 @@ impl VersoWindow {
                 // An open folder shows its changes itself.
                 let hidden = (!open && *changed > 0).then(|| muted(changed.to_string()));
                 let selector = path.clone();
+                let ignored = self.panel == Files::All && self.is_ignored(path);
                 let row = list_row(("tree", index), false)
                     .debug_selector(move || format!("folder-{selector}"))
                     .pl(indent(*depth))
+                    .when(ignored, |row| row.text_color(rgb(theme::MUTED)))
                     .child(fold_icon(*open))
                     .child(ellipsis(name.clone()))
                     .children(hidden)
@@ -741,9 +747,11 @@ impl VersoWindow {
                 let open = self.file().is_some_and(same);
                 let (target, changed) = (path.clone(), change.cloned());
                 let done = change.is_some_and(|file| self.is_done(file));
+                let ignored = self.panel == Files::All && self.is_ignored(&full);
                 let row = list_row(("tree", index), open)
                     .debug_selector(|| "changed-file".into())
                     .pl(indent(*depth) + ui(20.))
+                    .when(ignored, |row| row.text_color(rgb(theme::MUTED)))
                     .children(change.and_then(|_| self.tick(path, index, cx)))
                     .child(file_icon(name))
                     .child(ellipsis(name.clone()))
@@ -844,6 +852,8 @@ impl VersoWindow {
         // For one of a commit, as that cannot be edited.
         let old = change.filter(|file| file.commit.is_some()).cloned();
         let here = self.snapshot.as_ref().and_then(|s| s.file(&path));
+        let ignored = || ChangedFile::unchanged(path.clone());
+        let here = here.or_else(|| self.is_ignored(&path.to_string()).then(ignored));
         let on_disk = old.is_none() && here.as_ref().is_some_and(ChangedFile::is_on_disk);
         let here = here.is_some();
         let this = cx.weak_entity();

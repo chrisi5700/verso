@@ -20,7 +20,7 @@ const PATIENCE: Duration = Duration::from_millis(200);
 const PAUSE: Duration = Duration::from_millis(30);
 
 pub(crate) struct FileTab {
-    id: usize,
+    pub(crate) id: usize,
     pub file: ChangedFile,
     pub code: CodePane,
     opening: [Task<()>; 2],
@@ -181,6 +181,7 @@ impl VersoWindow {
                 continue;
             }
             match snapshot.file(&tab.file.path) {
+                None if tab.file.ignored => {}
                 Some(file) if file != tab.file || moved => {
                     tab.file = file;
                     changed.push(index);
@@ -388,7 +389,7 @@ impl VersoWindow {
         }
     }
 
-    fn remove_tab(&mut self, id: usize) {
+    pub(crate) fn remove_tab(&mut self, id: usize) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };

@@ -255,6 +255,19 @@ fn files_are_listed_once_without_ignored_ones() {
     assert_eq!(files, [".gitignore", "b", "src/a", "ñ new"]);
 }
 
+#[test]
+fn ignored_folders_are_not_looked_into() {
+    let ignore = "out/\nown.json\n";
+    let repo = TestRepo::with_files(&[("src/a", "a\n"), (".gitignore", ignore)]);
+    for file in ["out/deep/x", "src/out/y", "own.json", "new"] {
+        repo.write(file, "");
+    }
+    let mut files = repo.open().ignored_files().unwrap();
+    files.sort();
+    let files: Vec<_> = files.iter().map(ToString::to_string).collect();
+    assert_eq!(files, ["out/", "own.json", "src/out/"]);
+}
+
 /// Uses modes, links and names that Windows file systems cannot hold.
 #[cfg(unix)]
 #[test]

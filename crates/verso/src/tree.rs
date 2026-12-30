@@ -63,7 +63,35 @@ impl Folder {
         let empty = empty.map(|path| (path.clone(), RepoPath::new(path), None));
         let mut files: Vec<_> = named.chain(empty).collect();
         files.sort_unstable();
+        files.dedup_by(|next, kept| {
+            let same = next.0 == kept.0;
+            if same {
+                kept.2 = kept.2.or(next.2);
+            }
+            same
+        });
         Self::from_sorted("", &files)
+    }
+
+    /// The same tree with more files, and folders that end in a slash.
+    pub fn with_more(
+        &self,
+        files: impl IntoIterator<Item = RepoPath>,
+        mut folders: Vec<String>,
+    ) -> Self {
+        let mut all = Vec::new();
+        self.add_files(&mut all);
+        self.for_each_empty(&mut |folder| folders.push(folder.to_owned()));
+        all.extend(files.into_iter().map(|path| (path, None)));
+        Self::with_empty(all, folders)
+    }
+
+    fn add_files(&self, files: &mut Vec<(RepoPath, Option<usize>)>) {
+        for folder in &self.folders {
+            folder.add_files(files);
+        }
+        let own = self.files.iter();
+        files.extend(own.map(|file| (file.path.clone(), file.change)));
     }
 
     /// Builds the folder whose full path is `path` from the files inside it.
@@ -91,10 +119,12 @@ impl Folder {
             };
             let child_path = &full[..=path.len() + slash];
             let end = files.partition_point(|(file, ..)| file.starts_with(child_path));
+            // One that is listed itself keeps its own line.
+            let listed = full == child_path;
             let mut child = Self::from_sorted(child_path, &files[..end]);
             files = &files[end..];
             let name = &rest[..slash];
-            if child.files.is_empty() && child.folders.len() == 1 {
+            if !listed && child.files.is_empty() && child.folders.len() == 1 {
                 child = child.folders.remove(0);
                 child.name = format!("{name}/{}", child.name).into();
             } else {
@@ -221,6 +251,34 @@ mod tests {
         assert_eq!(
             draw(&tree(), |path| path == "a/b/"),
             ["a-b/ 1", "a/b/ 2", "  c/ 2", "  d/ 0", "main", "Zed"]
+        );
+    }
+
+    #[test]
+    fn more_files_join_the_others() {
+        let more = ["a/b/d/more", "main", "out/x"].map(RepoPath::new);
+        let folders = ["out/", "out/sub/", "sole/", "sole/deep/"];
+        let tree = tree().with_more(more, folders.map(String::from).to_vec());
+        assert_eq!(
+            draw(&tree, |path| path != "a-b/"),
+            [
+                "a-b/ 1",
+                "a/b/ 2",
+                "  c/ 2",
+                "    one",
+                "    Two",
+                "  d/ 0",
+                "    more",
+                "    three",
+                "out/ 0",
+                "  sub/ 0",
+                "  x",
+                // It is not merged, as it was opened on its own.
+                "sole/ 0",
+                "  deep/ 0",
+                "main",
+                "Zed",
+            ]
         );
     }
 

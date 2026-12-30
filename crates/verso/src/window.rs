@@ -14,6 +14,7 @@ use crate::debug::Hover;
 use crate::files::{FileActions, What};
 use crate::find::Find;
 use crate::frame::{Edge, Frame, ICON_BAR, KeptFrame, Sizes};
+use crate::ignored::Ignored;
 use crate::language::Languages;
 use crate::map::MapView;
 #[cfg(test)]
@@ -230,6 +231,10 @@ pub struct VersoWindow {
     /// Folders the reader opened among all files, where they start closed.
     pub(crate) opened: HashSet<SharedString>,
     pub(crate) tree: Rc<Vec<TreeRow>>,
+    pub(crate) shows_ignored: bool,
+    /// Unset until they have been read.
+    pub(crate) ignored: Option<Ignored>,
+    pub(crate) reading_ignored: Task<()>,
     pub(crate) file_actions: FileActions,
     pub(crate) tab: Tab,
     pub(crate) layout: Layout,
@@ -319,6 +324,9 @@ impl VersoWindow {
             closed: HashSet::new(),
             opened: HashSet::new(),
             tree: Rc::default(),
+            shows_ignored: false,
+            ignored: None,
+            reading_ignored: Task::ready(()),
             file_actions: FileActions::default(),
             tab: Tab::Code,
             layout: frame.layout,
@@ -444,6 +452,7 @@ impl VersoWindow {
             self.arrange();
             self.follow_changes(cx);
         }
+        self.show_ignored(settings.ignored, cx);
         if self.servers != settings.servers {
             let root = self.repository.root().to_owned();
             self.languages = Arc::new(Languages::new(root, settings.servers()));
@@ -488,19 +497,35 @@ impl VersoWindow {
                 let wanted = this.update(cx, |this, cx| {
                     let map = this.map.as_ref();
                     this.goals = map.map_or_else(Goals::new, |map| map.read(cx).goals());
-                    (this.base, this.goals.clone())
+                    let opened = this.shows_ignored.then(|| this.opened.clone());
+                    (this.base, this.goals.clone(), opened, this.ignored_tabs())
                 });
-                let Ok((base, goals)) = wanted else {
+                let Ok((base, goals, opened, tabs)) = wanted else {
                     return;
                 };
                 let read = cx
                     .background_executor()
-                    .spawn(async move { Snapshot::read(&repository, base, &goals) })
+                    .spawn(async move {
+                        let snapshot = Snapshot::read(&repository, base, &goals)?;
+                        let opened = opened.filter(|_| snapshot.no_git.is_none());
+                        let ignored = opened.map(|opened| {
+                            Ignored::read(&repository, snapshot.full_tree.clone(), &opened)
+                        });
+                        let now = |path| {
+                            let file = ChangedFile::ignored(repository.root(), &path);
+                            (path, file)
+                        };
+                        let tabs: Vec<_> = tabs.into_iter().map(now).collect();
+                        Ok::<_, verso_git::Error>((snapshot, ignored, tabs))
+                    })
                     .await;
                 let updated = this.update(cx, |this, cx| {
                     settings::reload(cx);
                     match read {
-                        Ok(snapshot) => this.show(snapshot, cx),
+                        Ok((snapshot, ignored, tabs)) => {
+                            this.show(snapshot, ignored, cx);
+                            this.update_ignored_tabs(tabs, cx);
+                        }
                         Err(error) => {
                             this.problem = Some(error.to_string().into());
                             cx.notify();
@@ -516,11 +541,11 @@ impl VersoWindow {
                         let snapshot = this.snapshot.as_ref();
                         // Watching very many folders could take what other programs need.
                         let snapshot = snapshot.filter(|snapshot| !snapshot.more_files);
-                        snapshot.map(|snapshot| snapshot.full_tree.clone())
+                        let tree = snapshot.map(|snapshot| snapshot.full_tree.clone());
+                        tree.map(|tree| (tree, this.ignored_tabs()))
                     });
                     let follow = async move {
-                        if let Ok(Some(files)) = files {
-                            let mut paths = Vec::new();
+                        if let Ok(Some((files, mut paths))) = files {
                             files.for_each(&mut |path, _| paths.push(path.clone()));
                             // As if there were a file in them.
                             files.for_each_empty(&mut |path| {
@@ -567,12 +592,24 @@ impl VersoWindow {
         });
     }
 
-    fn show(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+    fn show(&mut self, snapshot: Snapshot, ignored: Option<Ignored>, cx: &mut Context<Self>) {
         if self.file_actions.running > 0 {
             // It may be from before or after. There is another look at the end.
             return;
         }
+        let ignored = ignored.filter(|_| self.shows_ignored);
         if self.problem.is_none() && self.snapshot.as_ref() == Some(&snapshot) {
+            if let Some(ignored) = ignored {
+                // They belong to the tree of this very snapshot.
+                self.snapshot = Some(snapshot);
+                self.ignored = Some(ignored);
+                self.arrange();
+                self.read_ignored(cx);
+                cx.notify();
+            }
+            if let Some(path) = self.wanted.take() {
+                self.open_path(&path, cx);
+            }
             return;
         }
         self.problem = None;
@@ -586,7 +623,11 @@ impl VersoWindow {
         let start = snapshot.files.first();
         let start = start.filter(|_| first && !self.map_open).cloned();
         self.snapshot = Some(snapshot);
+        if ignored.is_some() {
+            self.ignored = ignored;
+        }
         self.arrange();
+        self.read_ignored(cx);
         self.follow_changes(cx);
         self.follow_progress(cx);
         self.follow_modes(cx);
@@ -616,8 +657,7 @@ impl VersoWindow {
     }
 
     pub fn open_path(&mut self, path: &RepoPath, cx: &mut Context<Self>) {
-        let file = self.snapshot.as_ref().and_then(|s| s.file(path));
-        if let Some(file) = file {
+        if let Some(file) = self.project_file(path) {
             self.open(file, cx);
         }
     }
@@ -638,6 +678,7 @@ impl VersoWindow {
         if !toggled.remove(&path) {
             toggled.insert(path);
         }
+        self.read_ignored(cx);
         self.stop_naming(cx);
     }
 
@@ -651,7 +692,7 @@ impl VersoWindow {
                 changed.map(|tree| tree.rows(&|folder| !self.closed.contains(folder)))
             }
             Files::All => {
-                let full = snapshot.map(|snapshot| &snapshot.full_tree);
+                let full = self.shown_tree();
                 full.map(|tree| tree.rows(&|folder| self.opened.contains(folder)))
             }
             Files::List | Files::Purpose | Files::Search | Files::Breakpoints => None,
@@ -758,7 +799,9 @@ impl VersoWindow {
             Command::SearchFiles | Command::GoToSymbol => self.snapshot.is_some(),
             Command::MarkReviewed => self.reads_code() && self.code().has_changes(),
             Command::GoToFile => self.snapshot.is_some(),
-            Command::ShowUncommitted => self.snapshot.is_some() && self.no_git().is_none(),
+            Command::ShowUncommitted | Command::ToggleIgnored => {
+                self.snapshot.is_some() && self.no_git().is_none()
+            }
             Command::ShowBranch => self.snapshot.as_ref().is_some_and(|s| s.fork.is_some()),
             Command::ShowCommits => self
                 .snapshot
@@ -845,6 +888,7 @@ impl VersoWindow {
             Command::LayoutCode => self.layout == Layout::Code,
             Command::LayoutBoth => self.layout == Layout::Both,
             Command::LayoutAgent => self.layout == Layout::Agent,
+            Command::ToggleIgnored => self.shows_ignored,
             Command::ChangesAsList => self.changes_panel == Files::List,
             Command::ChangesAsTree => self.changes_panel == Files::Tree,
             Command::ChangesByPurpose => self.changes_panel == Files::Purpose,
@@ -1057,6 +1101,13 @@ impl VersoWindow {
             Command::ToggleSidebar => {
                 self.sidebar = !self.sidebar;
                 cx.notify();
+            }
+            Command::ToggleIgnored => {
+                let show = !self.shows_ignored;
+                let value = if show { "show" } else { "hide" };
+                settings::set(None, "ignored-files", Some(value.into()), cx);
+                self.show_ignored(show, cx);
+                self.show_files(Files::All, cx);
             }
             Command::ChangesAsList => {
                 settings::set(None, "changes", Some("list".into()), cx);
@@ -1307,7 +1358,7 @@ impl VersoWindow {
         let available = available
             .filter(|&command| self.can_run(command, cx))
             .collect();
-        let files = self.snapshot.as_ref().map(|s| s.full_tree.clone());
+        let files = self.shown_tree().cloned();
         let languages = self.languages.clone();
         let sources = Sources {
             commands: available,
@@ -1650,6 +1701,12 @@ impl VersoWindow {
                         false => muted(self.tree_note()),
                     }),
                 ),
+            )
+            .children(
+                (self.panel == Files::All && self.can_run(Command::ToggleIgnored, cx)).then(|| {
+                    let icon = if self.shows_ignored { "eye" } else { "eye-off" };
+                    segments().child(button(icon, Command::ToggleIgnored, cx))
+                }),
             )
             .children((self.panel == Files::Breakpoints).then(|| {
                 segments()
@@ -2380,6 +2437,7 @@ pub(crate) fn icon_segment(id: &'static str, icon: &'static str, on: bool) -> St
     let colour = if on { theme::TEXT } else { theme::MUTED };
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .h(ui(24.))
         .px(ui(8.))
         .flex()
@@ -2559,6 +2617,81 @@ mod tests {
             assert!(view.files().is_empty());
             assert_eq!(opened(view), "src/other.rs");
             assert_eq!(view.tree.len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    fn ignored_files_are_shown_on_request(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join(".gitignore"), "build/\nown.json\n").unwrap();
+        std::fs::write(root.join("own.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(root.join("build/deep")).unwrap();
+        std::fs::write(root.join("build/deep/x.txt"), "x\n").unwrap();
+        let (view, cx) = open(root, ["old\n", "new\n"], cx);
+        let refresh = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(REFRESH);
+            settle(cx);
+        };
+        let rows = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let rows = view.tree.iter().map(|row| match row {
+                    TreeRow::Folder { path, .. } => path.to_string(),
+                    TreeRow::File { path, .. } => path.to_string(),
+                    TreeRow::Name { .. } => unreachable!(),
+                });
+                rows.collect::<Vec<_>>()
+            })
+        };
+        let own = RepoPath::new("own.json");
+        view.update(cx, |view, cx| view.show_files(Files::All, cx));
+        settle(cx);
+        assert_eq!(rows(cx), [".gitignore", "a.txt"]);
+
+        let button = cx
+            .debug_bounds("toggle-ignored")
+            .expect("there is a button");
+        cx.simulate_click(button.center(), Default::default());
+        settle(cx);
+        assert_eq!(rows(cx), ["build/", ".gitignore", "a.txt", "own.json"]);
+        for folder in ["build/", "build/deep/"] {
+            view.update(cx, |view, cx| view.toggle_folder(folder.into(), cx));
+            settle(cx);
+        }
+        let all = [
+            "build/",
+            "build/deep/",
+            "build/deep/x.txt",
+            ".gitignore",
+            "a.txt",
+            "own.json",
+        ];
+        assert_eq!(rows(cx), all);
+
+        view.update(cx, |view, cx| view.open_path(&own, cx));
+        settle(cx);
+        // It can be edited, and follows what others write.
+        std::fs::write(root.join("a.txt"), "newer\n").unwrap();
+        std::fs::write(root.join("own.json"), "{ \"a\": 1 }\n").unwrap();
+        refresh(cx);
+        assert_eq!(rows(cx), all);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.file().unwrap().path, own);
+            let document = view.code().document().unwrap();
+            assert!(document.editable);
+            assert_eq!(document.after.buffer.text().to_string(), "{ \"a\": 1 }\n");
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.run(Command::ToggleIgnored, window, cx);
+        });
+        refresh(cx);
+        assert_eq!(rows(cx), [".gitignore", "a.txt"]);
+        view.read_with(cx, |view, _| assert_eq!(view.file().unwrap().path, own));
+        std::fs::remove_file(root.join("own.json")).unwrap();
+        refresh(cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.tabs.iter().all(|t| t.file.path != own))
         });
     }
 

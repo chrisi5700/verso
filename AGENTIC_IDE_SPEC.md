@@ -175,7 +175,7 @@ As a developer, I want two agents to continue editing while heavyweight jobs sha
 
 As a developer, I want to open and read any file, whether or not it changed, so that I can understand the code around a change or explore a project with no changes at all.
 
-- Show the whole repository as a file tree beside the views of the change set. Include tracked and untracked files and leave out ignored ones. Merge chains of folders that contain only another folder. Mark changed files and show how many changes a collapsed folder contains.
+- Show the whole repository as a file tree beside the views of the change set. Include tracked and untracked files and leave out ignored ones. A button beside the title shows the ignored ones too, in a muted colour, and the choice is remembered. They can be edited like any other file. A folder that is ignored as a whole, such as build output, is only read once it is opened. Merge chains of folders that contain only another folder. Mark changed files and show how many changes a collapsed folder contains.
 - Open an unchanged file in the same viewer as a changed one, with the same highlighting, navigation and font size. Keep it open when the repository refreshes or its last change is committed.
 - Open any file by typing part of its name or path. Go to a definition, its references or its callers from any file, and return to the previous location. These use the search in US05 and work without a change set. They answer at once by name while a language server is still loading, say so, and show its exact answer when it arrives.
 - Open a repository with no changes on the file tree, not on an empty change list.

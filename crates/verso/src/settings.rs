@@ -87,6 +87,8 @@ pub struct Settings {
     pub code_size: f32,
     pub old_code: Mode,
     pub changes: Files,
+    /// Whether files that Git ignores are among all files.
+    pub ignored: bool,
     /// Whether the system says when an agent stops out of view.
     pub notify: bool,
     /// How many turns in a row agents may cause without the reader.
@@ -120,6 +122,7 @@ impl Default for Settings {
             code_size: theme::DEFAULT_CODE_SIZE,
             old_code: Mode::Below,
             changes: Files::List,
+            ignored: false,
             notify: true,
             agent_turns: 20,
             shortcuts: BTreeMap::new(),
@@ -151,6 +154,7 @@ pub const CHANGES: [(&str, Files); 3] = [
     ("tree", Files::Tree),
     ("purpose", Files::Purpose),
 ];
+pub const IGNORED: [(&str, bool); 2] = [("show", true), ("hide", false)];
 pub const QUEUE: [(&str, bool); 2] = [("on", true), ("off", false)];
 pub const AGENT_TURNS: [(&str, u32); 4] = [("5", 5), ("10", 10), ("20", 20), ("50", 50)];
 pub const NOTIFY: [(&str, bool); 2] = [("on", true), ("off", false)];
@@ -178,6 +182,9 @@ impl Settings {
                 }
                 "changes" => {
                     settings.changes = reader.choice(key, item, &CHANGES, last.changes);
+                }
+                "ignored-files" => {
+                    settings.ignored = reader.choice(key, item, &IGNORED, last.ignored);
                 }
                 "notifications" => {
                     settings.notify = reader.choice(key, item, &NOTIFY, last.notify);

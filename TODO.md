@@ -74,6 +74,7 @@ Everything below hangs off this, so it comes first.
 - [ ] In rendered HTML: find, and parts that stay in place while scrolling
       (`position: sticky`), which Blitz cannot do yet.
 - [ ] Keep the reader's place when switching between the two.
+- [x] Show files that Git ignores with a button above the tree.
 - [x] Make, rename, move, duplicate and delete files and folders in the tree
       (US13).
 - [ ] Try the trash on Windows and macOS. The crate for it, `trash`, is no longer

@@ -521,16 +521,9 @@ impl VersoWindow {
     fn show_file(&mut self, path: RepoPath, outside: bool, cx: &mut Context<Self>) {
         let file = match outside {
             true => Some(ChangedFile::outside(path.clone())),
-            false => self.snapshot.as_ref().and_then(|s| s.file(&path)),
+            false => self.project_file(&path),
         };
-        // Git ignores some files, which are only on disk.
-        let ignored = || {
-            let path = self.repository.root().join(path.to_path()?);
-            let path = path.is_file().then_some(path)?;
-            let path = RepoPath::new(path.as_os_str().as_encoded_bytes());
-            Some(ChangedFile::outside(path))
-        };
-        if let Some(file) = file.or_else(ignored) {
+        if let Some(file) = file {
             self.open(file, cx);
         }
     }
@@ -542,11 +535,10 @@ impl VersoWindow {
         bytes: Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        let snapshot = self.snapshot.as_ref();
         let file = if outside {
             Some(ChangedFile::outside(path))
         } else {
-            snapshot.and_then(|snapshot| snapshot.file(&path))
+            self.project_file(&path)
         };
         if let Some(file) = file {
             self.open_file_at(file, bytes, cx);
@@ -598,8 +590,7 @@ impl VersoWindow {
             };
             let here = match &place {
                 Place::File(path, outside, _) => {
-                    let snapshot = self.snapshot.as_ref();
-                    let exists = *outside || snapshot.is_some_and(|s| s.file(path).is_some());
+                    let exists = *outside || self.project_file(path).is_some();
                     let here = self.place();
                     let seen =
                         self.tab == Tab::Code && self.layout != Layout::Agent && !self.map_open;

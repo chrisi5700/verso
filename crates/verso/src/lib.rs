@@ -23,6 +23,7 @@ mod files;
 mod find;
 mod frame;
 mod html_view;
+mod ignored;
 mod images;
 mod keyring;
 mod language;

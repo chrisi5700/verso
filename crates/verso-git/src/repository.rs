@@ -273,6 +273,29 @@ impl Repository {
         Ok(files.map(RepoPath::new).collect())
     }
 
+    /// What the working tree holds that is ignored. A folder without anything
+    /// else in it is reported by its path with a slash at the end, mostly
+    /// without what it holds.
+    pub fn ignored_files(&self) -> Result<Vec<RepoPath>> {
+        let output = run(
+            &self.root,
+            Query::LsFiles,
+            [
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "--full-name",
+            ],
+        )?;
+        let paths = output.split(|byte| *byte == 0);
+        Ok(paths
+            .filter(|path| !path.is_empty())
+            .map(RepoPath::new)
+            .collect())
+    }
+
     /// Every tracked change between two endpoints.
     ///
     /// Untracked files have no version to compare against and are reported by
