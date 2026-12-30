@@ -14,6 +14,7 @@ mod submodules;
 pub use branch::{Join, create, delete, go_back, join, rename, start};
 pub use commit::{Files, commit, uncommit};
 pub use remote::{Push, fetch, fetch_request, pull, push};
+pub use submodules::{fill, submodules_at};
 
 use check::{Change, check_branch, check_clean, check_idle, check_others, check_tip};
 use std::ffi::OsStr;

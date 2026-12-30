@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use verso_worktree::{Start, Target, add, check_out, remove};
+use verso_worktree::{Start, Target, add, check_out, fill, remove, submodules_at};
 
 fn git(directory: &Path, args: &[&str]) -> String {
     let mut git = Command::new("git");
@@ -192,4 +192,85 @@ fn a_worktree_with_submodules_goes_only_if_nothing_in_them_is_lost() {
     git(&tree, &["submodule", "--quiet", "deinit", "libs/one"]);
     let error = remove(&root, &tree).unwrap_err();
     assert!(error.contains("not pushed"), "{error}");
+}
+
+/// Git takes submodules from a folder only if it is told so from outside.
+#[test]
+fn a_new_worktree_gets_its_submodules() {
+    if std::env::var_os("GIT_CONFIG_COUNT").is_none() {
+        let test = std::env::current_exe().unwrap();
+        let mut test = Command::new(test);
+        test.args(["--exact", "a_new_worktree_gets_its_submodules"]);
+        test.env("GIT_CONFIG_COUNT", "1");
+        test.env("GIT_CONFIG_KEY_0", "protocol.file.allow");
+        test.env("GIT_CONFIG_VALUE_0", "always");
+        let output = test.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let make = |name: &str, submodule: Option<(&Path, &str)>| {
+        let root = directory.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), name).unwrap();
+        if let Some((from, to)) = submodule {
+            git(
+                &root,
+                &["submodule", "--quiet", "add", from.to_str().unwrap(), to],
+            );
+        }
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", name]);
+        root
+    };
+    let inner = make("inner", None);
+    let library = make("library", Some((&inner, "deep")));
+    let root = make("project", Some((&library, "libs/one two")));
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    assert_eq!(submodules_at(&root, &head), ["libs/one two"]);
+    assert!(submodules_at(&inner, "HEAD").is_empty());
+
+    let tree = directory.path().join("tree");
+    add(&root, &tree, &Start::Existing(Target::Commit(head))).unwrap();
+    let one = tree.join("libs/one two");
+    assert!(!one.join("a.txt").exists());
+    let said = std::cell::RefCell::new(Vec::new());
+    let say = |path: &str| said.borrow_mut().push(path.replace('\\', "/"));
+    assert_eq!(fill(&tree, &say), Ok(2));
+    assert_eq!(*said.borrow(), ["libs/one two", "libs/one two/deep"]);
+    assert!(one.join("deep/a.txt").exists());
+    // They do not depend on those of the main worktree.
+    let own = git(&one, &["rev-parse", "--absolute-git-dir"]);
+    assert!(!Path::new(&own).join("objects/info/alternates").exists());
+
+    // What is there stays, and what is missing says why.
+    std::fs::write(one.join("a.txt"), "mine").unwrap();
+    assert_eq!(fill(&tree, &say), Ok(0));
+    assert_eq!(std::fs::read_to_string(one.join("a.txt")).unwrap(), "mine");
+    git(&one, &["checkout", "-q", "a.txt"]);
+    remove(&root, &tree).unwrap();
+    std::fs::rename(&library, directory.path().join("moved")).unwrap();
+    add(
+        &root,
+        &tree,
+        &Start::Existing(Target::Branch("other".into())),
+    )
+    .unwrap_err();
+    git(&root, &["branch", "other"]);
+    add(
+        &root,
+        &tree,
+        &Start::Existing(Target::Branch("other".into())),
+    )
+    .unwrap();
+    let why = fill(&tree, &say).unwrap_err();
+    assert!(
+        why.starts_with("libs") && why.contains("does not exist"),
+        "{why}"
+    );
+    assert!(
+        !why.contains("Failed to clone") && why.lines().count() == 1,
+        "{why}"
+    );
 }

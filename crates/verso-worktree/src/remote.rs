@@ -10,7 +10,7 @@ pub enum Push {
     Replace(String),
 }
 
-fn run(directory: &Path, args: &[&str]) -> Done {
+pub(crate) fn run(directory: &Path, args: &[&str]) -> Done {
     let mut git = git_command(directory);
     // Questions go to a window, never to the terminal Verso was started from.
     git.env("SSH_ASKPASS_REQUIRE", "force").args(args);

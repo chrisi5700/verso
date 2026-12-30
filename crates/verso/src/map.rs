@@ -102,6 +102,11 @@ struct NewTree {
     folder: Entity<InputState>,
     /// Set once the reader has typed a folder.
     own_folder: bool,
+    /// The submodules it will have, once they are known, and whether to get
+    /// them.
+    submodules: Vec<String>,
+    fill: bool,
+    _reading: Task<()>,
     _events: [Subscription; 2],
 }
 
@@ -562,12 +567,30 @@ impl MapView {
         ];
         let first = if taken { &name } else { &folder };
         first.update(cx, |input, cx| input.focus(window, cx));
+        let tip = self.node().map(|(_, node)| node.tip.to_string());
+        let root = self.repository.root().to_owned();
+        let read = cx
+            .background_executor()
+            .spawn(async move { tip.map(|tip| verso_worktree::submodules_at(&root, &tip)) });
+        let reading = cx.spawn(async move |this, cx| {
+            let found = read.await.unwrap_or_default();
+            // Fails only if the window has closed.
+            let _ = this.update(cx, |this, cx| {
+                if let Sheet::New(new) = &mut this.sheet {
+                    new.submodules = found;
+                    cx.notify();
+                }
+            });
+        });
         self.sheet = Sheet::New(NewTree {
             // A branch can only be checked out once.
             branch: taken,
             name,
             folder,
             own_folder: false,
+            submodules: Vec::new(),
+            fill: true,
+            _reading: reading,
             _events: events,
         });
         cx.notify();
@@ -614,16 +637,43 @@ impl MapView {
         let root = self.repository.root().to_owned();
         // This leaves a full path as it is.
         let folder = self.beside().join(folder);
-        let work = move |_: &doing::Steps| verso_worktree::add(&root, &folder, &start);
+        let fill = new.fill;
+        // The worktree is there even if a submodule cannot be had.
+        let work = move |steps: &doing::Steps| {
+            verso_worktree::add(&root, &folder, &start)?;
+            let filled = fill.then(|| fill_tree(&folder, steps));
+            Ok(filled.and_then(Result::err))
+        };
         self.change(
             what("Making a worktree").to(&shown),
             work,
             move |this, result, _| match result {
-                Ok(()) => {
-                    this.say(format!("{shown} has a worktree now."), false);
+                Ok(problem) => {
+                    match problem {
+                        None => this.say(format!("{shown} has a worktree now."), false),
+                        Some(why) => this.say(
+                            format!("{shown} has a worktree now, but not all submodules.\n{why}"),
+                            true,
+                        ),
+                    }
                     this.selected = Some(shown);
                     this.sheet = Sheet::Closed;
                 }
+                Err(why) => this.say(why, true),
+            },
+            cx,
+        );
+    }
+
+    /// Gets the submodules that a worktree does not have yet.
+    fn get_submodules(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let tree = path.clone();
+        self.change(
+            what("Getting the submodules").in_tree(Some(path)),
+            move |steps| fill_tree(&tree, steps),
+            |this, result, _| match result {
+                Ok(0) => this.say("No submodules are missing.", false),
+                Ok(filled) => this.say(format!("Got {}.", count(filled, "submodule")), false),
                 Err(why) => this.say(why, true),
             },
             cx,
@@ -1582,6 +1632,7 @@ impl MapView {
             _ => self.in_use(tree).map(|why| lower(&why)),
         };
         let (gone, here) = (tree.missing, tree.path == self.here);
+        let submodules = tree.submodules;
         tile.context_menu(move |menu, _, _| {
             let (go, copy, show, remove) = (path.clone(), path.clone(), path.clone(), path.clone());
             let menu = menu.item(
@@ -1600,6 +1651,13 @@ impl MapView {
                 None => "Remove this worktree\u{2026}".into(),
                 Some(why) => format!("Remove this worktree ({why})"),
             };
+            let fill = path.clone();
+            let menu = menu.when(submodules, |menu| {
+                let get = on_view(&view, "Get missing submodules", move |this, _, cx| {
+                    this.get_submodules(fill.clone(), cx);
+                });
+                menu.item(get.disabled(gone))
+            });
             menu.separator()
                 .item(on_view(&view, "Copy path", move |_, _, cx| {
                     let text = copy.display().to_string();
@@ -2165,6 +2223,21 @@ impl MapView {
             0 => "",
             _ => "Uncommitted files stay in the worktrees they are in.",
         };
+        let fill = (!new.submodules.is_empty()).then(|| {
+            let label = match &new.submodules[..] {
+                [one] => format!("Also get its submodule {one}"),
+                all => format!("Also get its {} submodules", all.len()),
+            };
+            Checkbox::new("submodules")
+                .label(label)
+                .checked(new.fill)
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    if let Sheet::New(new) = &mut this.sheet {
+                        new.fill = *on;
+                    }
+                    cx.notify();
+                }))
+        });
         let ready = !new.folder.read(cx).value().trim().is_empty()
             && (!new.branch || !new.name.read(cx).value().trim().is_empty());
         let create = button("create", "Create", true)
@@ -2178,6 +2251,7 @@ impl MapView {
             .children(new.branch.then(|| field("Branch", &new.name)))
             .child(field("Folder", &new.folder))
             .child(muted(format!("In {}", self.beside().display())))
+            .children(fill)
             .children(
                 (!start.is_empty() || !stay.is_empty()).then(|| muted(format!("{start}{stay}"))),
             )
@@ -2259,6 +2333,13 @@ impl Edge {
         line(at(go, -bar), at(go, bar), theme::CONFLICT);
         line(at(go, px(0.)), at(end, px(0.)), theme::CONFLICT);
     }
+}
+
+/// Gets the submodules of a worktree, and says which one it is at.
+fn fill_tree(tree: &Path, steps: &doing::Steps) -> Result<usize, String> {
+    verso_worktree::fill(tree, &|path| {
+        steps.say(format!("Getting the submodule {path}"));
+    })
 }
 
 /// The colour of the letter that says what happened to a file.

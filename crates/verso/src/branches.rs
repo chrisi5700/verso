@@ -82,6 +82,8 @@ pub struct Tree {
     pub staged: usize,
     /// Why its files could not be read.
     pub problem: Option<String>,
+    /// Whether it lists submodules.
+    pub submodules: bool,
 }
 
 /// What is known about a branch from elsewhere: that it is worth showing, and
@@ -497,6 +499,7 @@ impl Tree {
             files: Vec::new(),
             staged: 0,
             problem: None,
+            submodules: tree.path.join(".gitmodules").is_file(),
         };
         if tree.missing {
             return read;

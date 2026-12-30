@@ -1,8 +1,8 @@
-//! What would be lost with the submodules of a worktree. Each worktree has its
-//! own repositories of them, which are deleted along with it.
+//! The submodules of a worktree. Each worktree has its own repositories of
+//! them, which Git neither makes nor deletes along with it by itself.
 
-use crate::Done;
 use crate::check::read;
+use crate::{Done, remote};
 use std::path::{Path, PathBuf};
 
 /// Whether a worktree has submodules, for which Git has to be forced to delete
@@ -41,21 +41,149 @@ pub(crate) fn check_submodules(tree: &Path) -> Result<bool, String> {
     Ok(own.exists() || !open.is_empty())
 }
 
+/// The names and paths in a list of submodules, which `source` tells Git where
+/// to find.
+fn listed(directory: &Path, source: [&str; 2]) -> Vec<(String, String)> {
+    let mut args = vec!["config", "--null"];
+    args.extend(source);
+    args.extend(["--get-regexp", r"^submodule\..*\.path$"]);
+    // It fails if there is no list, or an empty one.
+    let found = read(directory, &args).unwrap_or_default();
+    let entries = found.split(|&byte| byte == 0);
+    let entries = entries.filter_map(|entry| {
+        let (key, path) = std::str::from_utf8(entry).ok()?.split_once('\n')?;
+        let name = key.strip_prefix("submodule.")?.strip_suffix(".path")?;
+        Some((name.to_owned(), path.to_owned()))
+    });
+    entries.collect()
+}
+
+/// The paths of the submodules that a commit has, without those within them.
+pub fn submodules_at(repository: &Path, commit: &str) -> Vec<String> {
+    let list = format!("{commit}:.gitmodules");
+    let found = listed(repository, ["--blob", &list]);
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Gets the submodules of a worktree that are not checked out yet, and those
+/// within them. What is there stays as it is. `say` is told the path of each
+/// before it begins. Returns how many there were.
+pub fn fill(tree: &Path, say: &dyn Fn(&str)) -> Result<usize, String> {
+    let shared = folder(tree, "--git-common-dir")?.join("modules");
+    let (mut filled, mut problems) = (0, Vec::new());
+    fill_below(tree, tree, &shared, say, &mut filled, &mut problems)?;
+    if problems.is_empty() {
+        return Ok(filled);
+    }
+    const MOST: usize = 3;
+    let more = problems.len().saturating_sub(MOST);
+    problems.truncate(MOST);
+    if more > 0 {
+        problems.push(format!("{more} more could not be had either."));
+    }
+    Err(problems.join("\n"))
+}
+
+/// Leaves out what Git says besides the reason why it could not copy something.
+fn reason(said: &str) -> String {
+    let besides = [
+        "Cloning into",
+        "Failed to clone",
+        "fatal: clone of",
+        "Please make sure you have",
+        "and the repository exists",
+    ];
+    let mut lines: Vec<_> = said.lines().map(str::trim).collect();
+    lines.retain(|line| !line.is_empty() && !besides.iter().any(|start| line.starts_with(start)));
+    // It tries twice.
+    let mut reason = Vec::new();
+    for line in lines {
+        let line = line.strip_prefix("fatal: ").unwrap_or(line);
+        if !reason.contains(&line) {
+            reason.push(line);
+        }
+    }
+    match reason.is_empty() {
+        true => said.to_owned(),
+        false => reason.join(" "),
+    }
+}
+
+/// `shared` has the repositories that the main worktree uses.
+fn fill_below(
+    top: &Path,
+    tree: &Path,
+    shared: &Path,
+    say: &dyn Fn(&str),
+    filled: &mut usize,
+    problems: &mut Vec<String>,
+) -> Done {
+    let submodules = listed(tree, ["--file", ".gitmodules"]);
+    if submodules.is_empty() {
+        return Ok(());
+    }
+    let present = links(tree)?;
+    // The reader may have told Git to leave some out.
+    let some = read(tree, &["config", "--get-all", "submodule.active"]).is_ok();
+    for (name, path) in submodules {
+        if !present.contains(&path) {
+            continue;
+        }
+        let folder = tree.join(&path);
+        let shared = shared.join(&name);
+        if !folder.join(".git").exists() {
+            let active = ["submodule--helper", "is-active", "--", &path];
+            if some && read(tree, &active).is_err() {
+                continue;
+            }
+            let shown = folder.strip_prefix(top).unwrap_or(&folder);
+            let shown = shown.display().to_string();
+            say(&shown);
+            let mut args = vec!["submodule", "--quiet", "update", "--init"];
+            // What the main worktree has is copied from there instead of being
+            // downloaded again. Git cannot do so if it has only a part.
+            let from = shared.display().to_string();
+            if shared.join("objects").is_dir() && !shared.join("shallow").exists() {
+                args.extend(["--reference", &from, "--dissociate"]);
+            }
+            args.extend(["--", &path]);
+            if let Err(why) = remote::run(tree, &args) {
+                problems.push(format!("{shown}: {}", reason(&why)));
+                continue;
+            }
+            // Git leaves those alone that are marked so.
+            if !folder.join(".git").exists() {
+                continue;
+            }
+            *filled += 1;
+        }
+        fill_below(top, &folder, &shared.join("modules"), say, filled, problems)?;
+    }
+    Ok(())
+}
+
 fn folder(directory: &Path, which: &str) -> Result<PathBuf, String> {
     let output = read(directory, &["rev-parse", "--path-format=absolute", which])?;
     let path = String::from_utf8(output).map_err(|error| error.to_string())?;
     Ok(PathBuf::from(path.trim_end_matches(['\r', '\n'])))
 }
 
-/// The submodules that are checked out, and those within them.
-fn find_open(tree: &Path, found: &mut Vec<PathBuf>) -> Done {
+/// The paths at which the index has submodules.
+fn links(tree: &Path) -> Result<Vec<String>, String> {
     let files = read(tree, &["ls-files", "--stage", "-z"])?;
-    for entry in files.split(|&byte| byte == 0) {
-        let Some(entry) = entry.strip_prefix(b"160000 ") else {
-            continue;
-        };
+    let entries = files.split(|&byte| byte == 0);
+    let entries = entries.filter_map(|entry| entry.strip_prefix(b"160000 "));
+    let paths = entries.map(|entry| {
         let entry = std::str::from_utf8(entry).map_err(|error| error.to_string())?;
         let path = entry.split_once('\t').map_or("", |(_, path)| path);
+        Ok(path.to_owned())
+    });
+    paths.collect()
+}
+
+/// The submodules that are checked out, and those within them.
+fn find_open(tree: &Path, found: &mut Vec<PathBuf>) -> Done {
+    for path in links(tree)? {
         let submodule = tree.join(path);
         if submodule.join(".git").exists() && !found.contains(&submodule) {
             found.push(submodule.clone());

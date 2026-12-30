@@ -227,6 +227,7 @@ A phone follows the chats over the user's Tailscale network
 - [x] Check out a branch by dragging it onto a worktree, or from a menu.
 - [x] New worktrees, for an existing branch or a new one.
 - [x] Remove a worktree.
+- [x] Get the submodules of a new worktree, or the missing ones of any.
 - [x] Make, rename and delete branches.
 - [x] Commit chosen files or what is staged, and take the commit back.
 - [x] Fetch, pull and push. Replacing what is on the remote asks first.
