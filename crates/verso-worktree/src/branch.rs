@@ -84,6 +84,24 @@ pub fn join(
     Ok((before, tip(tree, "HEAD")?))
 }
 
+/// Has a branch show another commit instead of the one it is at, and leaves the
+/// commits it had. The same the other way round brings them back. `tree` is the
+/// worktree that has it, if one does.
+pub fn replace(repository: &Path, tree: Option<&Path>, branch: &str, from: &str, to: &str) -> Done {
+    let Some(tree) = tree else {
+        check_tip(repository, &full(branch), from)?;
+        // Git refuses if a worktree has it after all.
+        let args = ["branch", "--quiet", "--force", "--no-track"];
+        return run(
+            repository,
+            [&args[..], &["--end-of-options", branch, to]].concat(),
+        );
+    };
+    check_idle(tree)?;
+    check_branch(tree, branch)?;
+    go_back(tree, from, to)
+}
+
 /// Puts the branch of a worktree back to where it was before `join`.
 pub fn go_back(tree: &Path, now: &str, before: &str) -> Done {
     check_clean(tree)?;

@@ -238,6 +238,10 @@ A phone follows the chats over the user's Tailscale network
 - [x] Make, rename and delete branches.
 - [x] Commit chosen files or what is staged, and take the commit back.
 - [x] Fetch, pull and push. Replacing what is on the remote asks first.
+- [x] Show incoming commits, and fetch from time to time while the map is open.
+- [x] Combine a branch that has new commits here and on the remote, and take
+      over one whose commits were rewritten there.
+- [ ] Say when incoming commits would touch uncommitted files.
 - [x] Merge or rebase onto the base, and merge into it. A conflict changes
       nothing.
 - [ ] Stash, and stage single changes.

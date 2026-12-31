@@ -92,6 +92,36 @@ pub struct Neighbours {
     pub last: bool,
 }
 
+/// The commits that a branch has only on the remote and only here, each up to
+/// [`Snapshot::MOST_COMMITS`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Apart {
+    /// Newest first.
+    pub incoming: Vec<Commit>,
+    pub own: HashSet<Oid>,
+}
+
+impl Apart {
+    fn read(repository: &Repository, branch: &str, head: &Oid) -> Result<Option<Self>> {
+        let tips = repository.tips(branch)?;
+        let mut there = tips
+            .iter()
+            .filter(|(name, _)| name.starts_with("refs/remotes/"));
+        let Some((_, there)) = there.next().filter(|(_, there)| there != head) else {
+            return Ok(None);
+        };
+        let only = |a: &Oid, b: &Oid| repository.commits(&[a], &[b], Snapshot::MOST_COMMITS);
+        std::thread::scope(|scope| {
+            let incoming = scope.spawn(|| only(there, head));
+            let own = only(head, there)?.into_iter().map(|commit| commit.oid);
+            Ok(Some(Self {
+                own: own.collect(),
+                incoming: incoming.join().expect("reading commits does not panic")?,
+            }))
+        })
+    }
+}
+
 /// The state of the repository at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -109,6 +139,9 @@ pub struct Snapshot {
     pub own: bool,
     /// Which of the latest commits no remote has.
     pub unpushed: HashSet<Oid>,
+    /// What the branch on the remote has that is not here, and the reverse.
+    /// `None` if they are the same or it is on no remote.
+    pub apart: Option<Apart>,
     /// How many files differ from the last commit.
     pub uncommitted: usize,
     /// How many of them are staged, wholly or in part.
@@ -192,6 +225,9 @@ impl Snapshot {
             let unpushed = last.is_some();
             let unpushed =
                 unpushed.then(|| scope.spawn(|| repository.unpushed("HEAD", Self::MOST_COMMITS)));
+            let named = status.branch.clone().zip(status.head.clone());
+            let apart = named
+                .map(|(branch, head)| scope.spawn(move || Apart::read(repository, &branch, &head)));
             let commits = scope.spawn(move || own_commits(repository, last.as_ref(), tip));
             let before = Endpoint::Revision(start.clone());
             let changes = repository.diff(&Comparison::new(before, Endpoint::WorkTree)?)?;
@@ -200,6 +236,10 @@ impl Snapshot {
             let unpushed = match unpushed {
                 Some(read) => read.join().expect("reading commits does not panic")?,
                 None => HashSet::new(),
+            };
+            let apart = match apart {
+                Some(read) => read.join().expect("reading commits does not panic")?,
+                None => None,
             };
             let mut files: Vec<_> = changes
                 .files
@@ -222,6 +262,7 @@ impl Snapshot {
                 commits,
                 own,
                 unpushed,
+                apart,
                 uncommitted: status.tracked.len()
                     + status.untracked.len()
                     + status.conflicted.len(),
@@ -247,6 +288,7 @@ impl Snapshot {
             commits: Vec::new(),
             own: false,
             unpushed: HashSet::new(),
+            apart: None,
             uncommitted: 0,
             staged: 0,
             files: Vec::new(),

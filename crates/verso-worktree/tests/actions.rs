@@ -215,6 +215,53 @@ fn remotes_lose_nothing_unless_asked_to() {
 }
 
 #[test]
+fn a_branch_can_become_the_one_on_the_remote_and_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = sample(directory.path(), "project");
+    let old = step(&root, "a.txt", "old\n");
+    git(&root, &["switch", "-qc", "new", "main~1"]);
+    let new = step(&root, "a.txt", "new\n");
+    let main = || git(&root, &["rev-parse", "main"]);
+
+    // Not checked out, and only if it is where it is expected.
+    assert!(replace(&root, None, "main", &new, &new).is_err());
+    replace(&root, None, "main", &old, &new).unwrap();
+    assert_eq!(main(), new);
+    replace(&root, None, "main", &new, &old).unwrap();
+
+    git(&root, &["switch", "-q", "main"]);
+    assert!(replace(&root, None, "main", &old, &new).is_err());
+    assert!(replace(&root, Some(&root), "new", &old, &new).is_err());
+    save(&root, "a.txt", "edited\n");
+    assert!(replace(&root, Some(&root), "main", &old, &new).is_err());
+    assert_eq!(main(), old);
+    git(&root, &["checkout", "-q", "a.txt"]);
+    replace(&root, Some(&root), "main", &old, &new).unwrap();
+    assert_eq!(main(), new);
+    let text = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    assert_eq!(text.trim(), "new");
+}
+
+#[test]
+fn a_quiet_fetch_leaves_everything_else_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let origin = sample(directory.path(), "origin");
+    let root = directory.path().join("here");
+    let (from, to) = (origin.to_str().unwrap(), root.to_str().unwrap());
+    git(directory.path(), &["clone", "-q", from, to]);
+    let before = git(&root, &["rev-parse", "HEAD"]);
+    let new = step(&origin, "b.txt", "b\n");
+    save(&root, "a.txt", "edited\n");
+    fetch_quietly(&root).unwrap();
+    assert_eq!(git(&root, &["rev-parse", "origin/main"]), new);
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
+    assert_eq!(git(&root, &["status", "--short"]), "M a.txt");
+    assert!(!root.join(".git/FETCH_HEAD").exists());
+    git(&root, &["remote", "set-url", "origin", "missing"]);
+    assert!(fetch_quietly(&root).is_err());
+}
+
+#[test]
 fn commits_that_were_squashed_are_left_behind() {
     let directory = tempfile::tempdir().unwrap();
     let root = sample(directory.path(), "project");

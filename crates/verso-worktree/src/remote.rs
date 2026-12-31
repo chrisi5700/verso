@@ -1,5 +1,6 @@
 use crate::{Change, Done, check_branch, check_others, finish, git_command, tip};
 use std::path::Path;
+use std::process::Stdio;
 
 /// How a branch goes to a remote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9,6 +10,17 @@ pub enum Push {
     /// Replaces what is there, if it is still at this commit.
     Replace(String),
 }
+
+/// Settings under which nothing asks for a password or a key, in a window or
+/// anywhere else.
+const SILENT: [(&str, &str); 5] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ASKPASS", ""),
+    ("GCM_INTERACTIVE", "never"),
+    // SSH would ask in the terminal Verso was started from.
+    ("SSH_ASKPASS_REQUIRE", "force"),
+    ("SSH_ASKPASS", "false"),
+];
 
 pub(crate) fn run(directory: &Path, args: &[&str]) -> Done {
     let mut git = git_command(directory);
@@ -26,7 +38,26 @@ fn check_name(name: &str) -> Done {
 
 /// Asks all remotes what is new. No branch of this repository changes.
 pub fn fetch(repository: &Path) -> Done {
-    run(repository, &["fetch", "--quiet", "--all"])
+    run_again(repository, &["fetch", "--quiet", "--all"])
+}
+
+/// The same without being asked to: it fails where a question would come up,
+/// and leaves out what can wait.
+pub fn fetch_quietly(repository: &Path) -> Done {
+    let mut git = git_command(repository);
+    // A server that does not answer should not be waited for forever.
+    git.args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30"]);
+    git.args(["fetch", "--quiet", "--all", "--no-recurse-submodules"]);
+    git.args(["--no-auto-maintenance", "--no-write-fetch-head"]);
+    finish(git.envs(SILENT).stdin(Stdio::null()).output())
+}
+
+/// Does it again if another fetch has just written the same.
+fn run_again(directory: &Path, args: &[&str]) -> Done {
+    match run(directory, args) {
+        Err(why) if why.contains("cannot lock ref") => run(directory, args),
+        done => done,
+    }
 }
 
 /// Adds the commits that a remote has to a branch. Refused if the branch has
@@ -41,7 +72,7 @@ pub fn pull(repository: &Path, tree: Option<&Path>, remote: &str, branch: &str) 
     };
     match tree {
         Some(tree) => {
-            run(repository, &["fetch", "--quiet", remote, &from])?;
+            run_again(repository, &["fetch", "--quiet", remote, &from])?;
             // The same commit under its own name, for a clear message.
             let new = tip(repository, &there)?;
             check_branch(tree, branch)?;
@@ -51,7 +82,7 @@ pub fn pull(repository: &Path, tree: Option<&Path>, remote: &str, branch: &str) 
         None => {
             let both = format!("{from}:{from}");
             // With --quiet it would not say why it refuses.
-            run(repository, &["fetch", remote, &both]).map_err(explain)
+            run_again(repository, &["fetch", remote, &both]).map_err(explain)
         }
     }
 }

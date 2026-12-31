@@ -1,13 +1,14 @@
 //! The map of branches, with the worktrees as tiles below it.
 
+mod combine;
 mod doing;
 mod git;
 mod pulls;
 
 use self::doing::what;
-use crate::branches::{Branches, Known, Merge, Node, Tree, ago, short};
+use crate::branches::{Branches, Known, Merge, Node, Rewritten, Tree, ago, short};
 use crate::command::Command;
-use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot};
+use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot, Spur, spread};
 use crate::no_git;
 use crate::project::{Whole, short as short_name};
 use crate::theme::{self, rgb, ui};
@@ -37,8 +38,6 @@ use verso_worktree::{Start, Target};
 const REFRESH: Duration = Duration::from_secs(3);
 /// Branches without a commit for longer than this are left out at first.
 const DAYS: u32 = 14;
-/// Commits drawn between a branch and what it builds on.
-const MOST_DOTS: usize = 12;
 /// Why a worktree has to be left alone, if that is an agent.
 pub(crate) const AGENT_WORKING: &str = "Agent working";
 /// Files listed on a tile.
@@ -69,6 +68,8 @@ pub(crate) enum MapEvent {
     Look(Whole),
     /// Show what a commit changed, and a file in it.
     Commit(Commit, Option<RepoPath>),
+    /// Write this to the agent of a worktree.
+    Ask(PathBuf, String),
     /// Make a repository of the folder.
     MakeRepository,
 }
@@ -99,6 +100,8 @@ enum Sheet {
     Commit(git::NewCommit),
     Write(pulls::Writing),
     Merge(verso_github::Method),
+    /// How to combine the commits here with those on the remote.
+    Combine,
 }
 
 struct NewTree {
@@ -157,6 +160,7 @@ pub(crate) struct MapView {
     commit: Option<Oid>,
     files: HashMap<Oid, Option<Vec<FileLines>>>,
     sheet: Sheet,
+    fetched: combine::Fetched,
     message: Option<Message>,
     /// What Git is changing.
     doing: Option<doing::Doing>,
@@ -242,6 +246,7 @@ impl MapView {
             commit: None,
             files: HashMap::new(),
             sheet: Sheet::Closed,
+            fetched: combine::Fetched::default(),
             message: None,
             doing: None,
             opening: None,
@@ -347,6 +352,7 @@ impl MapView {
                         Err(Trouble::Other(error)) => this.problem = Some(error.to_string().into()),
                     }
                     this.ask_hub(false, cx);
+                    this.fetch_quietly(cx);
                     this.drawn = false;
                     cx.notify();
                 });
@@ -922,6 +928,7 @@ impl MapView {
             .border_color(rgb(theme::BORDER))
             .children(place)
             .children(fetch)
+            .children(self.fetched_note())
             .children(self.other_pulls(branches, cx))
             .children(
                 self.pulls
@@ -969,15 +976,30 @@ impl MapView {
                     zoom,
                 })
             });
-        let edges: Vec<_> = edges.collect();
+        let spurs = self.layout.spurs.iter().map(|spur| {
+            let place = |(x, y)| point(origin.x + zoomed(x), origin.y + zoomed(y));
+            Edge {
+                from: place(spur.from),
+                to: place(spur.end()),
+                start: px(0.),
+                end: px(0.),
+                on: false,
+                clash: false,
+                faded: faded(spur.index),
+                zoom,
+            }
+        });
+        let edges: Vec<_> = edges.chain(spurs).collect();
         let mut dots = Vec::new();
         for (index, node) in branches.nodes.iter().enumerate() {
             if let Some(base) = node.base {
-                let ends = (place(&spots[base]), place(&spots[index]));
-                let from = spots[index].radius + 13.;
+                let ends = (&spots[base], &spots[index]);
                 let on = line.contains(&index) && line.contains(&base);
-                dots.extend(self.dots(node, ends, from, on, faded(index), cx));
+                dots.extend(self.dots(node, ends, origin, on, faded(index), cx));
             }
+        }
+        for spur in &self.layout.spurs {
+            dots.extend(self.spur(branches, spur, origin, faded(spur.index), cx));
         }
         let nodes: Vec<_> = (0..branches.nodes.len())
             .map(|index| self.branch(index, place(&spots[index]), faded(index), cx))
@@ -1104,6 +1126,8 @@ impl MapView {
             let circle = circle.border(px(1.5)).border_color(rgb(line));
             circle.into_any_element()
         };
+        let incoming = (0..3).map(|_| hollow(div().size(ui(6.)).rounded_full()));
+        let incoming = div().flex().gap(ui(2.)).children(incoming);
         div()
             .absolute()
             .left(ui(12.))
@@ -1124,6 +1148,7 @@ impl MapView {
             .child(row(checked_out.into_any_element(), "Checked out"))
             .child(row(commits(theme::ACCENT), "Pushed commits"))
             .child(row(commits(theme::PARTIAL), "Commits to push"))
+            .child(row(incoming.into_any_element(), "Commits to pull"))
             .child(row(conflicts.into_any_element(), "Conflicts"))
     }
 
@@ -1188,29 +1213,19 @@ impl MapView {
     fn dots(
         &self,
         node: &Node,
-        (base, tip): (Point<Pixels>, Point<Pixels>),
-        from: f32,
+        (base, tip): (&Spot, &Spot),
+        origin: Point<Pixels>,
         on: bool,
         faded: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let (across, down) = (f32::from(base.x - tip.x), f32::from(base.y - tip.y));
+        let (across, down) = (base.x - tip.x, base.y - tip.y);
         let length = across.hypot(down).max(1.);
-        let zoomed = |length| f32::from(theme::zoomed(length, self.zoom));
-        let from = zoomed(from);
-        // A short line has room for fewer of them.
-        let most = ((length - from - zoomed(18.)) / zoomed(4.)).max(1.) as usize;
-        let commits = node.commits.iter().take(MOST_DOTS.min(most));
-        let shown = commits.len() as f32;
-        let room = length - from - zoomed(52.);
-        let step = (room / shown).clamp(zoomed(4.), zoomed(9.));
-        let size = px(zoomed(7.));
+        let (from, step, shown) = spread(length, tip.radius, node.commits.len());
+        let commits = node.commits.iter().take(shown);
         let dots = commits.enumerate().map(|(index, commit)| {
             let far = from + step * index as f32;
-            let middle = point(
-                tip.x + px(across / length * far),
-                tip.y + px(down / length * far),
-            );
+            let middle = (tip.x + across / length * far, tip.y + down / length * far);
             let open = self.commit.as_ref() == Some(&commit.oid);
             let colour = match (open, on) {
                 (true, _) => theme::TEXT,
@@ -1218,24 +1233,73 @@ impl MapView {
                 (_, true) => theme::LINK,
                 _ => theme::ACCENT,
             };
-            let (name, commit) = (node.name.clone(), commit.clone());
-            div()
-                .id(SharedString::from(format!("dot-{}-{index}", node.name)))
-                .absolute()
-                .left(middle.x - size / 2.)
-                .top(middle.y - size / 2.)
-                .size(size)
-                .rounded_full()
-                .bg(rgb(colour))
-                .cursor_pointer()
-                .when(faded, |dot| dot.opacity(0.2))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select(&name, Part::Commits, cx);
-                    this.toggle_commit(&commit, cx);
-                }))
-                .into_any_element()
+            let dot = self.dot(node, commit, (origin, middle), faded, cx);
+            dot.bg(rgb(colour)).into_any_element()
         });
         dots.collect()
+    }
+
+    /// The commits beside a branch that only one side has.
+    fn spur(
+        &self,
+        branches: &Branches,
+        spur: &Spur,
+        origin: Point<Pixels>,
+        faded: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let node = &branches.nodes[spur.index];
+        let Some(apart) = &node.apart else {
+            return Vec::new();
+        };
+        let commits: Vec<_> = match spur.incoming {
+            true => apart.incoming.iter().collect(),
+            false => {
+                let own = node.commits.iter();
+                own.filter(|c| apart.own.contains(&c.oid)).collect()
+            }
+        };
+        let commits = commits.into_iter().take(spur.dots).enumerate();
+        let dots = commits.map(|(index, commit)| {
+            let dot = self.dot(node, commit, (origin, spur.dot(index)), faded, cx);
+            let open = self.commit.as_ref() == Some(&commit.oid);
+            let dot = match (open, spur.incoming) {
+                (true, _) => dot.bg(rgb(theme::TEXT)),
+                (_, true) => hollow(dot),
+                _ => dot.bg(rgb(theme::PARTIAL)),
+            };
+            dot.into_any_element()
+        });
+        dots.collect()
+    }
+
+    /// A commit on the map, still without a colour.
+    fn dot(
+        &self,
+        node: &Node,
+        commit: &Commit,
+        (origin, middle): (Point<Pixels>, (f32, f32)),
+        faded: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let zoomed = |length| theme::zoomed(length, self.zoom);
+        let (name, commit) = (node.name.clone(), commit.clone());
+        let id = format!("dot-{name}-{}", commit.oid);
+        let selector = id.clone();
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .absolute()
+            .left(origin.x + zoomed(middle.0 - 3.5))
+            .top(origin.y + zoomed(middle.1 - 3.5))
+            .size(zoomed(7.))
+            .rounded_full()
+            .cursor_pointer()
+            .when(faded, |dot| dot.opacity(0.2))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select(&name, Part::Commits, cx);
+                this.toggle_commit(&commit, cx);
+            }))
     }
 
     /// A branch: its circle, a frame if it is checked out, and its name.
@@ -1355,6 +1419,7 @@ impl MapView {
                         (true, _) => theme::ADDED,
                         (_, true) => theme::CONFLICT,
                         _ if branches.to_push(node) > 0 => theme::PARTIAL,
+                        _ if node.unpulled > 0 => theme::LINK,
                         _ => theme::MUTED,
                     }))
                     .child(note),
@@ -1755,8 +1820,6 @@ impl MapView {
             behind => format!("{behind} behind {}", short(&base.name)),
         }));
         if node.local {
-            facts.extend((node.unpushed > 0).then(|| format!("{} to push", node.unpushed)));
-            facts.extend((node.unpulled > 0).then(|| format!("{} to pull", node.unpulled)));
             let remotes = branches.nodes.iter().any(|node| node.remote.is_some());
             facts.extend((remotes && node.remote.is_none()).then(|| "Only here".into()));
         }
@@ -1819,9 +1882,7 @@ impl MapView {
                 .map(|(index, (mark, path))| self.file_row(index, *mark, path, tree, cx))
                 .collect(),
             _ => {
-                let commits = node.commits.iter().enumerate();
-                let commits = commits.map(|(index, commit)| self.commit_row(commit, index, cx));
-                let mut rows: Vec<_> = commits.collect();
+                let mut rows = self.commit_rows(node, cx);
                 let start = base.filter(|_| !rows.is_empty()).map(|base| {
                     let text = format!("Branched off from {}", base.name);
                     div()
@@ -1849,6 +1910,7 @@ impl MapView {
             .children(self.stack(branches, index, cx))
             .children(merge_note(node, base))
             .children(self.left_over_note(node, cx))
+            .children(self.rewritten_note(node, cx))
             .child(div().px_5().py_3().flex().child(tabs))
             .child(
                 div()
@@ -1973,8 +2035,71 @@ impl MapView {
             .into_any_element()
     }
 
+    /// The commits of a branch. If it is another one on the remote, those to
+    /// pull, those to push and the others are apart.
+    fn commit_rows(&self, node: &Node, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let title = |text: String| {
+            div()
+                .px_5()
+                .pt_2()
+                .pb_1()
+                .child(muted(text).text_size(ui(12.)))
+                .into_any_element()
+        };
+        let Some(apart) = &node.apart else {
+            let commits = node.commits.iter().enumerate();
+            let rows = commits.map(|(index, commit)| {
+                let tag = (index == 0).then_some("Newest");
+                self.commit_row(commit, index > 0, false, tag, cx)
+            });
+            return rows.collect();
+        };
+        let mut rows = Vec::new();
+        let (own, both) = node
+            .commits
+            .iter()
+            .partition::<Vec<_>, _>(|commit| apart.own.contains(&commit.oid));
+        // Only the latest commits of a main branch are listed.
+        let to_push = if node.main { node.unpushed } else { own.len() };
+        for (name, count, commits, incoming) in [
+            (
+                "Incoming",
+                node.unpulled,
+                apart.incoming.iter().collect(),
+                true,
+            ),
+            ("To push", to_push, own, false),
+            ("On both sides", 0, both, false),
+        ] {
+            if commits.is_empty() {
+                continue;
+            }
+            rows.push(title(match count {
+                0 => name.to_owned(),
+                _ => format!("{name} {count}"),
+            }));
+            let more = count.saturating_sub(commits.len());
+            let commits = commits.into_iter().enumerate();
+            rows.extend(
+                commits
+                    .map(|(index, commit)| self.commit_row(commit, index > 0, incoming, None, cx)),
+            );
+            if more > 0 {
+                rows.push(title(format!("and {more} more")));
+            }
+        }
+        rows
+    }
+
     /// The newest one is on top, and a line leads down to those before it.
-    fn commit_row(&self, commit: &Commit, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn commit_row(
+        &self,
+        commit: &Commit,
+        above: bool,
+        incoming: bool,
+        note: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let open = self.commit.as_ref() == Some(&commit.oid);
         let files = open.then(|| self.files.get(&commit.oid)).flatten();
         let details = files.map(|files| {
@@ -2051,17 +2176,14 @@ impl MapView {
             .gap_3()
             .cursor_pointer()
             .hover(|style| style.bg(rgb(theme::HOVERED)))
-            .child(commit_dot(
-                match open {
-                    true => theme::TEXT,
-                    false if self.is_unpushed(commit) => theme::PARTIAL,
-                    false => theme::ACCENT,
-                },
-                index > 0,
-                false,
-            ))
+            .child(match open {
+                true => commit_dot(theme::TEXT, above, false),
+                false if incoming => incoming_dot(above),
+                false if self.is_unpushed(commit) => commit_dot(theme::PARTIAL, above, false),
+                false => commit_dot(theme::ACCENT, above, false),
+            })
             .child(ellipsis(commit.title.clone()))
-            .children((index == 0).then(|| tag("Newest")))
+            .children(note.map(tag))
             .child(muted(ago(commit.time)).text_size(ui(12.)))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_commit(&clicked, cx)));
         div()
@@ -2109,6 +2231,14 @@ impl MapView {
                     button("pull", format!("Pull {}", node.unpulled), false)
                         .on_click(named(|this, name, _, cx| this.pull(name, cx)))
                 });
+                // A note above offers what is better then.
+                let taken = node.apart.as_ref();
+                let taken = taken.is_some_and(|apart| apart.rewritten == Rewritten::There);
+                let combine = (Self::is_split(node) && !taken).then(|| {
+                    button("combine", "Combine\u{2026}", false)
+                        .debug_selector(|| "combine".into())
+                        .on_click(named(|this, name, _, cx| this.start_combine(name, cx)))
+                });
                 let push = self.cannot_push(node).is_none().then(|| {
                     let label = match node.there {
                         None => "Publish".into(),
@@ -2144,6 +2274,7 @@ impl MapView {
                     .children(commit)
                     .children(pull)
                     .children(push)
+                    .children(combine)
                     .children(review)
                     .children(hub)
                     .child(more)
@@ -2181,6 +2312,7 @@ impl MapView {
             }
             Sheet::New(new) => bar.child(self.new_tree(node, new, tree.is_some(), cx)),
             Sheet::Branch(new) => bar.child(self.branch_sheet(node, new, cx)),
+            Sheet::Combine => bar.child(self.combine_sheet(node, cx)),
             Sheet::Rename(sheet) => bar.child(self.rename_sheet(node, sheet, cx)),
             Sheet::Write(sheet) => bar.child(self.writing_sheet(node, sheet, cx)),
             Sheet::Merge(method) => bar.child(self.merge_sheet(node, *method, cx)),
@@ -2394,6 +2526,22 @@ fn on_view(
 
 /// A commit on the line that leads down from the newest one.
 pub(crate) fn commit_dot(colour: theme::Color, above: bool, last: bool) -> Div {
+    on_line(div().bg(rgb(colour)), above, last)
+}
+
+/// The same for one that is only on the remote.
+pub(crate) fn incoming_dot(above: bool) -> Div {
+    on_line(hollow(div()), above, false)
+}
+
+/// How a commit looks that is there, but not here yet.
+fn hollow<T: Styled>(dot: T) -> T {
+    dot.bg(rgb(theme::EDITOR))
+        .border(px(1.5))
+        .border_color(rgb(theme::LINK))
+}
+
+fn on_line(dot: Div, above: bool, last: bool) -> Div {
     let line = || div().w(px(2.)).flex_1().bg(rgb(theme::CONTROL_LINE));
     div()
         .h_full()
@@ -2403,13 +2551,7 @@ pub(crate) fn commit_dot(colour: theme::Color, above: bool, last: bool) -> Div {
         .flex_col()
         .items_center()
         .child(line().when(!above && !last, |line| line.opacity(0.)))
-        .child(
-            div()
-                .size(ui(8.))
-                .flex_none()
-                .rounded_full()
-                .bg(rgb(colour)),
-        )
+        .child(dot.size(ui(8.)).flex_none().rounded_full())
         .child(line().when(last, |line| line.opacity(0.)))
 }
 
@@ -2497,14 +2639,15 @@ fn label(branches: &Branches, index: usize) -> (String, String) {
             .collect(),
         false => name.to_owned(),
     };
-    let note = match node {
-        Node {
-            merge: Merge::Conflicts(_),
-            ..
-        } => "conflicts".into(),
-        _ if branches.to_push(node) > 0 => format!("{} to push", branches.to_push(node)),
-        Node { default: true, .. } => "default branch".into(),
-        Node { main: true, .. } => match branches.on(index).count() {
+    let arrows = branches.arrows(node);
+    let note = match (node, arrows) {
+        (_, arrows) if matches!(node.merge, Merge::Conflicts(_)) => match arrows {
+            Some(arrows) => format!("conflicts {arrows}"),
+            None => "conflicts".into(),
+        },
+        (_, Some(arrows)) => arrows,
+        (Node { default: true, .. }, _) => "default branch".into(),
+        (Node { main: true, .. }, _) => match branches.on(index).count() {
             0 => ago(node.time),
             1 => "1 branch".into(),
             branches => format!("{branches} branches"),

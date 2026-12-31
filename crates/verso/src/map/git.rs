@@ -15,6 +15,14 @@ pub(super) enum Undo {
     Delete(String, String),
     /// A worktree, where its branch is now and where it was.
     Join(PathBuf, String, String),
+    /// A branch that shows another commit than before, and the worktree that
+    /// has it, if one does.
+    Replace {
+        tree: Option<PathBuf>,
+        branch: String,
+        now: String,
+        before: String,
+    },
     /// A worktree and the commit made there.
     Commit(PathBuf, String),
 }
@@ -114,6 +122,11 @@ impl MapView {
         let refusal = |this: &Self, why: fn(&Self, &Node) -> Option<String>| {
             this.node().and_then(|(_, node)| why(this, node))
         };
+        let both = matches!(command, Command::Pull | Command::Push);
+        if both && self.node().is_some_and(|(_, node)| Self::is_split(node)) {
+            self.start_combine(&name, cx);
+            return;
+        }
         let why = match command {
             Command::Pull => refusal(self, Self::cannot_pull),
             Command::Push => refusal(self, Self::cannot_push),
@@ -207,6 +220,7 @@ impl MapView {
         };
         let tree = match &undo {
             Undo::CheckOut(tree, _) | Undo::Join(tree, ..) => Some(tree.clone()),
+            Undo::Replace { tree, .. } => tree.clone(),
             // No file changes.
             Undo::Commit(..) | Undo::Delete(..) => None,
         };
@@ -235,6 +249,15 @@ impl MapView {
                 Undo::Join(tree, now, before) => {
                     verso_worktree::go_back(&tree, &now, &before)?;
                     format!("The branch is back at {}.", brief(&before))
+                }
+                Undo::Replace {
+                    tree,
+                    branch,
+                    now,
+                    before,
+                } => {
+                    verso_worktree::replace(&root, tree.as_deref(), &branch, &now, &before)?;
+                    format!("{branch} is back at {}.", brief(&before))
                 }
                 Undo::Commit(tree, commit) => {
                     verso_worktree::uncommit(&tree, &commit)?;
@@ -354,32 +377,8 @@ impl MapView {
                     with_name!(|this, name, _window, cx| this.pull(name, cx)),
                 ));
             }
-            if node.local
-                && let Some(there) = node.there.clone()
-                && node.unpulled > 0
-                && node.unpushed > 0
-            {
-                for how in [Join::Merge, Join::Rebase] {
-                    let label = match how {
-                        Join::Merge => format!("Merge what is on {on} into {own}"),
-                        _ => format!("Rebase {own} onto what is on {on}\u{2026}"),
-                    };
-                    let (there, on) = (there.to_string(), on.clone());
-                    remote.push(entry(
-                        label,
-                        self.cannot_join(node),
-                        with_name!(|this, name, window, cx| {
-                            this.join(
-                                name,
-                                &there,
-                                &format!("what is on {on}"),
-                                how.clone(),
-                                window,
-                                cx,
-                            );
-                        }),
-                    ));
-                }
+            if node.local && Self::is_split(node) {
+                remote.push(self.combine_entry(node, &on));
                 remote.push(entry(
                     format!("Replace what is on {on}\u{2026}"),
                     None,
@@ -705,7 +704,9 @@ impl MapView {
             verso_worktree::fetch(&root)?;
             Ok(("Everything new on the remotes is here.".into(), None))
         };
-        self.act(what("Fetching from the remotes"), None, work, cx);
+        let steps = move |_: &Steps| work();
+        let after = |this: &mut Self| this.fetched.note();
+        self.act_in_steps(what("Fetching from the remotes"), None, steps, after, cx);
     }
 
     pub(super) fn pull(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -747,7 +748,7 @@ impl MapView {
         }
     }
 
-    fn replace(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn replace(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let node = self.named(name);
         let Some((node, there)) = node.and_then(|n| Some((n.clone(), n.there?))) else {
             return;
@@ -796,7 +797,9 @@ impl MapView {
         let tree = tree.path.clone();
         let rebase = how != Join::Merge;
         let mut notes = Vec::new();
-        if node.there.is_some() {
+        // On top of what is there, they can simply be pushed.
+        let onto_there = node.there.as_ref().is_some_and(|t| t.as_str() == other);
+        if node.there.is_some() && !onto_there {
             notes.push(
                 "Its commits are made again, so what is on the remote has to be replaced \
                  afterwards."
@@ -804,7 +807,19 @@ impl MapView {
             );
         }
         let branches = self.branches.as_ref();
-        let above = branches.map_or(0, |b| b.named(name).map_or(0, |index| b.on(index).count()));
+        let own = node.apart.as_ref().filter(|_| onto_there);
+        let above = branches.map_or(0, |branches| {
+            let above = branches.named(name).into_iter();
+            let above = above.flat_map(|index| branches.on(index));
+            let above = above.filter(|&index| {
+                let above = &branches.nodes[index];
+                let first = above.commits.last();
+                let start = first.map_or(Some(&above.tip), |first| first.parents.first());
+                // The other commits stay as they are.
+                own.is_none_or(|own| start.is_some_and(|start| own.own.contains(start)))
+            });
+            above.count()
+        });
         if above > 0 {
             notes.push(match above {
                 1 => "1 branch builds on it and stays on the old commits.".into(),
@@ -1057,8 +1072,10 @@ impl MapView {
 
     /// Whether [`Self::act_button`] is on screen.
     pub(super) fn has_button(&self) -> bool {
-        !matches!(self.sheet, Sheet::Closed | Sheet::Where | Sheet::New(_))
-            && (self.node().is_some() || self.unborn().is_some())
+        !matches!(
+            self.sheet,
+            Sheet::Closed | Sheet::Where | Sheet::New(_) | Sheet::Combine
+        ) && (self.node().is_some() || self.unborn().is_some())
     }
 
     pub(super) fn branch_sheet(&self, node: &Node, new: &NewBranch, cx: &mut Context<Self>) -> Div {

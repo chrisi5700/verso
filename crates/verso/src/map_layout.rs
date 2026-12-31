@@ -4,6 +4,8 @@
 use crate::branches::Branches;
 use std::f32::consts::{PI, TAU};
 
+/// Commits drawn between a branch and what it builds on.
+const MOST_DOTS: usize = 12;
 /// Names are cut short beyond this.
 pub const MOST_LETTERS: usize = 22;
 /// About as wide as a letter of the code font at the size of the map.
@@ -147,12 +149,189 @@ pub struct Layout {
     pub spots: Vec<Spot>,
     pub width: f32,
     pub height: f32,
+    pub spurs: Vec<Spur>,
+}
+
+/// A short line that leaves a branch or the line below it. On it are commits
+/// that only one side has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spur {
+    pub index: usize,
+    /// Whether they are on the remote and not here.
+    pub incoming: bool,
+    pub from: (f32, f32),
+    /// Its direction, of length 1.
+    pub way: (f32, f32),
+    pub dots: usize,
+}
+
+impl Spur {
+    /// How many commits have a dot.
+    const MOST: usize = 6;
+
+    /// Where a commit is. The newest one is at the end.
+    pub fn dot(&self, index: usize) -> (f32, f32) {
+        let far = 13. + 9. * (self.dots - 1 - index) as f32;
+        (
+            self.from.0 + self.way.0 * far,
+            self.from.1 + self.way.1 * far,
+        )
+    }
+
+    pub fn end(&self) -> (f32, f32) {
+        self.dot(0)
+    }
+}
+
+/// How the commits are spread on the line between a branch and its base: how
+/// far the first one is from the branch, how far they are from each other, and
+/// how many there are.
+pub fn spread(length: f32, radius: f32, commits: usize) -> (f32, f32, usize) {
+    let from = radius + 13.;
+    // A short line has room for fewer of them.
+    let most = ((length - from - 18.) / 4.).max(1.) as usize;
+    let shown = commits.min(MOST_DOTS).min(most);
+    let room = length - from - 52.;
+    (from, (room / shown.max(1) as f32).clamp(4., 9.), shown)
 }
 
 impl Layout {
     /// `labels` are the two lines beside each branch. If there is less room
     /// than it would like, everything moves closer together.
     pub fn new(branches: &Branches, labels: &[(String, String)], room: (f32, f32)) -> Self {
+        let mut layout = Self::places(branches, labels, room);
+        layout.spurs = layout.find_spurs(branches);
+        layout
+    }
+
+    /// Where commits that only one side has leave the others.
+    fn find_spurs(&self, branches: &Branches) -> Vec<Spur> {
+        let mut spurs = Vec::new();
+        for (index, node) in branches.nodes.iter().enumerate() {
+            let Some(apart) = &node.apart else {
+                continue;
+            };
+            let spot = &self.spots[index];
+            let dots = |count: usize| count.min(Spur::MOST);
+            let incoming = dots(apart.incoming.len());
+            let circle = (spot.x, spot.y, spot.radius);
+            let around = |start: f32| {
+                let turns = (0..24).map(move |turn| start + turn as f32 * TAU / 24.);
+                turns.collect::<Vec<_>>()
+            };
+            let Some(base) = node.base.map(|base| &self.spots[base]) else {
+                // It has no line for its own commits, so they get one too.
+                let own = node.commits.iter().filter(|c| apart.own.contains(&c.oid));
+                let own = dots(own.count());
+                let mut start = 0.;
+                if incoming > 0 {
+                    let angles = around(start);
+                    let spur =
+                        self.spur(branches, (index, true, incoming), circle, &angles, &spurs);
+                    start = spur.way.1.atan2(spur.way.0);
+                    spurs.push(spur);
+                }
+                if own > 0 {
+                    let mut angles = around(start);
+                    if incoming > 0 {
+                        // Beside the other one, like a fork.
+                        angles = [3., -3., 4., -4., 5., -5., 6., -6., 8., -8., 12.]
+                            .map(|turn| start + turn * TAU / 24.)
+                            .to_vec();
+                    }
+                    spurs.push(self.spur(branches, (index, false, own), circle, &angles, &spurs));
+                }
+                continue;
+            };
+            if incoming == 0 {
+                continue;
+            }
+            let (across, down) = (base.x - spot.x, base.y - spot.y);
+            let length = across.hypot(down).max(1.);
+            let own = node.commits.iter();
+            let own = own.take_while(|c| apart.own.contains(&c.oid)).count();
+            let back = (-down).atan2(-across);
+            let (from, step, shown) = spread(length, spot.radius, node.commits.len());
+            let (start, turns) = match own {
+                // They go on where the branch ends.
+                0 => (circle, [0., 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.6, -1.6]),
+                _ => {
+                    let far = from + step * own.min(shown) as f32;
+                    let (x, y) = (across / length * far, down / length * far);
+                    let start = (spot.x + x, spot.y + y, 0.);
+                    (start, [1., -1., 1.2, -1.2, 1.4, -1.4, 1.7, -1.7, 2.])
+                }
+            };
+            let angles = turns.map(|turn| back + turn);
+            spurs.push(self.spur(branches, (index, true, incoming), start, &angles, &spurs));
+        }
+        spurs
+    }
+
+    /// Takes the first of the directions among those with the least in the way.
+    /// It starts at a distance from a point.
+    fn spur(
+        &self,
+        branches: &Branches,
+        (index, incoming, dots): (usize, bool, usize),
+        (x, y, away): (f32, f32, f32),
+        angles: &[f32],
+        others: &[Spur],
+    ) -> Spur {
+        let nodes = branches.nodes.iter().enumerate();
+        let lines = nodes.filter_map(|(at, node)| Some((at, node.base?)));
+        let ends = |spot: &Spot| (spot.x, spot.y);
+        let lines = lines
+            // It may leave from its own line.
+            .filter(|&(at, _)| at != index)
+            .map(|(at, base)| (ends(&self.spots[at]), ends(&self.spots[base])));
+        let others = others.iter().map(|spur| (spur.from, spur.end()));
+        let lines: Vec<_> = lines.chain(others).collect();
+        let framed = branches.tree_with(&branches.nodes[index].name).is_some();
+        let spurs = angles.iter().map(|angle| {
+            let way = (angle.cos(), angle.sin());
+            let away = match away > 0. && framed {
+                // The frame around what is checked out is a square.
+                true => (away + 7.) / way.0.abs().max(way.1.abs()),
+                false => away,
+            };
+            let from = (x + way.0 * away, y + way.1 * away);
+            Spur {
+                index,
+                incoming,
+                from,
+                way,
+                dots,
+            }
+        });
+        let in_the_way = |spur: &Spur| {
+            let (from, end) = (spur.from, spur.end());
+            // With the last dot and a little room.
+            let to = (end.0 + spur.way.0 * 10., end.1 + spur.way.1 * 10.);
+            let names = self.spots.iter().filter(|spot| {
+                let mut name = spot.label();
+                name.left -= 6.;
+                name.right += 6.;
+                name.is_crossed(from, to)
+            });
+            let circles = self.spots.iter().enumerate().filter(|(at, spot)| {
+                let around = spot.radius + 10.;
+                let circle = Rect {
+                    left: spot.x - around,
+                    top: spot.y - around,
+                    right: spot.x + around,
+                    bottom: spot.y + around,
+                };
+                *at != index && circle.is_crossed(from, to)
+            });
+            let lines = lines.iter().filter(|(a, b)| crosses((from, to), (*a, *b)));
+            3 * (names.count() + circles.count()) + lines.count()
+        };
+        let best = spurs.min_by_key(in_the_way);
+        best.expect("there is always a direction")
+    }
+
+    fn places(branches: &Branches, labels: &[(String, String)], room: (f32, f32)) -> Self {
         // How much too large it is, in the direction in which that is worse.
         let excess = |layout: &Self| (layout.width / room.0).max(layout.height / room.1);
         let mut best: Option<Self> = None;
@@ -353,6 +532,7 @@ impl Layout {
             spots,
             width,
             height,
+            spurs: Vec::new(),
         }
     }
 }
@@ -521,6 +701,16 @@ impl Block {
             before,
         })
     }
+}
+
+type Line = ((f32, f32), (f32, f32));
+
+/// Whether two straight lines meet.
+fn crosses(one: Line, two: Line) -> bool {
+    let side = |(from, to): Line, at: (f32, f32)| {
+        (to.0 - from.0) * (at.1 - from.1) - (to.1 - from.1) * (at.0 - from.0) > 0.
+    };
+    side(one, two.0) != side(one, two.1) && side(two, one.0) != side(two, one.1)
 }
 
 /// The columns beside one main branch. Each hangs or stands in a corner, so
@@ -834,7 +1024,10 @@ fn arrange(spots: &mut [Spot], groups: &[Vec<usize>], room: (f32, f32)) -> (f32,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::branches::{Known, tests::sample};
+    use crate::branches::{
+        Known,
+        tests::{sample, with_remote},
+    };
     use verso_git::Repository;
 
     #[test]
@@ -859,6 +1052,26 @@ mod tests {
             assert!(a.top >= -1. && a.bottom <= layout.height + 1.);
         }
         assert_eq!(covered(&layout), 0);
+    }
+
+    #[test]
+    fn commits_of_one_side_leave_where_nothing_is() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = with_remote(directory.path());
+        let repository = Repository::discover(&root).unwrap();
+        let map = Branches::read(&repository, 14, &Known::default(), &[]).unwrap();
+        let labels = map.nodes.iter().map(|n| (n.name.clone(), "4 days".into()));
+        let layout = Layout::new(&map, &labels.collect::<Vec<_>>(), (1000., 600.));
+        let spurs = layout.spurs.iter();
+        let spurs: Vec<_> = spurs
+            .map(|spur| (&*map.nodes[spur.index].name, spur.incoming, spur.dots))
+            .collect();
+        assert_eq!(spurs, [("main", true, 1), ("feat/two", true, 1)]);
+        for spur in &layout.spurs {
+            for spot in &layout.spots {
+                assert!(!spot.label().is_crossed(spur.from, spur.end()));
+            }
+        }
     }
 
     fn covered(layout: &Layout) -> usize {

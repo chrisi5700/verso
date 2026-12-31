@@ -81,6 +81,8 @@ enum What {
     /// All changes since the branch left another one.
     Changes,
     Chat(EntityId),
+    /// The agent, with this in the message to it.
+    Ask(String),
     /// What the reader runs there.
     Output,
 }
@@ -90,6 +92,11 @@ impl What {
         view.clone().update(cx, |view, cx| match self {
             Self::Nothing => {}
             Self::Output => view.show_output(true, cx),
+            Self::Ask(text) => {
+                view.show_agent(cx);
+                let agent = view.agent().clone();
+                agent.update(cx, |agent, cx| agent.add_to_message(&text, window, cx));
+            }
             Self::File(file) => view.open_soon(file, cx),
             Self::Changes => view.review(cx),
             Self::Chat(chat) => {
@@ -189,6 +196,7 @@ impl Workspaces {
                     view.show_commit(commit.clone(), file.clone(), window, cx);
                 });
             }
+            MapEvent::Ask(path, text) => this.go(path, What::Ask(text.clone()), window, cx),
             MapEvent::MakeRepository => {
                 this.current().clone().update(cx, |view, cx| {
                     view.run(Command::MakeRepository, window, cx);
@@ -990,6 +998,99 @@ mod tests {
         cx.simulate_prompt_answer("Cancel");
         settle(cx);
         assert_eq!(commit_of(&origin, "main"), "");
+    }
+
+    #[gpui::test]
+    fn both_sides_of_a_branch_can_be_combined(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (this, cx) = open(directory.path(), cx);
+        let first = this.read_with(cx, |this, _| this.open[0].root.clone());
+        let map = this.read_with(cx, |this, _| this.map.clone());
+        set_name(&first);
+        git(
+            directory.path(),
+            &["init", "-q", "--bare", "-b", "main", "origin"],
+        );
+        git(&first, &["remote", "add", "origin", "../origin"]);
+        // Commits `file` as someone else would, and then one here.
+        let split = |theirs: &str, mine: &str| {
+            for (file, last) in [(theirs, false), (mine, true)] {
+                if last {
+                    git(&first, &["push", "-qf", "origin", "main"]);
+                    git(&first, &["reset", "-q", "--hard", "HEAD~1"]);
+                }
+                std::fs::write(first.join(file), format!("{last}\n")).unwrap();
+                git(&first, &["add", "."]);
+                git(&first, &["commit", "-qm", file]);
+            }
+            // As if the commit of the other one had never been here.
+            git(&first, &["reflog", "expire", "--expire=all", "--all"]);
+        };
+        let run = |command, cx: &mut VisualTestContext| {
+            map.update(cx, |map, cx| map.run(command, cx));
+            for _ in 0..3 {
+                settle(cx);
+            }
+        };
+        let click = |what: &'static str, cx: &mut VisualTestContext| {
+            let place = cx.debug_bounds(what).expect(what).center();
+            cx.simulate_click(place, gpui::Modifiers::default());
+            for _ in 0..3 {
+                settle(cx);
+            }
+        };
+        split("theirs.txt", "mine.txt");
+        let mine = commit_of(&first, "main");
+        run(crate::Command::ShowBranches, cx);
+        click("combine", cx);
+        click("way-rebase", cx);
+        assert_eq!(
+            commit_of(&first, "main~1"),
+            commit_of(&first, "origin/main")
+        );
+        assert!(!cx.has_pending_prompt());
+        assert!(first.join("mine.txt").exists() && first.join("theirs.txt").exists());
+        map.update(cx, |map, cx| map.undo(cx));
+        settle(cx);
+        settle(cx);
+        assert_eq!(commit_of(&first, "main"), mine);
+
+        // Pulling leads to the same choice. With a conflict it is for an agent.
+        split("same.txt", "same.txt");
+        run(crate::Command::Pull, cx);
+        assert!(cx.debug_bounds("way-rebase").is_none());
+        click("way-ask-agent", cx);
+        let draft = this.read_with(cx, |this, cx| {
+            let view = this.current().read(cx);
+            view.agent().read(cx).talk.draft.clone()
+        });
+        assert!(draft.contains("- `same.txt`"), "{draft}");
+
+        // The same change under another name.
+        git(
+            &first,
+            &["commit", "-q", "--amend", "-m", "Reworded", "--allow-empty"],
+        );
+        git(&first, &["push", "-qf", "origin", "main"]);
+        let there = commit_of(&first, "main");
+        git(&first, &["commit", "-q", "--amend", "-m", "As it was"]);
+        git(&first, &["reflog", "expire", "--expire=all", "--all"]);
+        let here = commit_of(&first, "main");
+        run(crate::Command::ShowBranches, cx);
+        this.update_in(cx, |this, window, cx| {
+            let view = this.current().clone();
+            view.update(cx, |view, cx| {
+                view.run(crate::Command::ShowBranches, window, cx);
+            });
+        });
+        settle(cx);
+        settle(cx);
+        click("take-remote", cx);
+        assert_eq!(commit_of(&first, "main"), there);
+        map.update(cx, |map, cx| map.undo(cx));
+        settle(cx);
+        settle(cx);
+        assert_eq!(commit_of(&first, "main"), here);
     }
 
     #[gpui::test]

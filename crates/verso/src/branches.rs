@@ -4,7 +4,7 @@
 use crate::project::MAIN_BRANCHES;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use verso_core::RepoPath;
 use verso_git::{Branch, Commit, Oid, Repository, Result, Worktree};
@@ -13,6 +13,10 @@ use verso_git::{Branch, Commit, Oid, Repository, Result, Worktree};
 const MOST_COMMITS: usize = 5000;
 /// How many commits of a main branch are listed.
 const RECENT: usize = 20;
+/// How many commits to pull are listed.
+pub const MOST_INCOMING: usize = 50;
+/// Comparing the contents of more commits than this would take too long.
+const MOST_COMPARED: usize = 300;
 /// How many programs are run at once.
 const THREADS: usize = 4;
 
@@ -44,6 +48,8 @@ pub struct Node {
     /// Commits to push and to pull, if it is on a remote.
     pub unpushed: usize,
     pub unpulled: usize,
+    /// Set if it is another commit on the remote than here.
+    pub apart: Option<Arc<Apart>>,
     /// Whether others start from it instead of being merged into another.
     pub main: bool,
     /// Whether it is the first among those.
@@ -57,6 +63,30 @@ pub struct Node {
     /// How many commits of its base it does not have.
     pub behind: usize,
     pub merge: Merge,
+}
+
+/// What a branch has that the one on the remote does not, and the reverse.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Apart {
+    /// The commits to pull, newest first, up to [`MOST_INCOMING`].
+    pub incoming: Vec<Commit>,
+    /// The commits to push.
+    pub own: HashSet<Oid>,
+    /// Whether one of those is a merge.
+    pub has_merge: bool,
+    /// What merging the two would do.
+    pub merge: Merge,
+    pub rewritten: Rewritten,
+}
+
+/// Which side has the commits of the other one in a new form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rewritten {
+    No,
+    /// All that is here is also there.
+    There,
+    /// What is there was part of the branch here before.
+    Here,
 }
 
 /// What merging a branch into its base would do.
@@ -99,11 +129,15 @@ pub struct Link {
     pub base: String,
 }
 
+/// How many commits there are to pull and to push, and more about them.
+type Sides = (usize, usize, Arc<Apart>);
+
 /// Answers that hold as long as the commits they are about.
 #[derive(Default)]
 pub struct Known {
     merges: Mutex<HashMap<(Oid, Oid), (usize, Merge)>>,
-    apart: Mutex<HashMap<(Oid, Oid), (usize, usize)>>,
+    /// By the name of a branch and where it is on the remote and here.
+    apart: Mutex<HashMap<(String, Oid, Oid), Sides>>,
 }
 
 /// The part of a name that tells branches apart.
@@ -209,6 +243,7 @@ fn pair(branches: Vec<Branch>) -> (Vec<Pair>, Option<String>) {
                 remote: branch.remote,
                 unpushed: 0,
                 unpulled: 0,
+                apart: None,
                 main: false,
                 default: false,
                 base: None,
@@ -298,14 +333,19 @@ impl Branches {
             let (base, tip) = question.as_ref()?;
             Some(known.compare(repository, base, tip))
         });
-        let nodes = order.iter().zip(answers).map(|(&index, answer)| {
+        let apart = on_threads(&order, |&index| {
+            let node = &pairs[index].node;
+            let there = node.there.as_ref().filter(|there| **there != node.tip)?;
+            let apart = node.local.then(|| known.apart(repository, node, there));
+            apart?.ok()
+        });
+        let answers = answers.into_iter().zip(apart);
+        let nodes = order.iter().zip(answers).map(|(&index, (answer, apart))| {
             let mut node = pairs[index].node.clone();
             node.base = bases[&index].map(|base| place[&base]);
-            if node.local
-                && let Some(there) = node.there.as_ref().filter(|there| **there != node.tip)
-                && let Ok((unpulled, unpushed)) = known.apart(repository, there, &node.tip)
-            {
+            if let Some((unpulled, unpushed, apart)) = apart {
                 (node.unpulled, node.unpushed) = (unpulled, unpushed);
+                node.apart = Some(apart);
             }
             node.against = pairs_of(index).map(|(base, _)| base);
             if let Some((behind, merge)) = answer {
@@ -339,6 +379,17 @@ impl Branches {
                 .filter(|c| self.is_unpushed(&c.oid))
                 .count(),
         }
+    }
+
+    /// How many commits of a branch are to be pushed and pulled, as arrows.
+    pub fn arrows(&self, node: &Node) -> Option<String> {
+        let part = |arrow: char, count: usize| (count > 0).then(|| format!("{arrow}{count}"));
+        let parts = [
+            part('\u{2191}', self.to_push(node)),
+            part('\u{2193}', node.unpulled),
+        ];
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 
     pub fn named(&self, name: &str) -> Option<usize> {
@@ -470,16 +521,70 @@ fn find_bases(
     Ok(bases)
 }
 
+/// Whether the commits that a branch has here and on the remote are the same in
+/// another form. `own` are those only the one here has, newest first.
+fn rewritten(
+    repository: &Repository,
+    branch: &str,
+    there: &Oid,
+    own: &[Commit],
+) -> Result<Rewritten> {
+    let Some(tip) = own.first().map(|commit| &commit.oid) else {
+        return Ok(Rewritten::No);
+    };
+    let places = repository.places(branch)?;
+    // If it was here before, someone has gone back instead.
+    if let Some(at) = places.iter().position(|place| place == there)
+        && !places[at..].contains(tip)
+    {
+        return Ok(Rewritten::Here);
+    }
+    if repository.has_files_of(there, tip)? {
+        return Ok(Rewritten::There);
+    }
+    // Nothing says what a merge has decided.
+    if own.len() > MOST_COMPARED || own.iter().any(|commit| commit.parents.len() > 1) {
+        return Ok(Rewritten::No);
+    }
+    let same = repository.counterparts(there, tip)?;
+    Ok(match own.iter().all(|commit| same.contains(&commit.oid)) {
+        true => Rewritten::There,
+        false => Rewritten::No,
+    })
+}
+
 impl Known {
-    /// How many commits only the first and only the second one has.
-    fn apart(&self, repository: &Repository, a: &Oid, b: &Oid) -> Result<(usize, usize)> {
-        let key = (a.clone(), b.clone());
-        if let Some(known) = self.apart.lock().ok().and_then(|k| k.get(&key).copied()) {
+    /// How many commits only the remote has, how many only the branch here has,
+    /// and more about them.
+    fn apart(&self, repository: &Repository, node: &Node, there: &Oid) -> Result<Sides> {
+        let tip = &node.tip;
+        let key = (node.name.clone(), there.clone(), tip.clone());
+        if let Some(known) = self.apart.lock().ok().and_then(|k| k.get(&key).cloned()) {
             return Ok(known);
         }
-        let answer = repository.distance(a, b)?;
+        let (unpulled, unpushed) = repository.distance(there, tip)?;
+        let commits = |a: &Oid, b: &Oid, count: usize, most: usize| match count {
+            0 => Ok(Vec::new()),
+            _ => repository.commits(&[a], &[b], most),
+        };
+        let own = commits(tip, there, unpushed, MOST_COMMITS)?;
+        let both = unpulled > 0 && unpushed > 0;
+        let apart = Apart {
+            incoming: commits(there, tip, unpulled, MOST_INCOMING)?,
+            has_merge: own.iter().any(|commit| commit.parents.len() > 1),
+            merge: match both {
+                true => self.compare(repository, there, tip).1,
+                false => Merge::Clean,
+            },
+            rewritten: match both {
+                true => rewritten(repository, &node.name, there, &own)?,
+                false => Rewritten::No,
+            },
+            own: own.into_iter().map(|commit| commit.oid).collect(),
+        };
+        let answer = (unpulled, unpushed, Arc::new(apart));
         if let Ok(mut known) = self.apart.lock() {
-            known.insert(key, answer);
+            known.insert(key, answer.clone());
         }
         Ok(answer)
     }
@@ -684,6 +789,89 @@ pub(crate) mod tests {
                 .commits
                 .is_empty()
         );
+    }
+
+    /// `feat/two` is one commit behind a branch on the remote that conflicts
+    /// with it, `main` one behind.
+    pub fn with_remote(directory: &Path) -> PathBuf {
+        let root = sample(directory);
+        git(directory, &["clone", "-q", "--bare", "project", "origin"]);
+        git(&root, &["remote", "add", "origin", "../origin"]);
+        git(directory, &["clone", "-q", "origin", "other"]);
+        let other = directory.join("other");
+        for (branch, file) in [("feat/two", "two.txt"), ("main", "b.txt")] {
+            git(&other, &["switch", "-q", branch]);
+            std::fs::write(other.join(file), "theirs\n").unwrap();
+            git(&other, &["add", "-A"]);
+            git(&other, &["commit", "-qm", "Theirs"]);
+            git(&other, &["push", "-q", "origin", branch]);
+        }
+        git(&root, &["switch", "-q", "feat/two"]);
+        std::fs::write(root.join("two.txt"), "mine\n").unwrap();
+        git(&root, &["commit", "-qam", "Mine"]);
+        git(&root, &["switch", "-q", "main"]);
+        git(&root, &["fetch", "-q"]);
+        root
+    }
+
+    #[test]
+    fn both_sides_of_a_branch_are_told_apart() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = with_remote(directory.path());
+        let repository = Repository::discover(&root).unwrap();
+        let known = Known::default();
+        let read = |name: &str| {
+            let map = Branches::read(&repository, 14, &known, &[]).unwrap();
+            let node = map.nodes[map.named(name).unwrap()].clone();
+            (map.arrows(&node), node)
+        };
+        let titles = |commits: &[Commit]| commits.iter().map(|c| c.title.clone()).collect();
+        let titles: &dyn Fn(&[Commit]) -> Vec<String> = &titles;
+        let (arrows, main) = read("main");
+        assert_eq!(arrows.as_deref(), Some("\u{2193}1"));
+        let apart = main.apart.unwrap();
+        assert_eq!(titles(&apart.incoming), ["Theirs"]);
+        assert!(apart.own.is_empty());
+
+        let (arrows, two) = read("feat/two");
+        assert_eq!(arrows.as_deref(), Some("\u{2191}1 \u{2193}1"));
+        let apart = two.apart.unwrap();
+        assert_eq!(apart.merge, Merge::Conflicts(vec!["two.txt".into()]));
+        assert_eq!(apart.rewritten, Rewritten::No);
+        assert!(apart.own.contains(&two.tip) && apart.own.len() == 1);
+        assert_eq!(read("feat/one").1.apart, None);
+
+        // Someone changes the message of a commit that is here.
+        let other = directory.path().join("other");
+        let state = |name: &str| read(name).1.apart.unwrap().rewritten;
+        git(&root, &["pull", "-q", "--ff-only", "origin", "main"]);
+        git(&other, &["commit", "-q", "--amend", "-m", "Reworded"]);
+        git(&other, &["push", "-qf", "origin", "main"]);
+        git(&root, &["fetch", "-q"]);
+        assert_eq!(state("main"), Rewritten::There);
+        // Going there and back is not the same as changing it here.
+        let before = read("main").1.tip.to_string();
+        git(&root, &["reset", "-q", "--hard", "origin/main"]);
+        git(&root, &["reset", "-q", "--hard", &before]);
+        let known = Known::default();
+        let map = Branches::read(&repository, 14, &known, &[]).unwrap();
+        let main = map.nodes[0].apart.clone().unwrap();
+        assert_eq!(main.rewritten, Rewritten::There);
+
+        // More came after it there, so only the changes are the same.
+        std::fs::write(other.join("c.txt"), "c\n").unwrap();
+        std::fs::write(other.join("a.txt"), "changed\n").unwrap();
+        git(&other, &["add", "-A"]);
+        git(&other, &["commit", "-q", "--amend", "-m", "More"]);
+        git(&other, &["push", "-qf", "origin", "main"]);
+        git(&root, &["fetch", "-q"]);
+        assert_eq!(state("main"), Rewritten::No);
+
+        // The commits of a branch are made again here.
+        git(&root, &["switch", "-q", "feat/two"]);
+        git(&root, &["reset", "-q", "--hard", "origin/feat/two"]);
+        git(&root, &["commit", "-q", "--amend", "-m", "Mine now"]);
+        assert_eq!(state("feat/two"), Rewritten::Here);
     }
 
     #[test]

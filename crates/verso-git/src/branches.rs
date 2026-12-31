@@ -336,6 +336,42 @@ impl Repository {
         }
     }
 
+    /// The commits that only one of the two has, although the other one has
+    /// one that changes the same.
+    pub fn counterparts(&self, a: &Oid, b: &Oid) -> Result<HashSet<Oid>> {
+        let range = format!("{a}...{b}");
+        let args = ["--left-right", "--cherry-mark", "--no-merges", &range, "--"];
+        let output = run(self.root(), Query::RevList, args)?;
+        let lines = output.split(|&b| b == b'\n');
+        let same = lines.filter_map(|line| line.strip_prefix(b"="));
+        same.map(|line| Oid::parse(line).ok_or_else(|| invalid(Query::RevList, line)))
+            .collect()
+    }
+
+    /// Whether one of the commits that only `a` has contains the same files as
+    /// `b`.
+    pub fn has_files_of(&self, a: &Oid, b: &Oid) -> Result<bool> {
+        let tree = format!("{b}^{{tree}}");
+        let tree = run(self.root(), Query::RevParse, ["--verify", &tree])?;
+        let without = format!("^{b}");
+        let args = ["--format=%T", a.as_str(), &without, "--"];
+        let output = run(self.root(), Query::Log, args)?;
+        let mut trees = output.split(|&b| b == b'\n');
+        Ok(trees.any(|other| other == tree.trim_ascii()))
+    }
+
+    /// Where a branch of this repository has been, as far as Git remembers.
+    /// Now comes first.
+    pub fn places(&self, branch: &str) -> Result<Vec<Oid>> {
+        let reference = format!("refs/heads/{branch}");
+        let args = ["-g", "--format=%H", &reference, "--"];
+        let output = run(self.root(), Query::Log, args)?;
+        let lines = output.split(|&b| b == b'\n').filter(|l| !l.is_empty());
+        lines
+            .map(|line| Oid::parse(line).ok_or_else(|| invalid(Query::Log, line)))
+            .collect()
+    }
+
     /// The files that would conflict if two commits were merged. The merge is
     /// worked out in a temporary folder, so nothing is left in the repository.
     pub fn conflicts(&self, a: &Oid, b: &Oid) -> Result<Vec<RepoPath>> {

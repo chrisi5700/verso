@@ -5,7 +5,7 @@
 use crate::branches::ago;
 use crate::command::Command;
 use crate::commit::{Coming, about};
-use crate::map::{commit_dot, tag};
+use crate::map::{commit_dot, incoming_dot, tag};
 use crate::project::{Base, Snapshot};
 use crate::theme::{self, rgb, ui};
 use crate::window::{
@@ -25,6 +25,55 @@ pub(crate) enum Look {
     Commits,
     /// Another branch, which is not checked out.
     Elsewhere,
+}
+
+/// A line in the list of commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Row {
+    Title(String),
+    /// The place of one that is only on the remote.
+    Incoming(usize),
+    /// The place of one that is here, and whether another one is above it.
+    Here(usize, bool),
+    /// Where the branch began.
+    End,
+}
+
+impl Row {
+    fn all(snapshot: &Snapshot) -> Vec<Self> {
+        let mut rows = Vec::new();
+        match &snapshot.apart {
+            None => rows.extend((0..snapshot.commits.len()).map(|at| Self::Here(at, at > 0))),
+            Some(apart) => {
+                let title = |text: &str, count: usize| match count {
+                    Snapshot::MOST_COMMITS => Self::Title(format!("{text} {count}+")),
+                    _ => Self::Title(format!("{text} {count}")),
+                };
+                if !apart.incoming.is_empty() {
+                    rows.push(title("Incoming", apart.incoming.len()));
+                    rows.extend((0..apart.incoming.len()).map(Self::Incoming));
+                }
+                let is_own = |at: &usize| apart.own.contains(&snapshot.commits[*at].oid);
+                let (own, both) = (0..snapshot.commits.len()).partition::<Vec<_>, _>(is_own);
+                let here = |places: Vec<usize>| {
+                    let places = places.into_iter().enumerate();
+                    places.map(|(row, at)| Self::Here(at, row > 0))
+                };
+                if !own.is_empty() {
+                    rows.push(title("To push", own.len()));
+                    rows.extend(here(own));
+                }
+                if !both.is_empty() {
+                    rows.push(Self::Title("On both sides".into()));
+                    rows.extend(here(both));
+                }
+            }
+        }
+        // Only if the first one of them is listed.
+        let whole = snapshot.own && snapshot.commits.len() < Snapshot::MOST_COMMITS;
+        rows.extend((whole && snapshot.fork.is_some()).then_some(Self::End));
+        rows
+    }
 }
 
 impl VersoWindow {
@@ -187,17 +236,16 @@ impl VersoWindow {
         let Some(snapshot) = &self.snapshot else {
             return div().into_any_element();
         };
-        // Only if the first one of them is listed.
-        let whole = snapshot.own && snapshot.commits.len() < Snapshot::MOST_COMMITS;
-        let end = snapshot.fork.as_ref().filter(|_| whole);
-        let rows = snapshot.commits.len() + usize::from(end.is_some());
+        let rows = Row::all(snapshot);
+        let count = rows.len();
         let note = (!snapshot.own && snapshot.fork.is_some())
             .then_some("The branch has no commits of its own. These came before it.");
         let list = uniform_list(
             "commits",
-            rows,
+            count,
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                range.map(|index| this.commit_line(index, cx)).collect()
+                let rows = rows.get(range).unwrap_or_default().iter();
+                rows.map(|row| this.commit_line(row, cx)).collect()
             }),
         );
         let more = div()
@@ -209,7 +257,9 @@ impl VersoWindow {
             .cursor_pointer()
             .hover(|text| text.underline())
             .child("Find another commit\u{2026}");
-        let push = Some(snapshot.unpushed.len()).filter(|&count| count > 0);
+        // Otherwise it is above them.
+        let push = snapshot.apart.is_none().then_some(snapshot.unpushed.len());
+        let push = push.filter(|&count| count > 0);
         let push = push.map(|count| {
             // Not all of them are listed.
             let more = if count < Snapshot::MOST_COMMITS {
@@ -231,7 +281,7 @@ impl VersoWindow {
                 let note = muted(note).flex_shrink(1.).text_size(ui(12.));
                 div().px_3().pb_1().child(note)
             }))
-            .child(list.h(ui(24. * rows.min(ROWS) as f32)))
+            .child(list.h(ui(24. * count.min(ROWS) as f32)))
             .child(
                 div()
                     .pr_3()
@@ -243,11 +293,29 @@ impl VersoWindow {
             .into_any_element()
     }
 
-    fn commit_line(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn commit_line(&self, row: &Row, cx: &mut Context<Self>) -> AnyElement {
         let Some(snapshot) = &self.snapshot else {
             return div().into_any_element();
         };
-        let Some(commit) = snapshot.commits.get(index) else {
+        let (index, commit, above, incoming) = match row {
+            Row::Title(title) => {
+                return div()
+                    .h(ui(24.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .child(muted(title.clone()).text_size(ui(12.)))
+                    .into_any_element();
+            }
+            Row::Incoming(index) => {
+                let apart = snapshot.apart.as_ref();
+                let commit = apart.and_then(|apart| apart.incoming.get(*index));
+                (*index, commit, *index > 0, true)
+            }
+            Row::Here(index, above) => (*index, snapshot.commits.get(*index), *above, false),
+            Row::End => (0, None, true, false),
+        };
+        let Some(commit) = commit else {
             let base = snapshot.fork.as_ref().map(|fork| fork.base.as_str());
             return div()
                 .h(ui(24.))
@@ -266,15 +334,16 @@ impl VersoWindow {
         let on = self.chosen_commit() == Some(&commit.oid);
         let last = index + 1 == snapshot.commits.len() && !snapshot.own;
         let target: Commit = commit.clone();
-        let colour = match snapshot.unpushed.contains(&commit.oid) {
-            true => theme::PARTIAL,
-            false => theme::ACCENT,
+        let (id, dot) = match (incoming, snapshot.unpushed.contains(&commit.oid)) {
+            (true, _) => ("incoming", incoming_dot(above)),
+            (_, true) => ("commit", commit_dot(theme::PARTIAL, above, last)),
+            _ => ("commit", commit_dot(theme::ACCENT, above, last)),
         };
-        list_row(("commit", index), on)
-            .debug_selector(move || format!("commit-line-{index}"))
-            .child(commit_dot(colour, index > 0, last))
+        list_row((id, index), on)
+            .debug_selector(move || format!("{id}-line-{index}"))
+            .child(dot)
             .child(ellipsis(commit.title.clone()))
-            .children((index == 0).then(|| tag("Newest")))
+            .children((index == 0 && snapshot.apart.is_none()).then(|| tag("Newest")))
             .child(muted(ago(commit.time)).text_size(ui(11.)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.show_commit(target.clone(), None, window, cx);
@@ -407,5 +476,35 @@ mod tests {
         assert_eq!(unpushed(cx), 1);
         git(root, &["push", "-q", "origin", "topic"]);
         assert_eq!(unpushed(cx), 0);
+
+        // The remote gets one that is not here.
+        git(root, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+        git(root, &["push", "-q", "origin", "topic"]);
+        git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        assert_eq!(unpushed(cx), 1);
+        let rows = view.read_with(cx, |view, _| Row::all(view.snapshot.as_ref().unwrap()));
+        let title = |text: &str| Row::Title(text.into());
+        let expected = [
+            title("Incoming 1"),
+            Row::Incoming(0),
+            title("To push 1"),
+            Row::Here(0, false),
+            title("On both sides"),
+            Row::Here(1, false),
+            Row::End,
+        ];
+        assert_eq!(rows, expected);
+        view.update_in(cx, |view, window, cx| {
+            view.run(Command::ShowCommits, window, cx);
+        });
+        settle(cx);
+        let place = cx.debug_bounds("incoming-line-0").unwrap().center();
+        cx.simulate_click(place, Modifiers::default());
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            let shown = view.commit.changes.as_ref().unwrap();
+            assert_eq!(shown.commit.title, "theirs");
+        });
     }
 }
