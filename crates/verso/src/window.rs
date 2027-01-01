@@ -22,6 +22,7 @@ use crate::model_settings::ModelSettings;
 use crate::new_commit::NewCommit;
 use crate::palette::{Kind, Palette, PaletteEvent, Sources};
 use crate::project::{Base, ChangedFile, GitState, Goals, Snapshot, short};
+use crate::queue_panel;
 use crate::recent;
 use crate::remote::{self, RemotePage};
 use crate::review::Progress;
@@ -55,7 +56,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use verso_agent::{Agent, Call};
+use verso_agent::{Agent, Call, Step};
 use verso_core::RepoPath;
 use verso_git::{NoGit, Repository};
 use verso_run::Choice;
@@ -92,6 +93,8 @@ pub enum Files {
     Search,
     /// Where programs stop.
     Breakpoints,
+    /// What agents and the reader build and test.
+    Queue,
 }
 
 impl Files {
@@ -136,8 +139,10 @@ pub(crate) enum WindowEvent {
     Go(PathBuf, EntityId),
     /// Go back, or else forward, to a worktree that the reader came from.
     Walk(PathBuf, bool),
-    /// Show the chat of a running agent, by its number.
-    GoToAgent(u64),
+    /// Show the chat of a running agent, by its number, at one of its steps.
+    GoToAgent(u64, String),
+    /// Stop the agent or the run that a command in the queue belongs to.
+    Stop(Step),
     /// Show the chat that other agents know by this address.
     GoToAddress(String),
     /// Do what the agent of a chat asks for.
@@ -698,7 +703,9 @@ impl VersoWindow {
                 let full = self.shown_tree();
                 full.map(|tree| tree.rows(&|folder| self.opened.contains(folder)))
             }
-            Files::List | Files::Purpose | Files::Search | Files::Breakpoints => None,
+            Files::List | Files::Purpose | Files::Search | Files::Breakpoints | Files::Queue => {
+                None
+            }
         };
         let mut rows = rows.unwrap_or_default();
         self.add_name_row(&mut rows);
@@ -852,6 +859,7 @@ impl VersoWindow {
             | Command::AddFunctionBreakpoint
             | Command::MuteBreakpoints
             | Command::ShowBreakpoints
+            | Command::ShowQueue
             | Command::NewTerminal
             | Command::ToggleOutput
             | Command::OpenSettings
@@ -937,6 +945,7 @@ impl VersoWindow {
                 | Command::OpenChat
                 | Command::ShowCommit
         );
+        let over_map = self.map_open;
         // Everything else is about what the map hides.
         if self.map_open && !stays {
             self.map_open = false;
@@ -1055,6 +1064,12 @@ impl VersoWindow {
             Command::AddFunctionBreakpoint => self.add_function_breakpoint(window, cx),
             Command::MuteBreakpoints => self.mute_breakpoints(window, cx),
             Command::ShowBreakpoints => self.show_breakpoints(cx),
+            // The chats alone have no icon that would put it away again.
+            Command::ShowQueue if self.sidebar && self.panel == Files::Queue && !over_map => {
+                self.sidebar = false;
+                cx.notify();
+            }
+            Command::ShowQueue => self.show_files(Files::Queue, cx),
             Command::ShowDebugLog => self.show_debug_log(window, cx),
             Command::StopRun => self.stop_run(cx),
             Command::Configure => self.configure(false, window, cx),
@@ -1578,6 +1593,20 @@ impl VersoWindow {
             hint(button, command)
                 .on_click(cx.listener(move |this, _, window, cx| this.run(action, window, cx)))
         };
+        // Who needs the reader matters more than what runs.
+        let dot = match queue_panel::someone_needs_reader(cx) {
+            true => Some(theme::PARTIAL),
+            false => crate::builds::status(cx).map(|_| theme::ACCENT),
+        };
+        let dot = dot.map(|colour| {
+            div()
+                .absolute()
+                .top(ui(9.))
+                .right(ui(9.))
+                .size(ui(8.))
+                .rounded_full()
+                .bg(rgb(colour))
+        });
         div()
             .w(ui(ICON_BAR))
             .flex_none()
@@ -1609,6 +1638,16 @@ impl VersoWindow {
                 self.panel == Files::Breakpoints,
                 cx,
             ))
+            .child(
+                icon(
+                    "icons/list-ordered.svg",
+                    Command::ShowQueue,
+                    self.panel == Files::Queue,
+                    cx,
+                )
+                .relative()
+                .children(dot),
+            )
             .child(icon(
                 "icons/git-graph.svg",
                 Command::ShowBranches,
@@ -1681,6 +1720,7 @@ impl VersoWindow {
             Files::All => "Files",
             Files::Search => "Search",
             Files::Breakpoints => "Breakpoints",
+            Files::Queue => "Queue",
             Files::List | Files::Tree | Files::Purpose => "Changes",
         };
         let button = |icon, command, cx: &mut Context<Self>| {
@@ -1697,8 +1737,10 @@ impl VersoWindow {
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             .child(
                 div().flex_1().children(
-                    (!matches!(self.panel, Files::Search | Files::Breakpoints)
-                        && self.no_git().is_none())
+                    (!matches!(
+                        self.panel,
+                        Files::Search | Files::Breakpoints | Files::Queue
+                    ) && self.no_git().is_none())
                     .then(|| match self.panel.shows_changes() {
                         true => muted(self.files().len().to_string()),
                         false => muted(self.tree_note()),
@@ -1726,8 +1768,11 @@ impl VersoWindow {
             (self.panel == Files::Purpose && no_git.is_none()).then(|| self.purpose_panel(cx));
         let breakpoints = self.panel == Files::Breakpoints;
         let list_of_breakpoints = breakpoints.then(|| self.breakpoint_list(cx));
+        let queue = self.panel == Files::Queue;
+        let queue_list = queue.then(|| self.queue_list(cx));
         let search = self.panel == Files::Search;
-        let files = !search && !breakpoints && self.panel != Files::Purpose && no_git.is_none();
+        let files =
+            !search && !breakpoints && !queue && self.panel != Files::Purpose && no_git.is_none();
         let results = search.then(|| self.search_results(cx)).flatten();
         let rows = if list {
             self.files().len()
@@ -1761,6 +1806,7 @@ impl VersoWindow {
             .children(results)
             .children(purposes)
             .children(list_of_breakpoints)
+            .children(queue_list)
             .children(files.then(|| {
                 let list = uniform_list(
                     // Each view keeps its own place.
@@ -2030,16 +2076,13 @@ impl VersoWindow {
                     }))
             }))
             .children(self.run_status(cx))
-            .children(crate::builds::status(cx).map(|(step, what)| {
+            .children(crate::builds::status(cx).map(|what| {
                 div()
                     .id("queue")
                     .cursor_pointer()
                     .child(what)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(match step.session {
-                            verso_agent::READER => WindowEvent::GoToOutput(step.root.clone()),
-                            session => WindowEvent::GoToAgent(session),
-                        });
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run(Command::ShowQueue, window, cx);
                     }))
             }))
             .children(self.elsewhere.clone().map(|(path, chat, what)| {
@@ -2171,6 +2214,11 @@ impl Render for VersoWindow {
                             ),
                         )
                     })
+                    // The only list that is about the chats too.
+                    .when(
+                        agent && !code && self.sidebar && self.panel == Files::Queue,
+                        |row| row.child(self.changes_panel(files_width, cx)),
+                    )
                     .when(agent, |row| {
                         row.child(
                             div()

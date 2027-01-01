@@ -50,7 +50,26 @@ pub(crate) fn stamp(index: usize, seconds: Option<u64>) -> Option<(Stateful<gpui
 pub(crate) fn running_for(began: Option<u64>) -> Option<String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     let seconds = now.as_secs().checked_sub(began?)?;
-    (seconds >= SOON).then(|| duration(seconds))
+    (seconds >= SOON).then(|| clock(seconds))
+}
+
+/// A time that goes on, such as 1:10.
+pub(crate) fn clock(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match hours {
+        0 => format!("{minutes}:{seconds:02}"),
+        _ => format!("{hours}:{minutes:02}:{seconds:02}"),
+    }
+}
+
+/// A rough duration.
+pub(crate) fn about(seconds: u64) -> String {
+    let minutes = (seconds + 30) / 60;
+    match seconds {
+        0..55 => format!("{} s", seconds.div_ceil(10).max(1) * 10),
+        55..3570 => format!("{minutes} min"),
+        _ => format!("{} h {} min", minutes / 60, minutes % 60),
+    }
 }
 
 pub(crate) fn duration(seconds: u64) -> String {
@@ -80,5 +99,8 @@ mod tests {
         assert_eq!(duration(59), "59 s");
         assert_eq!(duration(192), "3 min 12 s");
         assert_eq!(duration(3 * 3600 + 125), "3 h 2 min");
+        assert_eq!((clock(70), clock(3670)), ("1:10".into(), "1:01:10".into()));
+        let rough = [3, 50, 58, 110, 3599].map(about);
+        assert_eq!(rough, ["10 s", "50 s", "1 min", "2 min", "1 h 0 min"]);
     }
 }

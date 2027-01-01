@@ -2,7 +2,7 @@
 //! whole computer anyway, so two at once are not faster but need more memory.
 
 use crate::workload::{Load, workload_in};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -41,10 +41,23 @@ pub struct Entry {
     pub since: Instant,
 }
 
+/// What goes first among the commands that wait. Those of the same rank keep
+/// their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    /// The reader moved it to the front.
+    Front,
+    Reader,
+    /// From a worktree that the reader prefers.
+    Preferred,
+    Other,
+}
+
 /// Says whether a command that is not known is heavy, or `None` if it cannot
 /// tell. It may take a while.
 pub type Judge = Arc<dyn Fn(&Step) -> Option<bool> + Send + Sync>;
 type Go = Box<dyn FnOnce() + Send>;
+type Ended = Arc<dyn Fn(&Entry) + Send + Sync>;
 
 /// All handles share one queue.
 #[derive(Clone, Default)]
@@ -55,6 +68,13 @@ struct State {
     off: bool,
     /// In the order in which they run, after those that run already.
     jobs: VecDeque<Job>,
+    /// What the reader let run without its turn. Nobody waits for it.
+    beside: Vec<Job>,
+    /// Every step that came so far and is not over, heavy or not.
+    begun: HashSet<(u64, String)>,
+    /// The worktrees that go first.
+    preferred: HashSet<PathBuf>,
+    ended: Option<Ended>,
     judge: Option<Judge>,
     changed: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Locked while a job runs, for others on this computer to see.
@@ -72,16 +92,40 @@ struct State {
 
 struct Job {
     entry: Entry,
+    /// Set if the reader has moved it.
+    moved: Option<Rank>,
     /// Neither the rules nor the judge know what it needs.
     unsure: bool,
     asked: bool,
     /// Goes on after the agent was told that it ended.
     background: bool,
+    /// Was stopped, so how long it took says nothing.
+    cut: bool,
     /// Lets it run.
     go: Option<Go>,
 }
 
 impl State {
+    fn rank(&self, job: &Job) -> Rank {
+        let step = &job.entry.step;
+        job.moved.unwrap_or(match step.session {
+            READER => Rank::Reader,
+            _ if self.preferred.contains(&step.root) => Rank::Preferred,
+            _ => Rank::Other,
+        })
+    }
+
+    /// Puts a command among those of its rank, as the first or the last one.
+    fn insert(&mut self, job: Job, first: bool) {
+        let rank = self.rank(&job);
+        let ahead = |other: &&Job| {
+            let other_rank = self.rank(other);
+            other.entry.runs || other_rank < rank || !first && other_rank == rank
+        };
+        let place = self.jobs.iter().take_while(ahead).count();
+        self.jobs.insert(place, job);
+    }
+
     /// The file that is locked by those who wait for another Verso.
     fn waiting_file(&self) -> Option<File> {
         open(&self.file.as_ref()?.with_extension("waiting"))
@@ -171,9 +215,13 @@ impl Queue {
 
     /// Calls `go` when the command may run, which can be at once. One that has
     /// waited before goes `first`.
-    pub(crate) fn enter(&self, step: Step, first: bool, go: impl FnOnce() + Send + 'static) {
+    pub fn enter(&self, step: Step, first: bool, go: impl FnOnce() + Send + 'static) {
         let found = workload_in(&step.command, Some(&step.root));
-        if found.load == Load::Light || self.state().off {
+        let mut state = self.state();
+        state.begun.insert((step.session, step.id.clone()));
+        let off = state.off;
+        drop(state);
+        if found.load == Load::Light || off {
             go();
             return;
         }
@@ -184,12 +232,20 @@ impl Queue {
                 runs: false,
                 since: Instant::now(),
             },
+            moved: None,
             unsure: found.load == Load::Unknown,
             asked: false,
             background: false,
+            cut: false,
             go: Some(Box::new(go)),
         };
         self.insert(job, first);
+    }
+
+    /// Calls `ended` on any thread with each command that had its turn and is
+    /// over, unless it was stopped.
+    pub fn on_end(&self, ended: impl Fn(&Entry) + Send + Sync + 'static) {
+        self.state().ended = Some(Arc::new(ended));
     }
 
     /// Calls `go` when something heavy that the reader started may run. It goes
@@ -207,23 +263,64 @@ impl Queue {
                 runs: false,
                 since: Instant::now(),
             },
+            moved: None,
             unsure: false,
             asked: false,
             background: false,
+            cut: false,
             go: Some(Box::new(go)),
         };
-        self.insert(job, true);
+        // The reader's own stay in order.
+        self.insert(job, false);
     }
 
     fn insert(&self, job: Job, first: bool) {
         self.change(|state| {
-            // The reader's own stay in order.
-            let ahead = |job: &&Job| job.entry.runs || job.entry.step.session == READER;
-            let place = match first {
-                true => state.jobs.iter().take_while(ahead).count(),
-                false => state.jobs.len(),
+            state.insert(job, first);
+            Vec::new()
+        });
+    }
+
+    /// Has the commands of these worktrees go before those of others.
+    pub fn prefer(&self, worktrees: HashSet<PathBuf>) {
+        self.change(|state| {
+            state.preferred = worktrees;
+            let jobs = std::mem::take(&mut state.jobs);
+            let (running, mut waiting): (Vec<_>, Vec<_>) =
+                jobs.into_iter().partition(|job| job.entry.runs);
+            waiting.sort_by_key(|job| state.rank(job));
+            state.jobs = running.into();
+            state.jobs.extend(waiting);
+            Vec::new()
+        });
+    }
+
+    /// Moves a command that waits to the place of another one that does. Those
+    /// between them move up or down.
+    pub fn move_to(&self, moved: (u64, &str), place: (u64, &str)) {
+        self.change(|state| {
+            let find = |(session, id): (u64, &str)| {
+                let mut jobs = state.jobs.iter();
+                jobs.position(|job| job.is(session, id) && !job.entry.runs)
             };
-            state.jobs.insert(place, job);
+            let Some((from, to)) = find(moved).zip(find(place)).filter(|(a, b)| a != b) else {
+                return Vec::new();
+            };
+            if let Some(mut job) = state.jobs.remove(from) {
+                let mut rank = state.rank(&job);
+                let before = to.checked_sub(1).map(|at| &state.jobs[at]);
+                let before = before.filter(|job| !job.entry.runs);
+                // It stays there when others come, as far as that is possible.
+                rank = match before {
+                    None => Rank::Front,
+                    Some(before) => rank.max(state.rank(before)),
+                };
+                if let Some(after) = state.jobs.get(to) {
+                    rank = rank.min(state.rank(after));
+                }
+                job.moved = Some(rank);
+                state.jobs.insert(to, job);
+            }
             Vec::new()
         });
     }
@@ -231,7 +328,8 @@ impl Queue {
     /// Notes that a command goes on in the background.
     pub(crate) fn goes_on(&self, session: u64, id: &str) {
         self.change(|state| {
-            if let Some(job) = state.jobs.iter_mut().find(|job| job.is(session, id)) {
+            let mut jobs = state.jobs.iter_mut().chain(&mut state.beside);
+            if let Some(job) = jobs.find(|job| job.is(session, id)) {
                 job.background = true;
             }
             Vec::new()
@@ -241,18 +339,45 @@ impl Queue {
     /// Takes out a command that ended or will not run. One in the background
     /// has only ended if that was `reported`.
     pub fn leave(&self, session: u64, id: &str, reported: bool) {
-        self.remove(|job| job.is(session, id) && (reported || !job.background));
+        let gone = |job: &Job| job.is(session, id) && (reported || !job.background);
+        let (ended, tell) = {
+            let mut state = self.state();
+            state.begun.remove(&(session, id.to_owned()));
+            let mut jobs = state.jobs.iter().chain(&state.beside);
+            let ended = jobs.find(|job| gone(job) && job.entry.runs && !job.cut);
+            (ended.map(|job| job.entry.clone()), state.ended.clone())
+        };
+        self.remove(gone);
+        if let Some((ended, tell)) = ended.zip(tell) {
+            tell(&ended);
+        }
+    }
+
+    /// Notes that commands are being stopped: one, or all of an agent.
+    pub fn cut(&self, session: u64, id: Option<&str>) {
+        let mut state = self.state();
+        let State { jobs, beside, .. } = &mut *state;
+        for job in jobs.iter_mut().chain(beside) {
+            let step = &job.entry.step;
+            job.cut |= step.session == session && id.is_none_or(|id| step.id == id);
+        }
     }
 
     /// Takes out everything of an agent, or only what is not in the background.
     pub(crate) fn leave_all(&self, session: u64, background: bool) {
+        self.state().begun.retain(|(other, _)| *other != session);
         self.remove(|job| job.entry.step.session == session && (background || !job.background));
     }
 
     fn remove(&self, gone: impl Fn(&Job) -> bool) {
-        if self.state().jobs.iter().any(&gone) {
+        let known = {
+            let state = self.state();
+            state.jobs.iter().chain(&state.beside).any(&gone)
+        };
+        if known {
             self.change(|state| {
                 state.jobs.retain(|job| !gone(job));
+                state.beside.retain(|job| !gone(job));
                 Vec::new()
             });
         }
@@ -273,15 +398,33 @@ impl Queue {
             let waits = |job: &Job| chosen(&job.entry.step) && !job.entry.runs;
             let (now, later) = std::mem::take(&mut state.jobs).into_iter().partition(waits);
             state.jobs = later;
-            let now: VecDeque<Job> = now;
-            now.into_iter().filter_map(|job| job.go).collect()
+            let mut now: VecDeque<Job> = now;
+            for job in &mut now {
+                job.entry.runs = true;
+                job.entry.since = Instant::now();
+            }
+            let go = now.iter_mut().filter_map(|job| job.go.take()).collect();
+            state.beside.extend(now);
+            go
         });
+    }
+
+    /// Whether an agent has got as far as this command. It may name several at
+    /// once and run one after the other.
+    pub fn has_begun(&self, session: u64, id: &str) -> bool {
+        self.state().begun.contains(&(session, id.to_owned()))
     }
 
     /// What runs and what waits, in this order.
     pub fn entries(&self) -> Vec<Entry> {
         let state = self.state();
         state.jobs.iter().map(|job| job.entry.clone()).collect()
+    }
+
+    /// What runs beside them because the reader wanted that.
+    pub fn beside(&self) -> Vec<Entry> {
+        let state = self.state();
+        state.beside.iter().map(|job| job.entry.clone()).collect()
     }
 
     /// Changes something, and lets the next one run if it can.
@@ -482,6 +625,66 @@ mod tests {
         assert_eq!(ran(&started), ["e", "f"]);
         add(2, "g", "make");
         assert_eq!(ran(&started), ["g"]);
+    }
+
+    #[test]
+    fn the_reader_decides_about_the_order() {
+        let queue = Queue::default();
+        let (sender, started) = channel();
+        let add = |session, id, root: &str| {
+            let mut step = step(session, id, "make");
+            step.root = root.into();
+            enter(&queue, step, false, &sender);
+        };
+        let order = || {
+            let entries = queue.entries().into_iter().map(|entry| entry.step.id);
+            entries.collect::<Vec<_>>().join(" ")
+        };
+        add(1, "a", "/a");
+        add(1, "b", "/a");
+        add(2, "c", "/b");
+        add(3, "d", "/c");
+        queue.prefer([PathBuf::from("/c")].into());
+        assert_eq!(order(), "a d b c");
+        add(4, "e", "/c");
+        assert_eq!(order(), "a d e b c");
+
+        // Down, up, and to the front, where it stays before what comes later.
+        queue.move_to((3, "d"), (1, "b"));
+        assert_eq!(order(), "a e b d c");
+        queue.move_to((2, "c"), (1, "b"));
+        assert_eq!(order(), "a e c b d");
+        queue.move_to((1, "b"), (4, "e"));
+        let ran_mine = sender.clone();
+        queue.enter_first(step(READER, "mine", "make"), move || {
+            drop(ran_mine.send("mine".into()));
+        });
+        assert_eq!(order(), "a b mine e c d");
+        // What runs stays where it is, and nothing takes its place.
+        queue.move_to((1, "b"), (1, "a"));
+        queue.move_to((1, "a"), (1, "b"));
+        assert_eq!(order(), "a b mine e c d");
+        queue.prefer(HashSet::new());
+        assert_eq!(order(), "a b mine e c d");
+
+        // It can still be seen without its turn, and holds up nobody.
+        let (told, ended) = channel();
+        queue.on_end(move |entry| drop(told.send(entry.step.id.clone())));
+        queue.run_one_now(3, "d");
+        assert_eq!(ran(&started), ["a", "d"]);
+        assert_eq!(queue.beside()[0].step.id, "d");
+        queue.leave(1, "a", false);
+        assert_eq!(ran(&started), ["b"]);
+        queue.leave(3, "d", false);
+        assert!(queue.beside().is_empty());
+        // One that never ran has not ended.
+        queue.leave(2, "c", false);
+        assert_eq!(ran(&ended), ["a", "d"]);
+        // Nor has one that was stopped.
+        queue.cut(1, None);
+        queue.leave(1, "b", false);
+        assert!(ran(&ended).is_empty() && queue.entries()[0].step.id == "mine");
+        assert!(queue.has_begun(4, "e") && !queue.has_begun(1, "b"));
     }
 
     #[test]

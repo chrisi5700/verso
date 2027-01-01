@@ -11,6 +11,7 @@ use crate::command::Command;
 use crate::map_layout::{Layout, MOST_LETTERS, Side, Spot, Spur, spread};
 use crate::no_git;
 use crate::project::{Whole, short as short_name};
+use crate::queue_panel;
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, ellipsis, icon, muted, notice, segment, segments};
 use gpui::{
@@ -50,6 +51,7 @@ const ZOOM: std::ops::RangeInclusive<f32> = 0.3..=3.;
 /// How much of the map stays in view, however far it is moved.
 const STAYS: f32 = 90.;
 
+const TILE: &str = "tile";
 const SIDE_WIDTH: f32 = 420.;
 const TOP_HEIGHT: f32 = 40.;
 const TILES_HEIGHT: f32 = 214.;
@@ -1574,7 +1576,9 @@ impl MapView {
                 })
             }
         };
+        let star = (!tree.missing).then(|| queue_panel::star(&tree.path, TILE, cx));
         let tile = div()
+            .group(TILE)
             .id(SharedString::from(format!("tree-{}", tree.path.display())))
             .w(ui(232.))
             .flex_none()
@@ -1624,7 +1628,8 @@ impl MapView {
                             .text_size(ui(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("here")
-                    })),
+                    }))
+                    .children(star),
             )
             .child(
                 div()

@@ -47,7 +47,8 @@ repositories with a million lines.
 - **Commands in plain words.** Press Explain on a step to learn what that long
   shell script does.
 - **One build at a time.** Heavy commands of all agents wait in a queue, so three
-  builds never fight over your memory. What you run yourself goes first.
+  builds never fight over your memory. See what runs, drag what matters to the
+  front, or give a worktree a star. What you run yourself goes first.
 - **Know when you are needed.** You get a notification if an agent out of view
   stops, fails or asks something.
 - Queue messages, paste screenshots, and read formulas and Markdown properly

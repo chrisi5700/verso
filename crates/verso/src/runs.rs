@@ -298,6 +298,7 @@ impl Run {
         if let Some(debug) = &self.debug {
             debug.plan.stop();
         }
+        self.queue.cut(READER, Some(&self.id.to_string()));
         self.terminal.stop();
         // If it still waits, it never runs.
         if lock(&self.log).state == State::Waiting {
@@ -571,6 +572,15 @@ impl VersoWindow {
 
     pub(crate) fn stop_run(&mut self, cx: &mut Context<Self>) {
         if let Some(run) = self.current_run() {
+            run.stop();
+        }
+        cx.notify();
+    }
+
+    /// Stops what the queue knows by this name.
+    pub(crate) fn stop_queued(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut runs = self.runs.all.iter();
+        if let Some(run) = runs.find(|run| run.id.to_string() == id) {
             run.stop();
         }
         cx.notify();
@@ -1280,7 +1290,7 @@ impl VersoWindow {
         let other = entries.first().filter(|entry| waits && entry.runs);
         let wait = waits.then(|| {
             let why = other.map_or("Waiting for another Verso".into(), |other| {
-                format!("Goes next, after {}", builds::named(other))
+                format!("Goes next, after {}", builds::called(other, cx))
             });
             let now = div()
                 .id("run-now")

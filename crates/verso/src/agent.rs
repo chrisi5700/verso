@@ -1,12 +1,13 @@
 //! The conversation with the agent, beside the code.
 
-use crate::builds;
+use crate::builds::{self, Spot};
 use crate::chat_files::Held;
 use crate::choices::Choices;
 use crate::command::Command;
 use crate::explain::Explaining;
 use crate::images::{self, mark_names};
 use crate::markdown;
+use crate::queue_panel::running_bar;
 use crate::rendered::follow_link;
 use crate::reviewed::Fingerprint;
 use crate::settings;
@@ -43,6 +44,8 @@ const SAVE_DELAY: Duration = Duration::from_secs(1);
 const LONGEST_UNSAVED: Duration = Duration::from_secs(10);
 /// Items above and below the visible ones that are kept laid out.
 const OVERDRAW: f32 = 600.;
+/// How many steps an agent names at once at most, more or less.
+const MOST_AT_ONCE: usize = 50;
 /// Lines of an answer longer than this are hard to follow, however wide the
 /// window is. Everything else takes the room there is.
 const LONGEST_LINE: f32 = 1100.;
@@ -421,6 +424,46 @@ impl AgentPane {
         }
     }
 
+    pub(crate) fn waits(&self) -> bool {
+        self.waits
+    }
+
+    /// Where one of its steps is in the queue.
+    fn spot(&self, step: &str, cx: &App) -> Option<Spot> {
+        let session = match &self.helper {
+            Some(beside) => beside.parent.read(cx).session(),
+            None => self.session(),
+        };
+        builds::spot(session?, step, cx)
+    }
+
+    /// Whether a command waits for one that its agent named before it.
+    fn comes_later(&self, index: usize, tool: &Tool, cx: &App) -> bool {
+        let is_command = |tool: &Tool| {
+            tool.state == ToolState::Running && matches!(&*tool.name, "Bash" | "PowerShell")
+        };
+        let Some(session) = self.session().filter(|_| is_command(tool)) else {
+            return false;
+        };
+        let queue = builds::queue(cx);
+        let before = self.talk.items()[..index].iter().rev().take(MOST_AT_ONCE);
+        let mut before = before.filter_map(|item| match item {
+            Item::Tool(tool) => Some(tool),
+            _ => None,
+        });
+        !queue.has_begun(session, &tool.id)
+            && before.any(|tool| is_command(tool) && queue.has_begun(session, &tool.id))
+    }
+
+    /// Scrolls to a step.
+    pub(crate) fn show_step(&mut self, step: &str, cx: &mut Context<Self>) {
+        let is_it = |item: &Item| matches!(item, Item::Tool(tool) if tool.id == step);
+        if let Some(index) = self.talk.items().iter().rposition(is_it) {
+            self.list.scroll_to_reveal_item(index);
+            cx.notify();
+        }
+    }
+
     /// What its commands wait for, and a way not to.
     fn turn_in_queue(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let session = self.session()?;
@@ -429,12 +472,14 @@ impl AgentPane {
             .iter()
             .find(|e| e.step.session == session && !e.runs)?;
         let before = match entries.first().filter(|entry| entry.runs) {
-            Some(first) => builds::named(first),
+            Some(first) => builds::called(first, cx),
             None => "another Verso".into(),
         };
+        let spot = builds::spot(session, &own.step.id, cx)?;
         let text = format!(
-            "Waiting {} for {before}",
-            times::duration(own.since.elapsed().as_secs())
+            "Waiting {}, {} behind {before}",
+            times::clock(own.since.elapsed().as_secs()),
+            spot.in_line(),
         );
         let now = framed(segment("Run now", false)).on_click(cx.listener(move |_, _, _, cx| {
             builds::queue(cx).clone().run_now(session);
@@ -1042,17 +1087,18 @@ impl AgentPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.unfolded.contains(&index);
-        let waits = |entry: &Entry| {
-            let step = &entry.step;
-            !entry.runs && Some(step.session) == self.session() && step.id == tool.id
-        };
-        let waits = self.waits && builds::queue(cx).entries().iter().any(waits);
+        let spot = self.spot(&tool.id, cx);
+        let later = self.comes_later(index, tool, cx);
+        let waits = later || spot.is_some_and(|spot| !spot.runs());
         let helper = match &self.helper {
             Some(beside) => beside.parent.read(cx).talk.helper(&tool.id),
             None => self.talk.helper(&tool.id),
         };
         // One in the background goes on after its step.
-        let tool_state = helper.map_or(tool.state, |helper| helper.state);
+        let tool_state = match spot {
+            Some(_) => ToolState::Running,
+            None => helper.map_or(tool.state, |helper| helper.state),
+        };
         let runs = tool_state == ToolState::Running && !waits;
         let failed = tool_state == ToolState::Failed;
         let summary = match helper {
@@ -1074,21 +1120,33 @@ impl AgentPane {
         let has_helper = helper.is_some();
         let id = tool.id.clone();
         let sent = self.talk.time(index);
-        // Otherwise nothing draws it again every second.
-        let ticks = tool_state == ToolState::Running && self.is_working();
-        let lasts = ticks.then(|| times::running_for(sent)).flatten();
+        // The time it waited is not counted.
+        let lasts = match spot {
+            Some(spot) => Some(times::clock(spot.since.elapsed().as_secs())),
+            None if runs => times::running_for(sent),
+            None => None,
+        };
         let state = match tool_state {
-            ToolState::Running if waits => Some(("waiting", theme::MUTED)),
-            ToolState::Running => Some(("running", theme::MUTED)),
+            ToolState::Running if later => Some(("not started", theme::MUTED)),
+            ToolState::Running if waits => Some(("waiting", theme::TEXT)),
+            ToolState::Running => Some(("running", theme::TEXT)),
             ToolState::Done => None,
             ToolState::Failed => Some(("failed", theme::REMOVED)),
             ToolState::Stopped => Some(("stopped", theme::MUTED)),
         };
+        let place = spot.filter(|_| waits).map(Spot::in_line);
         let sign = match tool_state {
-            _ if runs => theme::ACCENT,
-            _ if failed => theme::REMOVED,
-            _ => theme::LINE_NUMBER,
+            _ if runs => builds::turning(STEP_ICON, theme::ACCENT, cx),
+            _ if waits => icon("clock", STEP_ICON, theme::MUTED),
+            _ if failed => icon(step_icon(&tool.name), STEP_ICON, theme::REMOVED),
+            _ => icon(step_icon(&tool.name), STEP_ICON, theme::LINE_NUMBER),
         };
+        let bar = (runs || spot.is_some()).then(|| {
+            running_bar(match runs {
+                true => theme::ACCENT,
+                false => theme::LINE_NUMBER,
+            })
+        });
         let to_file = tool.path.clone().map(|path| {
             div()
                 .id("open")
@@ -1126,7 +1184,9 @@ impl AgentPane {
             .cursor_pointer()
             .text_size(ui(12.5))
             .hover(|style| style.bg(rgb(theme::HOVERED)))
-            .child(icon(step_icon(&tool.name), STEP_ICON, sign))
+            .relative()
+            .children(bar)
+            .child(sign)
             .children(picture)
             // The picture says that it was looked at.
             .children((!has_picture).then(|| {
@@ -1147,9 +1207,10 @@ impl AgentPane {
                     .text_color(rgb(theme::LINE_NUMBER)),
             )
             .children(state.map(|(label, colour)| {
-                let label = match &lasts {
-                    Some(lasts) => format!("{label} {lasts}"),
-                    None => label.to_owned(),
+                let label = match (&lasts, &place) {
+                    (Some(lasts), Some(place)) => format!("{place}, {label} {lasts}"),
+                    (Some(lasts), None) => format!("{label} {lasts}"),
+                    (None, _) => label.to_owned(),
                 };
                 muted(label).text_color(rgb(colour))
             }))

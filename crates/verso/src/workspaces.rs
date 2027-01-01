@@ -9,7 +9,9 @@ pub(crate) use calls::agent_called;
 use crate::agent::News;
 use crate::builds;
 use crate::command::Command;
+use crate::jobs;
 use crate::map::{MapEvent, MapView};
+use crate::queue_panel::{self, Need, Who};
 use crate::recent;
 use crate::remote;
 use crate::settings;
@@ -22,6 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use verso_agent::{READER, Step};
 use verso_core::RepoPath;
 use verso_git::Repository;
 
@@ -228,7 +231,10 @@ impl Workspaces {
                 this.compare(window, cx)
             }),
             cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
-                WindowEvent::GoToAgent(session) => this.go_to_agent(*session, window, cx),
+                WindowEvent::GoToAgent(session, step) => {
+                    this.go_to_agent(*session, step, window, cx);
+                }
+                WindowEvent::Stop(step) => this.stop(step, cx),
                 WindowEvent::GoToAddress(address) => this.go_to_address(address, window, cx),
                 WindowEvent::Call(chat, call) => this.call(*chat, (**call).clone(), window, cx),
                 WindowEvent::Report(chat, to, text) => this.report(*chat, to, text, cx),
@@ -260,18 +266,46 @@ impl Workspaces {
                 pane.update(cx, |pane, cx| pane.note_queue(&entries, cx));
             }
         }
+        jobs::look(cx);
         // The status bar shows what runs.
         self.current().update(cx, |_, cx| cx.notify());
     }
 
-    fn go_to_agent(&mut self, session: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Stops the agent or the run that a command belongs to.
+    fn stop(&self, step: &Step, cx: &mut Context<Self>) {
+        for open in &self.open {
+            if step.session == READER {
+                if open.root == step.root {
+                    open.view
+                        .update(cx, |view, cx| view.stop_queued(&step.id, cx));
+                }
+                continue;
+            }
+            let chats = &open.view.read(cx).chats;
+            let mut panes = (0..chats.len()).map(|index| chats.pane(index).clone());
+            let pane = panes.find(|pane| pane.read(cx).session() == Some(step.session));
+            if let Some(pane) = pane.filter(|pane| pane.read(cx).is_working()) {
+                pane.update(cx, |pane, cx| pane.stop(cx));
+            }
+        }
+    }
+
+    /// Shows the chat of an agent at one of its steps.
+    fn go_to_agent(
+        &mut self,
+        session: u64,
+        step: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let found = self.open.iter().find_map(|open| {
             let chats = &open.view.read(cx).chats;
             let index = chats.panes(cx).position(|p| p.session() == Some(session))?;
-            Some((open.root.clone(), chats.pane(index).entity_id()))
+            Some((open.root.clone(), chats.pane(index).clone()))
         });
         if let Some((root, chat)) = found {
-            self.go(&root, What::Chat(chat), window, cx);
+            self.go(&root, What::Chat(chat.entity_id()), window, cx);
+            chat.update(cx, |chat, cx| chat.show_step(step, cx));
         }
     }
 
@@ -314,8 +348,44 @@ impl Workspaces {
             let state = SharedString::from(format!("{}: {state}", open.name()));
             Some((open.root.clone(), chats.pane(chat).entity_id(), state))
         });
+        let changed = self.note_desk(cx);
         let current = self.current().clone();
-        current.update(cx, |view, cx| view.set_elsewhere(wants, cx));
+        current.update(cx, |view, cx| {
+            view.set_elsewhere(wants, cx);
+            if changed {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Tells the list of the queue who the agents are and which need the reader.
+    fn note_desk(&self, cx: &mut Context<Self>) -> bool {
+        let (mut agents, mut needs) = (HashMap::new(), Vec::new());
+        for open in &self.open {
+            let chats = &open.view.read(cx).chats;
+            for index in 0..chats.len() {
+                let pane = chats.pane(index);
+                let (id, pane) = (pane.entity_id(), pane.read(cx));
+                let title = pane.talk.title().unwrap_or("New chat").to_owned();
+                let need = match pane.news() {
+                    _ if pane.talk.ask().is_some() => Some(Need::Answer),
+                    Some(News::Asks) => Some(Need::Answer),
+                    Some(News::Failed) => Some(Need::Failed),
+                    Some(News::Stopped) => Some(Need::Stopped),
+                    None => None,
+                };
+                if let Some(need) = need {
+                    needs.push(((open.root.clone(), id, title.clone().into()), need));
+                }
+                if let Some(session) = pane.session() {
+                    let works = pane.is_working();
+                    agents.insert(session, Who { title, works });
+                }
+            }
+        }
+        // Those that cannot go on come first.
+        needs.sort_by_key(|(_, need)| *need as u8);
+        queue_panel::note(agents, needs, cx)
     }
 
     /// Tells the reader which agents stopped or ask, unless they can see it.
@@ -510,6 +580,7 @@ impl Workspaces {
 
     /// Closes a worktree that is gone.
     fn forget(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        queue_panel::set_star(path, false, cx);
         let index = self.open.iter().position(|open| open.root == path);
         // The one on screen cannot be removed.
         if let Some(index) = index.filter(|&index| index != self.current) {

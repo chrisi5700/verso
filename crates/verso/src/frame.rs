@@ -196,7 +196,12 @@ impl VersoWindow {
         let room = f32::from(size.width).max(1.);
         match edge {
             Edge::Files => {
-                self.sizes.files = f32::from(mouse.x) / scale() - ICON_BAR;
+                // The chats alone have no strip of icons beside them.
+                let icons = match self.layout {
+                    Layout::Agent => 0.,
+                    _ => ICON_BAR,
+                };
+                self.sizes.files = f32::from(mouse.x) / scale() - icons;
                 self.sizes.files = f32::from(self.widths(size.width).0) / scale();
             }
             Edge::Agent => {

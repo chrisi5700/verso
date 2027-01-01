@@ -181,6 +181,12 @@ A phone follows the chats over the user's Tailscale network
       the others.
 - [ ] Release the turn of a server that runs in the background once it is built.
 - [x] What the reader runs goes before everything that agents wait for.
+- [x] Steps in a chat and its tab show what runs, waits or has not started.
+- [x] A list of the queue: drag, run now, stop, and who needs the reader.
+- [x] A star puts a worktree first.
+- [x] How long commands usually take, and short names for them by a model (a
+      setting, off at first).
+- [ ] One order for several windows of Verso.
 - [ ] Builds started from a terminal do not take part.
 
 ## Running programs and tests

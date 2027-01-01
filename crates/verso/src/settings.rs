@@ -109,6 +109,8 @@ pub struct Settings {
     pub send_code: SendCode,
     /// Whether heavy commands of agents wait for each other.
     pub queue: bool,
+    /// Whether models name those commands, which costs a little.
+    pub name_commands: bool,
 }
 
 impl Default for Settings {
@@ -135,6 +137,7 @@ impl Default for Settings {
             decide_model: OpenRouter::DECIDES.into(),
             send_code: SendCode::From(Vec::new()),
             queue: true,
+            name_commands: false,
         }
     }
 }
@@ -156,6 +159,7 @@ pub const CHANGES: [(&str, Files); 3] = [
 ];
 pub const IGNORED: [(&str, bool); 2] = [("show", true), ("hide", false)];
 pub const QUEUE: [(&str, bool); 2] = [("on", true), ("off", false)];
+pub const NAME_COMMANDS: [(&str, bool); 2] = [("on", true), ("off", false)];
 pub const AGENT_TURNS: [(&str, u32); 4] = [("5", 5), ("10", 10), ("20", 20), ("50", 50)];
 pub const NOTIFY: [(&str, bool); 2] = [("on", true), ("off", false)];
 
@@ -284,6 +288,10 @@ impl Settings {
                             }
                             "queue" => {
                                 settings.queue = reader.choice(&name, item, &QUEUE, last.queue);
+                            }
+                            "name-commands" => {
+                                settings.name_commands =
+                                    reader.choice(&name, item, &NAME_COMMANDS, last.name_commands);
                             }
                             "send-code" => {
                                 // Anything unclear must not send more than before.

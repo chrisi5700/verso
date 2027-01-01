@@ -271,6 +271,7 @@ impl Session {
 
     /// Asks it to end the current turn.
     pub fn interrupt(&self) {
+        self.gate.queue.cut(self.gate.session, None);
         self.write(Outgoing::Interrupt);
     }
 

@@ -1,15 +1,20 @@
 //! The queue for heavy commands of all agents, and what a model says about
 //! those that are not known.
 
+use crate::jobs;
 use crate::model_settings;
 use crate::settings::{self, SendCode};
+use crate::theme;
 use crate::usage;
+use crate::window::icon;
 use futures::StreamExt;
 use futures::channel::mpsc;
-use gpui::{App, Context, Global, SharedString, Task, Window};
+use gpui::{App, Context, Global, SharedString, Svg, Task, Transformation, Window, percentage};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use verso_agent::{Entry, Queue, Step};
 use verso_model::Questions;
 
@@ -17,12 +22,17 @@ use verso_model::Questions;
 const SURE: f64 = 0.7;
 /// Longer commands are sent without their middle.
 const MOST_LETTERS: usize = 6000;
+/// How often the sign of something that runs moves. Each time draws the window.
+const STEP: Duration = Duration::from_millis(250);
 
 struct Builds {
     queue: Queue,
     /// Says when something changed, to one listener.
     changes: Option<mpsc::UnboundedReceiver<()>>,
     asks: Arc<Mutex<Asks>>,
+    began: Instant,
+    /// Whether the windows are drawn again soon.
+    draws: Cell<bool>,
 }
 
 impl Global for Builds {}
@@ -52,10 +62,14 @@ pub fn init(cx: &mut App) {
         // Fails once nobody listens any more.
         move || drop(sender.unbounded_send(())),
     );
+    let jobs = jobs::init(cx);
+    queue.on_end(move |entry| jobs.note_end(entry));
     cx.set_global(Builds {
         queue,
         changes: Some(changes),
         asks,
+        began: Instant::now(),
+        draws: Cell::new(false),
     });
     use_settings(cx);
 }
@@ -100,6 +114,21 @@ pub fn follow<T: 'static>(
 
 /// A command and where it runs, such as "cargo test in verso".
 pub fn named(entry: &Entry) -> String {
+    let folder = entry.step.root.file_name().unwrap_or_default();
+    format!("{} in {}", short_part(entry), folder.to_string_lossy())
+}
+
+/// The same with the name that the command was given, if it has one.
+pub fn called(entry: &Entry, cx: &App) -> String {
+    let Some(name) = jobs::name(&entry.step, cx) else {
+        return named(entry);
+    };
+    let folder = entry.step.root.file_name().unwrap_or_default();
+    format!("\u{201c}{name}\u{201d} in {}", folder.to_string_lossy())
+}
+
+/// What makes a command heavy, in short.
+pub fn short_part(entry: &Entry) -> String {
     let words: Vec<_> = entry.part.split_whitespace().collect();
     // Variables and what only starts the program say little.
     let skip = words.iter().take_while(|word| word.contains('=')).count();
@@ -108,21 +137,89 @@ pub fn named(entry: &Entry) -> String {
     if short.len() < part.len() {
         short.push('\u{2026}');
     }
-    let folder = entry.step.root.file_name().unwrap_or_default();
-    format!("{short} in {}", folder.to_string_lossy())
+    short
 }
 
-/// What the status bar says, and which command it is about.
-pub fn status(cx: &App) -> Option<(Step, SharedString)> {
+/// Where a command is in the queue.
+#[derive(Clone, Copy, Debug)]
+pub struct Spot {
+    /// How many wait until it runs, with itself. 0 if it does.
+    pub place: usize,
+    /// When it began to run or to wait.
+    pub since: Instant,
+}
+
+impl Spot {
+    pub fn runs(self) -> bool {
+        self.place == 0
+    }
+
+    pub fn in_line(self) -> String {
+        let place = self.place;
+        let ending = match (place % 10, place % 100) {
+            _ if place == 1 => return "next in line".into(),
+            (1, tens) if tens != 11 => "st",
+            (2, tens) if tens != 12 => "nd",
+            (3, tens) if tens != 13 => "rd",
+            _ => "th",
+        };
+        format!("{place}{ending} in line")
+    }
+}
+
+pub fn spot(session: u64, id: &str, cx: &App) -> Option<Spot> {
+    let queue = queue(cx);
+    let found = |entry: &Entry| entry.step.session == session && entry.step.id == id;
+    let entries = queue.entries();
+    let entry = match entries.iter().position(found) {
+        Some(index) => {
+            let since = entries[index].since;
+            let up_to = entries[..=index].iter();
+            let place = up_to.filter(|entry| !entry.runs).count();
+            return Some(Spot { place, since });
+        }
+        None => queue.beside().into_iter().find(found)?,
+    };
+    Some(Spot {
+        place: 0,
+        since: entry.since,
+    })
+}
+
+/// The sign of something that runs. It moves for as long as it is drawn.
+pub fn turning(size: f32, colour: theme::Color, cx: &App) -> Svg {
+    keep_drawing(cx);
+    let steps = cx.global::<Builds>().began.elapsed().as_millis() / STEP.as_millis();
+    let turn = (steps % 8) as f32 / 8.;
+    icon("loader", size, colour).with_transformation(Transformation::rotate(percentage(turn)))
+}
+
+/// Draws the windows again soon, because what they show goes on.
+pub fn keep_drawing(cx: &App) {
+    if cx.global::<Builds>().draws.replace(true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(STEP).await;
+        cx.update(|cx| {
+            cx.global::<Builds>().draws.set(false);
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+/// What the status bar says.
+pub fn status(cx: &App) -> Option<SharedString> {
     let entries = queue(cx).entries();
     let first = entries.first()?;
     let waiting = entries.iter().filter(|entry| !entry.runs).count();
     let text = match (first.runs, waiting) {
-        (true, 0) => format!("Running {}", named(first)),
-        (true, waiting) => format!("Running {}, {waiting} waiting", named(first)),
+        (true, 0) => format!("Running {}", called(first, cx)),
+        (true, waiting) => format!("Running {}, {waiting} waiting", called(first, cx)),
         (false, _) => format!("{waiting} waiting for another Verso"),
     };
-    Some((first.step.clone(), text.into()))
+    Some(text.into())
 }
 
 /// Asks the model, if it may see the command. `None` if it cannot tell.

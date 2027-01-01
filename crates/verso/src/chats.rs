@@ -1,7 +1,8 @@
 //! The chats with the agent, each in its own tab. They all go on working,
 //! whichever is shown.
 
-use crate::agent::{AgentEvent, AgentPane};
+use crate::agent::{AgentEvent, AgentPane, News};
+use crate::builds;
 use crate::chat_files::Folder;
 use crate::command::Command;
 use crate::letters;
@@ -631,19 +632,17 @@ impl VersoWindow {
                 Some(state) => format!("{title}\n{state}"),
                 None => title.clone(),
             };
-            let colour = match pane.is_working() || pane.is_helping(cx) {
-                _ if pane.talk.ask().is_some() => theme::PARTIAL,
-                true => theme::ACCENT,
-                false => theme::LINE_NUMBER,
+            let working = pane.is_working() || pane.is_helping(cx);
+            let sign = match working {
+                _ if pane.talk.ask().is_some() => icon("hand", 13., theme::PARTIAL),
+                true if pane.waits() => icon("clock", 13., theme::MUTED),
+                true => builds::turning(13., theme::ACCENT, cx),
+                false if pane.news() == Some(News::Failed) => {
+                    icon("triangle-alert", 13., theme::REMOVED)
+                }
+                false => icon("circle-small", 13., theme::LINE_NUMBER),
             };
-            let dot = state.map(|_| {
-                div()
-                    .flex_none()
-                    .ml_2()
-                    .size(ui(7.))
-                    .rounded_full()
-                    .bg(rgb(colour))
-            });
+            let sign = state.map(|_| sign.ml_2());
             let side = pane.talk.side.is_some();
             let agent = pane.agent(cx);
             let other = |path| {
@@ -672,7 +671,7 @@ impl VersoWindow {
             let id = ElementId::NamedInteger("chat".into(), index as u64);
             let title = div().max_w(ui(220.)).truncate().child(title);
             let tab = tab(id, title, icon, index == self.chats.current)
-                .children(dot)
+                .children(sign)
                 .children(close)
                 .when(self.chats.menu_on != Some(index), |tab| {
                     tab.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))

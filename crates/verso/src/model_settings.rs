@@ -2,7 +2,7 @@
 //! the key, the models, and which projects' code they may see.
 
 use crate::keyring;
-use crate::settings::{self, QUEUE, SendCode};
+use crate::settings::{self, NAME_COMMANDS, QUEUE, SendCode};
 use crate::settings_page::{heading, setting};
 use crate::theme::{self, rgb, ui};
 use crate::window::{count, muted, segment, segments};
@@ -476,23 +476,37 @@ impl Render for ModelSettings {
         let note = "Sorting changes by purpose, when you ask for it, sends the changes and what was \
                     said in the open chats to models through OpenRouter. Explaining a step sends the \
                     step and the scripts and project files it names. The queue sends commands \
-                    that Verso does not know, but only while another one waits. The agent has its \
-                    own connection, which nothing here affects.";
-        let on = settings::get(cx).queue;
-        let queue = QUEUE.iter().map(|&(name, value)| {
-            let label = if value { "On" } else { "Off" };
-            segment(label, on == value).on_click(move |_, _, cx| {
-                settings::set(Some("models"), "queue", Some(name.into()), cx);
-            })
-        });
-        let queue = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(segments().children(queue))
-            .child(muted(
-                "Builds and tests of all agents run one after the other",
-            ));
+                    that Verso does not know, but only while another one waits. Naming commands sends those in the queue. The agent \
+                    has its own connection, which nothing here affects.";
+        let switch = |key: &'static str, on: bool, choices: &[(&'static str, bool)], about| {
+            let choices = choices.iter().map(|&(name, value)| {
+                let label = if value { "On" } else { "Off" };
+                segment(label, on == value).on_click(move |_, _, cx| {
+                    settings::set(Some("models"), key, Some(name.into()), cx);
+                })
+            });
+            // Otherwise a click on one is taken for one on the other.
+            let choices = segments().id(key).children(choices);
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(choices)
+                .child(muted(about))
+                .into_any_element()
+        };
+        let queue = switch(
+            "queue",
+            settings::get(cx).queue,
+            &QUEUE,
+            "Builds and tests of all agents run one after the other",
+        );
+        let names = switch(
+            "name-commands",
+            settings::get(cx).name_commands,
+            &NAME_COMMANDS,
+            "Short names for commands in the queue, such as \"Build and test\". Costs a little",
+        );
         div()
             .child(heading("Models"))
             .child(
@@ -515,7 +529,8 @@ impl Render for ModelSettings {
                 select(&self.decides, "Quick choices, such as what a change is for"),
             ))
             .children(self.no_models.clone().map(problem))
-            .child(setting("Queue for agents", queue.into_any_element()))
+            .child(setting("Queue for agents", queue))
+            .child(setting("Name commands", names))
     }
 }
 
