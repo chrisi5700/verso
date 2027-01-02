@@ -46,13 +46,17 @@ impl Surface {
             let adapter = instance.request_adapter(&options).await;
             let adapter = adapter.map_err(|error| error.to_string())?;
             let limits = adapter.limits();
-            let wanted = wgpu::DeviceDescriptor {
+            let mut wanted = wgpu::Limits::default().using_resolution(limits);
+            // The light is written into five at once. All but very old cards
+            // can do that.
+            wanted.max_storage_textures_per_shader_stage = 5;
+            let descriptor = wgpu::DeviceDescriptor {
                 label: Some("vers"),
-                required_limits: wgpu::Limits::default().using_resolution(limits),
+                required_limits: wanted,
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             };
-            let device = adapter.request_device(&wanted).await;
+            let device = adapter.request_device(&descriptor).await;
             let (device, queue) = device.map_err(|error| error.to_string())?;
             let is_lost = Arc::new(AtomicBool::new(false));
             let lost = is_lost.clone();

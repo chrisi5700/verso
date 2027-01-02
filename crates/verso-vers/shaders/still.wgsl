@@ -5,6 +5,7 @@
 @group(1) @binding(1) var suns: texture_2d<f32>;
 @group(1) @binding(2) var fires: texture_2d<f32>;
 @group(1) @binding(3) var normals: texture_2d<f32>;
+// The four samples of each pixel, the upper two first.
 @group(1) @binding(4) var nears: texture_2d<f32>;
 
 // Somebody who throws a shadow.
@@ -89,8 +90,5 @@ fn near(
     @builtin(position) position: vec4f,
     @builtin(sample_index) index: u32,
 ) -> @builtin(frag_depth) f32 {
-    // The first two of the four samples are above the others.
-    let fine = i32(view.fine);
-    let part = vec2i(vec2u(index & 1u, index >> 1u)) * fine / 2;
-    return depth(textureLoad(nears, vec2i(position.xy) * fine + part, 0).r);
+    return depth(textureLoad(nears, vec2i(position.xy), 0)[index]);
 }

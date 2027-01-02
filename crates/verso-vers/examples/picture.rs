@@ -1,5 +1,5 @@
 //! Saves pictures of the world, to look at the art without starting Verso:
-//! `picture <folder> day|evening|quick <width> <height> <second>...`
+//! `picture <folder> day|evening <width> <height> <second>...`
 
 use image::{Rgba, RgbaImage};
 use std::time::Instant;
@@ -18,7 +18,7 @@ fn main() {
     let painter = painter.expect("models and shaders");
     println!("graphics card ready in {:?}", start.elapsed());
     let start = Instant::now();
-    let world = World::new(&painter, [width, height], mood, args[1] == "quick");
+    let world = World::new(&painter, [width, height], mood);
     let world = world.expect("a house");
     println!("light worked out in {:?}", start.elapsed());
     // On the colour of the editor.

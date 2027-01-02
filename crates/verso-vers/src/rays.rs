@@ -1,58 +1,130 @@
 //! Finds what a ray of light meets first.
 
 use crate::model::Face;
-use crate::space::V;
+use crate::space::{Place, V};
 
 /// How many faces are looked at one by one.
 const FEW: usize = 4;
 
-struct Node {
-    low: V,
-    high: V,
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub low: V,
+    pub high: V,
     /// The first face, or where the second half is.
-    next: u32,
+    pub next: u32,
     /// None if it has halves. The first half comes right after it.
-    count: u32,
+    pub count: u32,
 }
 
+/// Faces in boxes in boxes, to find the nearest one without trying all.
+#[derive(Clone, Default)]
 pub struct Rays {
-    nodes: Vec<Node>,
-    /// A corner, the two sides from there, and which face it is.
-    faces: Vec<(V, V, V, u32)>,
+    pub nodes: Vec<Node>,
+    /// In the order in which the boxes have them.
+    pub faces: Vec<Face>,
 }
 
 pub struct Hit {
     pub far: f32,
     pub face: usize,
-    /// How much the second and third corner count there.
-    pub across: f32,
-    pub along: f32,
+}
+
+fn bounds(faces: &[Face]) -> (V, V) {
+    let corners = faces.iter().flat_map(|face| face.corners);
+    let nothing = (V::all(f32::MAX), V::all(f32::MIN));
+    corners.fold(nothing, |(low, high), corner| {
+        (low.low(corner), high.high(corner))
+    })
 }
 
 impl Rays {
     pub fn new(faces: &[Face]) -> Self {
         let mut order: Vec<u32> = (0..faces.len() as u32).collect();
-        let mut rays = Self {
-            nodes: Vec::new(),
-            faces: Vec::new(),
-        };
-        rays.split(faces, &mut order, 0);
-        rays.faces = order
-            .iter()
-            .map(|&index| {
-                let [a, b, c] = faces[index as usize].corners;
-                (a, b - a, c - a, index)
-            })
-            .collect();
+        let mut rays = Self::default();
+        if !faces.is_empty() {
+            rays.split(faces, &mut order, 0);
+        }
+        rays.faces = order.iter().map(|&index| faces[index as usize]).collect();
         rays
+    }
+
+    /// Many things that have their boxes already, each at its own place. That
+    /// is quick, so that furniture can be moved.
+    pub fn join<'a>(things: impl IntoIterator<Item = (&'a Self, Place)>) -> Self {
+        let mut parts: Vec<Self> = things
+            .into_iter()
+            .filter(|(thing, _)| !thing.faces.is_empty())
+            .map(|(thing, place)| thing.put(&place))
+            .collect();
+        parts.sort_by(|a, b| {
+            let middle = |rays: &Self| rays.nodes[0].low + rays.nodes[0].high;
+            let (a, b) = (middle(a), middle(b));
+            (a.0 + a.1).total_cmp(&(b.0 + b.1))
+        });
+        let mut all = Self::default();
+        all.halve(&parts);
+        all
+    }
+
+    fn put(&self, place: &Place) -> Self {
+        let node = |node: &Node| {
+            let (mut low, mut high) = (V::all(f32::MAX), V::all(f32::MIN));
+            for corner in 0..8 {
+                let pick = |bit: u32| {
+                    if corner & bit == 0 {
+                        node.low
+                    } else {
+                        node.high
+                    }
+                };
+                let corner = place.point(V(pick(1).0, pick(2).1, pick(4).2));
+                (low, high) = (low.low(corner), high.high(corner));
+            }
+            Node { low, high, ..*node }
+        };
+        Self {
+            nodes: self.nodes.iter().map(node).collect(),
+            faces: self.faces.iter().map(|face| face.put(place)).collect(),
+        }
+    }
+
+    fn halve(&mut self, parts: &[Self]) {
+        match parts {
+            [] => {}
+            [one] => {
+                let (nodes, faces) = (self.nodes.len() as u32, self.faces.len() as u32);
+                self.nodes.extend(one.nodes.iter().map(|node| Node {
+                    next: node.next + if node.count == 0 { nodes } else { faces },
+                    ..*node
+                }));
+                self.faces.extend(&one.faces);
+            }
+            _ => {
+                let (first, second) = parts.split_at(parts.len() / 2);
+                let own = self.nodes.len();
+                let roots = parts.iter().map(|part| part.nodes[0]);
+                let all = roots.reduce(|a, b| Node {
+                    low: a.low.low(b.low),
+                    high: a.high.high(b.high),
+                    ..a
+                });
+                self.nodes.extend(all.map(|all| Node {
+                    next: 0,
+                    count: 0,
+                    ..all
+                }));
+                self.halve(first);
+                self.nodes[own].next = self.nodes.len() as u32;
+                self.halve(second);
+            }
+        }
     }
 
     fn split(&mut self, faces: &[Face], order: &mut [u32], start: usize) {
         let (mut low, mut high) = (V::all(f32::MAX), V::all(f32::MIN));
         for &index in order.iter() {
-            for corner in faces[index as usize].corners {
-                (low, high) = (low.low(corner), high.high(corner));
-            }
+            let (from, to) = bounds(&faces[index as usize..][..1]);
+            (low, high) = (low.low(from), high.high(to));
         }
         let own = self.nodes.len();
         self.nodes.push(Node {
@@ -121,6 +193,9 @@ impl Rays {
             (near <= end.0.min(end.1).min(end.2).min(far)).then_some(near)
         };
         let mut hit = None;
+        if self.nodes.is_empty() {
+            return hit;
+        }
         let mut waiting = [0_u32; 64];
         let mut count = 1;
         while count > 0 {
@@ -148,18 +223,20 @@ impl Rays {
                 continue;
             }
             let start = node.next as usize;
-            for (corner, one, two, face) in &self.faces[start..start + node.count as usize] {
-                let p = to.cross(*two);
+            for (at, face) in (start..).zip(&self.faces[start..start + node.count as usize]) {
+                let [corner, one, two] = face.corners;
+                let (one, two) = (one - corner, two - corner);
+                let p = to.cross(two);
                 let area = one.dot(p);
                 if area.abs() < 1e-12 {
                     continue;
                 }
-                let t = from - *corner;
+                let t = from - corner;
                 let across = t.dot(p) / area;
                 if !(0. ..=1.).contains(&across) {
                     continue;
                 }
-                let q = t.cross(*one);
+                let q = t.cross(one);
                 let along = to.dot(q) / area;
                 if along < 0. || across + along > 1. {
                     continue;
@@ -167,12 +244,7 @@ impl Rays {
                 let distance = two.dot(q) / area;
                 if distance > 1e-4 && distance < far {
                     far = distance;
-                    hit = Some(Hit {
-                        far,
-                        face: *face as usize,
-                        across,
-                        along,
-                    });
+                    hit = Some(Hit { far, face: at });
                     if any {
                         return hit;
                     }

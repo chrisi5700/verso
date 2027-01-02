@@ -79,11 +79,7 @@ fn color(seen: Seen) -> @location(0) vec4f {
     let close = smoothstep(-0.1, 0.35, seen.at.z) * 0.35 + 0.65;
     let sky = mix(view.horizon * 0.5, mix(view.sky, view.horizon, 0.35), over) * close;
     let rim = pow(1.0 - max(dot(normal, view.towards), 0.0), 3.0) * 0.3 * over;
-    let to_fire = view.fire_at - seen.at;
-    let square = dot(to_fire, to_fire);
-    let facing = max(dot(normal, normalize(to_fire)) * 0.85 + 0.15, 0.0);
-    let fades = 1.0 - smoothstep(2.0, 6.5, sqrt(square));
-    let fire = 5.2 * facing / (0.9 + square) * fades * seen.fire * view.fire_strength;
+    let fire = fire_on(seen.at, normal) * seen.fire;
     let light = view.sun * sunny
         + sky * (0.95 + rim)
         + seen.lamps * (0.4 + 0.6 * over)

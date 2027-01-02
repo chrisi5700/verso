@@ -11,11 +11,10 @@ workspace = true
 [dependencies]
 bytemuck = "1"
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
-half = "2"
 pollster = "0.4"
-rayon = "1.12"
 # The same as in GPUI, so that it is not built twice.
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }
+naga = { version = "31", features = ["wgsl-in"] }

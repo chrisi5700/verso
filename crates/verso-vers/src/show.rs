@@ -4,6 +4,7 @@ use crate::cast::{Hold, Kind, Pose, act, blink};
 use crate::light::{Eye, Lamp, Mood, Stage};
 use crate::model::{House, Mesh};
 use crate::paint::{Canvas, Painter};
+use crate::rays::Rays;
 use crate::scene::{Part, Scene};
 use crate::space::{Place, V, chance, ease, mix};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -30,14 +31,8 @@ pub struct World {
 }
 
 impl World {
-    /// Takes seconds, as it works out the light. The quick one is ready much
-    /// sooner, but rough.
-    pub fn new(
-        painter: &Painter,
-        [width, height]: [usize; 2],
-        mood: Mood,
-        quick: bool,
-    ) -> Result<Self, String> {
+    /// Takes a moment, as it works out the light.
+    pub fn new(painter: &Painter, [width, height]: [usize; 2], mood: Mood) -> Result<Self, String> {
         let house = House::read()?;
         let places = Places {
             fire: house.place("at-fire")?,
@@ -73,9 +68,14 @@ impl World {
             scale,
             size: [width, height],
         };
-        let mut stage = Stage::new(&faces, lamps, places.fire, eye, mood, quick);
+        let stage = Stage {
+            eye,
+            rays: Rays::new(&faces),
+            fire: places.fire,
+            lamps,
+            air: mood.air(),
+        };
         let canvas = painter.canvas(&stage);
-        (stage.pixels, stage.nears) = Default::default();
         Ok(Self {
             places,
             stage,
@@ -630,7 +630,7 @@ mod tests {
         let painter = Painter::new(surface.device(), surface.queue(), Surface::FORMAT).unwrap();
         for [width, height] in [[1, 1], [90, 20], [60, 80]] {
             let size = [width, height];
-            let world = World::new(&painter, size, Mood::Evening, height == 20).unwrap();
+            let world = World::new(&painter, size, Mood::Evening).unwrap();
             let mut seen = Vec::new();
             for time in [0., 3., 1e6] {
                 let picture = surface.picture(size, |encoder, view| {

@@ -1,13 +1,12 @@
 //! Draws a scene with the shaders, into any texture on any device.
 
+use crate::bake::Bake;
 use crate::light::{Eye, SUN, Stage};
 use crate::model::{Face, meshes};
 use crate::scene::{Body, Scene};
 use crate::space::V;
-use half::f16;
-use half::slice::HalfFloatSliceExt;
 use std::ops::Range;
-use wgpu::util::{BufferInitDescriptor, DeviceExt, TextureDataOrder};
+use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{
     BindGroup, BindGroupLayout, BindingType, Buffer, BufferUsages, CompareFunction, Device, Queue,
     RenderPipeline, ShaderStages, TextureFormat, TextureView, vertex_attr_array,
@@ -29,6 +28,7 @@ pub struct Painter {
     still: RenderPipeline,
     nears: RenderPipeline,
     parts: RenderPipeline,
+    bake: Bake,
     /// The corners of all models, and which are those of each.
     corners: Buffer,
     meshes: Vec<Range<u32>>,
@@ -105,12 +105,17 @@ impl Step<'_> {
 }
 
 /// What a shader is given, one after the other.
-fn layout(device: &Device, label: &str, types: &[BindingType]) -> BindGroupLayout {
+pub fn layout(
+    device: &Device,
+    label: &str,
+    stages: ShaderStages,
+    types: &[BindingType],
+) -> BindGroupLayout {
     let entries: Vec<_> = (0..)
         .zip(types)
         .map(|(binding, ty)| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: ShaderStages::VERTEX_FRAGMENT,
+            visibility: stages,
             ty: *ty,
             count: None,
         })
@@ -121,7 +126,11 @@ fn layout(device: &Device, label: &str, types: &[BindingType]) -> BindGroupLayou
     })
 }
 
-fn group(device: &Device, layout: &BindGroupLayout, all: &[wgpu::BindingResource]) -> BindGroup {
+pub fn group(
+    device: &Device,
+    layout: &BindGroupLayout,
+    all: &[wgpu::BindingResource],
+) -> BindGroup {
     let entries: Vec<_> = (0..)
         .zip(all)
         .map(|(binding, resource)| wgpu::BindGroupEntry {
@@ -150,10 +159,16 @@ impl Painter {
             multisampled: false,
         };
         let storage = list(wgpu::BufferBindingType::Storage { read_only: true });
+        let drawn = ShaderStages::VERTEX_FRAGMENT;
         let layouts = [
-            layout(device, "view", &[list(wgpu::BufferBindingType::Uniform)]),
-            layout(device, "light", &[texture; 5]),
-            layout(device, "bodies", &[storage; 2]),
+            layout(
+                device,
+                "view",
+                drawn | ShaderStages::COMPUTE,
+                &[list(wgpu::BufferBindingType::Uniform)],
+            ),
+            layout(device, "light", drawn, &[texture; 5]),
+            layout(device, "bodies", drawn, &[storage; 2]),
         ];
         let all = layouts.each_ref().map(Some);
         let still = Step {
@@ -215,6 +230,7 @@ impl Painter {
                 usage: BufferUsages::VERTEX,
             }),
             meshes: meshes_at,
+            bake: Bake::new(device, &layouts[0]),
             layouts,
             format,
             device: device.clone(),
@@ -222,67 +238,29 @@ impl Painter {
         })
     }
 
-    /// Gives the light to the graphics card.
+    /// Works out the light for this size.
     pub fn canvas(&self, stage: &Stage) -> Canvas {
-        let texture =
-            |label, [width, height]: [usize; 2], format, samples, usage| wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: width as u32,
-                    height: height as u32,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            };
-        let filled = |label, size, format, bytes: &[u8]| {
-            let usage = wgpu::TextureUsages::TEXTURE_BINDING;
-            let descriptor = texture(label, size, format, 1, usage);
-            let order = TextureDataOrder::LayerMajor;
-            let made = self
-                .device
-                .create_texture_with_data(&self.queue, &descriptor, order, bytes);
-            made.create_view(&Default::default())
-        };
+        let view = self.view(stage, 1., [0.; 3]);
+        let light = self.bake.light(&self.device, &self.queue, &view, stage);
+        let views = light.each_ref().map(wgpu::BindingResource::TextureView);
         let empty = |label, format| {
             let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-            let descriptor = texture(label, stage.eye.size, format, SAMPLES, usage);
-            let made = self.device.create_texture(&descriptor);
-            made.create_view(&Default::default())
+            texture(&self.device, label, stage.eye.size, format, SAMPLES, usage)
         };
-        let light = |label, value: &dyn Fn(&crate::light::Pixel) -> (V, f32)| {
-            let pixels = stage.pixels.iter();
-            let values: Vec<f16> = pixels
-                .flat_map(|pixel| {
-                    let (V(x, y, z), w) = value(pixel);
-                    [x, y, z, w].map(f16::from_f32)
-                })
-                .collect();
-            let bytes = bytemuck::cast_slice(values.reinterpret_cast());
-            filled(label, stage.eye.size, TextureFormat::Rgba16Float, bytes)
-        };
-        let [_, _, towards] = Eye::axes();
-        let near = |at: V| (at - stage.eye.center).dot(towards);
-        let fine = stage.eye.size.map(|length| length * stage.fine);
-        let nears = bytemuck::cast_slice(&stage.nears);
-        let views = [
-            light("skies", &|pixel| (pixel.sky, pixel.cover)),
-            light("suns", &|pixel| (pixel.sun, 0.)),
-            light("fires", &|pixel| (pixel.fire, 0.)),
-            light("normals", &|pixel| (pixel.normal, near(pixel.at))),
-            filled("nears", fine, TextureFormat::R32Float, nears),
-        ];
-        let views = views.each_ref().map(wgpu::BindingResource::TextureView);
         Canvas {
             light: group(&self.device, &self.layouts[1], &views),
             color: empty("color", self.format),
             depth: empty("depth", DEPTH),
         }
+    }
+
+    fn view(&self, stage: &Stage, flame: f32, under: [f32; 3]) -> BindGroup {
+        let view = self.device.create_buffer_init(&BufferInitDescriptor {
+            label: Some("view"),
+            contents: bytemuck::cast_slice(&view(stage, flame, under)),
+            usage: BufferUsages::UNIFORM,
+        });
+        group(&self.device, &self.layouts[0], &[view.as_entire_binding()])
     }
 
     /// Draws what never moves and everything in the scene. `flame` is how
@@ -303,9 +281,7 @@ impl Painter {
                 usage,
             })
         };
-        let view = view(stage, flame, under);
-        let view = buffer("view", bytemuck::cast_slice(&view), BufferUsages::UNIFORM);
-        let view = group(&self.device, &self.layouts[0], &[view.as_entire_binding()]);
+        let view = self.view(stage, flame, under);
         let (bodies, balls) = shadows(stage, &scene.bodies);
         let bodies = buffer(
             "bodies",
@@ -371,6 +347,32 @@ impl Painter {
     }
 }
 
+pub fn texture(
+    device: &Device,
+    label: &str,
+    [width, height]: [usize; 2],
+    format: TextureFormat,
+    samples: u32,
+    usage: wgpu::TextureUsages,
+) -> TextureView {
+    let made = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width as u32,
+            height: height as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    made.create_view(&Default::default())
+}
+
 fn corners_of(face: &Face) -> [[f32; 10]; 3] {
     let V(red, green, blue) = face.color;
     std::array::from_fn(|i| {
@@ -411,13 +413,13 @@ fn view(stage: &Stage, flame: f32, [red, green, blue]: [f32; 3]) -> [[f32; 4]; 1
     let [width, height] = eye.size.map(|length| length as f32);
     let rows = [
         (right, eye.scale),
-        (up, stage.fine as f32),
+        (up, 0.),
         (towards, flame),
         (eye.center, air.soft),
         (air.sun, air.fire),
         (air.sky, width),
         (air.horizon, height),
-        (SUN, 0.),
+        (SUN, air.lamps),
         (stage.fire, 0.),
         (V(red, green, blue), 0.),
     ];
@@ -453,4 +455,27 @@ fn shadow(eye: &Eye, body: &Body) -> [f32; 4] {
         }
     }
     area
+}
+
+#[cfg(test)]
+mod tests {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    /// Says what is wrong and where, which the graphics card does not.
+    #[test]
+    fn shaders_are_valid() {
+        let common = include_str!("../shaders/common.wgsl");
+        for shader in [
+            include_str!("../shaders/still.wgsl"),
+            include_str!("../shaders/parts.wgsl"),
+            include_str!("../shaders/light.wgsl"),
+        ] {
+            let source = [common, shader].concat();
+            let module = naga::front::wgsl::parse_str(&source);
+            let module = module.unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+            let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+            let checked = validator.validate(&module);
+            checked.unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        }
+    }
 }

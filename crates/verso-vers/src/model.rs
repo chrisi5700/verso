@@ -13,6 +13,16 @@ pub struct Face {
     pub glow: f32,
 }
 
+impl Face {
+    pub fn put(&self, place: &Place) -> Self {
+        Self {
+            corners: self.corners.map(|corner| place.point(corner)),
+            normals: self.normals.map(|normal| place.normal(normal)),
+            ..*self
+        }
+    }
+}
+
 /// A named thing in a file. Some only mark a place and have no faces.
 pub struct Thing {
     pub name: String,

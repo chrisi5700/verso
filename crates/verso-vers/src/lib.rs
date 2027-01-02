@@ -5,10 +5,11 @@
 //!   drawn.
 //! - `show` is what happens: functions that fill a `Scene`, which is nothing
 //!   but lists.
-//! - `light` works out the light on what never moves, once for each size.
+//! - `bake` works out the light on what never moves, once for each size.
 //! - `paint` draws a scene into any texture, and `surface` gets that texture
 //!   on screen. Only `surface` has to change once GPUI can show textures.
 
+mod bake;
 mod cast;
 mod light;
 mod model;

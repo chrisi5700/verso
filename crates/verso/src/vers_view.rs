@@ -18,9 +18,9 @@ use verso_vers::{Mood, Painter, Surface, World};
 /// Time between two pictures.
 const STEP: Duration = Duration::from_millis(33);
 /// How long the size has to stay the same before the light is worked out.
-const REST: Duration = Duration::from_millis(120);
-/// Larger pictures are stretched, as their light would take too long.
-const MOST_PIXELS: f32 = 2_400_000.;
+const REST: Duration = Duration::from_millis(30);
+/// Larger pictures are stretched, as copying them takes too long.
+const MOST_PIXELS: f32 = 4_000_000.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Wish {
@@ -103,36 +103,34 @@ impl VersView {
         self.draw(window, cx);
     }
 
-    /// Works out the light: first roughly, and then as it should be.
+    /// Works out the light for this size.
     fn make(&mut self, wish: Wish, window: &mut Window, cx: &mut Context<Self>) {
         let making = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(REST).await;
-            for quick in [true, false] {
-                let Ok(card) = this.read_with(cx, |this, _| this.card.clone()) else {
-                    return;
+            let Ok(card) = this.read_with(cx, |this, _| this.card.clone()) else {
+                return;
+            };
+            let made = cx.background_spawn(async move {
+                let card = match card {
+                    Some(card) => card,
+                    None => Arc::new(Card::new()?),
                 };
-                let made = cx.background_spawn(async move {
-                    let card = match card {
-                        Some(card) => card,
-                        None => Arc::new(Card::new()?),
-                    };
-                    let world = World::new(&card.painter, wish.size, wish.mood, quick)?;
-                    Ok::<_, String>((card, Arc::new(world)))
-                });
-                let made = made.await;
-                // Fails only if the file or the window has been closed.
-                let _ = this.update(cx, |this, cx| {
-                    match made {
-                        Ok((card, world)) => {
-                            this.card = Some(card);
-                            this.world = Some((wish, world));
-                        }
-                        Err(problem) => this.problem = Some(problem),
+                let world = World::new(&card.painter, wish.size, wish.mood)?;
+                Ok::<_, String>((card, Arc::new(world)))
+            });
+            let made = made.await;
+            // Fails only if the file or the window has been closed.
+            let _ = this.update(cx, |this, cx| {
+                this.making = None;
+                match made {
+                    Ok((card, world)) => {
+                        this.card = Some(card);
+                        this.world = Some((wish, world));
                     }
-                    cx.notify();
-                });
-            }
-            let _ = this.update(cx, |this, _| this.making = None);
+                    Err(problem) => this.problem = Some(problem),
+                }
+                cx.notify();
+            });
         });
         self.making = Some((wish, making));
     }

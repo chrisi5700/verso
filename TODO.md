@@ -292,11 +292,11 @@ A small world in which agents can be watched.
       will do. The look was decided on with this.
 - [x] It is drawn on the graphics card, from models (`.glb`) and shaders
       (`.wgsl`) in `crates/verso-vers`.
-- [ ] Keep the light on the surfaces instead of for each pixel. Now every new
-      size takes seconds on all threads, and so would new furniture.
+- [x] The light is worked out on the graphics card too, so that new sizes and
+      moved furniture show at once.
 - [ ] GPUI copies each picture into its own texture. Once it can show ours,
       `surface.rs` in `verso-vers` goes.
-- [ ] Colours and a language server for `.wgsl`.
+- [ ] A language server for `.wgsl`.
 - [ ] Show the chats that are open, with a click that leads there.
 - [ ] Settings > Vers file, for one that is outside of all projects.
 
