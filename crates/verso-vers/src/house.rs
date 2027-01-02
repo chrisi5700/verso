@@ -30,6 +30,43 @@ fn grey(seed: u32) -> u32 {
     [0xA9A3A8, 0x9A949C, 0xB8B1B0, 0x8F8A94][(chance(seed) * 3.99) as usize]
 }
 
+pub fn parts() -> Vec<(&'static str, V, Option<Shape>)> {
+    let o = V::default();
+    let made = |f: &dyn Fn(&mut Shape)| {
+        let mut s = Shape::default();
+        f(&mut s);
+        Some(s)
+    };
+    let glass = |mood| made(&|s| window(s, mood));
+    let mut lamps = vec![];
+    let lights = {
+        let mut s = Shape::default();
+        lights(&mut s, &mut lamps);
+        s
+    };
+    let mut all = vec![
+        ("ground", o, made(&ground)),
+        ("walls", o, made(&|s| walls(s, Mood::Day))),
+        ("window-day", o, glass(Mood::Day)),
+        ("window-evening", o, glass(Mood::Evening)),
+        ("furnace", V(FIRE.0, 0., 0.), made(&furnace)),
+        ("bench", V(6.1, 0., 0.), made(&bench)),
+        ("shelf", V(0.02, 3.55, 0.), Some(shelf().at(0.02, 3.55, 0.))),
+        ("desk", V(1.95, 6.3, 0.), made(&desk)),
+        ("bed", V(0.78, 1.25, 0.), made(&bed)),
+        ("rug", V(5., 4.9, 0.), made(&rug)),
+        ("lights", o, Some(lights)),
+        ("garden", o, made(&garden)),
+        ("at-fire", FIRE, None),
+        ("at-chimney", CHIMNEY, None),
+        ("at-pillow", PILLOW, None),
+        ("at-seat-1", SEATS[0], None),
+        ("at-seat-2", SEATS[1], None),
+        ("at-lamp", V(2.1, 5.5, 1.3), None),
+    ];
+    all.extend(lamps.iter().map(|lamp| ("at-bulb", lamp.at, None)));
+    all
+}
 pub fn build(mood: Mood) -> House {
     let mut shape = Shape::default();
     ground(&mut shape);
@@ -107,7 +144,7 @@ fn ground(shape: &mut Shape) {
     }
 }
 
-fn walls(shape: &mut Shape, mood: Mood) {
+fn walls(shape: &mut Shape, _: Mood) {
     let thick = 0.24;
     let long = SIZE + 0.2;
     // The one at the left, along X.
@@ -136,23 +173,6 @@ fn walls(shape: &mut Shape, mood: Mood) {
                 .color(WOOD)
                 .at(-0.1, y, z),
         );
-    }
-    let (sky, bright) = match mood {
-        Mood::Day => (0xBFE0F2, 0.95),
-        Mood::Evening => (0x5B5FA8, 0.8),
-    };
-    let glass = block(V(0.02, to - from, high - low), 0.).color(sky);
-    shape.add(glass.glow(bright).at(-0.17, 6.3, low));
-    if mood == Mood::Evening {
-        for (y, z, size) in [
-            (5.85, 2.2, 0.03),
-            (6.75, 2.05, 0.022),
-            (6.1, 1.6, 0.02),
-            (6.55, 1.5, 0.025),
-        ] {
-            let star = ball(V(0.01, size, size), 1).color(0xFFF3C4).glow(1.3);
-            shape.add(star.at(-0.15, y, z));
-        }
     }
     shape.add(
         block(V(0.06, 1.5, 0.05), 0.)
@@ -763,5 +783,26 @@ fn garden(shape: &mut Shape) {
     for z in [0.14, 0.46] {
         let ring = turned(&[(0.27, z), (0.285, z + 0.03), (0.27, z + 0.06)], 12).color(STONE);
         shape.add(ring.at(8.5, 1.15, GRASS));
+    }
+}
+
+fn window(shape: &mut Shape, mood: Mood) {
+    let (from, to, low, high) = (5.55, 7.05, 1.25, 2.45);
+    let (sky, bright) = match mood {
+        Mood::Day => (0xBFE0F2, 0.95),
+        Mood::Evening => (0x5B5FA8, 0.8),
+    };
+    let glass = block(V(0.02, to - from, high - low), 0.).color(sky);
+    shape.add(glass.glow(bright).at(-0.17, 6.3, low));
+    if mood == Mood::Evening {
+        for (y, z, size) in [
+            (5.85, 2.2, 0.03),
+            (6.75, 2.05, 0.022),
+            (6.1, 1.6, 0.02),
+            (6.55, 1.5, 0.025),
+        ] {
+            let star = ball(V(0.01, size, size), 1).color(0xFFF3C4).glow(1.3);
+            shape.add(star.at(-0.15, y, z));
+        }
     }
 }
