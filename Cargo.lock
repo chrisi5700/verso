@@ -9312,6 +9312,7 @@ dependencies = [
  "portable-pty",
  "regex",
  "rustix",
+ "serde",
  "verso-core",
 ]
 

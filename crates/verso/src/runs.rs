@@ -28,7 +28,7 @@ use verso_agent::{Queue, READER, Step};
 use verso_debug::Phase;
 use verso_run::{Choice, Chosen, Kind, Spot, Task, What};
 use verso_syntax::{Runnable, Runs as Found};
-use verso_terminal::Terminal;
+use verso_terminal::{Kept, Terminal};
 
 /// The least time between drawing new output.
 const PAUSE: Duration = Duration::from_millis(16);
@@ -605,6 +605,7 @@ impl VersoWindow {
             self.focus_code();
             return;
         }
+        self.restore_shells(window, cx);
         if !self.has_output() {
             self.new_shell(window, cx);
             return;
@@ -661,10 +662,63 @@ impl VersoWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.restore_shells(window, cx);
         let shell = settings::get(cx).shell.clone();
         let task = Task::shell(&shell.command, &shell.arguments, folder);
         self.open_terminal(task, true, Way::Run, None, window, cx);
         self.focus_terminal(window, cx);
+    }
+
+    /// Starts a shell that goes on where an earlier one ended.
+    pub(crate) fn add_shell(&mut self, kept: Kept, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = settings::get(cx).shell.clone();
+        let root = self.root();
+        // It may have been deleted since.
+        let folder = if kept.folder.is_dir() {
+            &kept.folder
+        } else {
+            &root
+        };
+        let task = Task::shell(&shell.command, &shell.arguments, folder);
+        let terminal = Terminal::for_shell(palette(), Some(kept));
+        self.add_terminal(task, terminal, true, Way::Run, None, window, cx);
+    }
+
+    /// The shells, and which of them is shown.
+    pub(crate) fn shells(&self) -> (Vec<Terminal>, usize) {
+        let all = self.runs.all.iter();
+        let shells = all.clone().filter(|run| run.is_shell());
+        let before = all.take(self.runs.current).filter(|run| run.is_shell());
+        let current = before.count();
+        let shells: Vec<_> = shells.map(|run| run.terminal.clone()).collect();
+        let current = current.min(shells.len().saturating_sub(1));
+        (shells, current)
+    }
+
+    /// What tells whether there is something new to remember of them.
+    pub(crate) fn shells_state(&self) -> (Vec<(u64, u64)>, usize, bool) {
+        let shells = self.runs.all.iter().filter(|run| run.is_shell());
+        let shells = shells.map(|run| (run.id, run.terminal.marks()));
+        (shells.collect(), self.shells().1, self.runs.open)
+    }
+
+    pub(crate) fn choose_shell(&mut self, index: usize) {
+        let all = self.runs.all.iter().enumerate();
+        let mut shells = all.filter(|(_, run)| run.is_shell());
+        if let Some((index, _)) = shells.nth(index) {
+            self.runs.current = index;
+        }
+    }
+
+    /// Shows the panel without changing anything else.
+    pub(crate) fn open_panel(&mut self) {
+        self.runs.open = self.has_output();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_runs(&mut self) {
+        self.runs.all.clear();
+        self.runs.open = false;
     }
 
     /// Closes a terminal, and asks first if something runs in it.
@@ -908,6 +962,7 @@ impl VersoWindow {
         if way != Way::Run {
             self.find_breakpoints_again();
         }
+        self.restore_shells(window, cx);
         let focused = self.runs.all.iter().any(|run| {
             let panel = run.debug.as_ref().map(|debug| &debug.view.read(cx).focus);
             run.view.read(cx).focus.is_focused(window)
@@ -939,16 +994,31 @@ impl VersoWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let terminal = match task.kind {
+            Kind::Shell => Terminal::for_shell(palette(), None),
+            _ => Terminal::new(palette()),
+        };
+        self.add_terminal(task, terminal, aside, way, origin, window, cx);
+        self.show_output(true, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_terminal(
+        &mut self,
+        task: Task,
+        terminal: Terminal,
+        aside: bool,
+        way: Way,
+        origin: Option<Origin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.runs.last_id += 1;
         // Other worktrees count for themselves, but share the queue.
         let id = (cx.entity_id().as_u64() << 32) | self.runs.last_id;
         let (sender, changes) = mpsc::unbounded();
         let log = Arc::new(Mutex::new(Log::new()));
         let queue = builds::queue(cx).clone();
-        let terminal = match task.kind {
-            Kind::Shell => Terminal::for_shell(palette()),
-            _ => Terminal::new(palette()),
-        };
         let root = self.root();
         let mut folders: Vec<_> = task.steps.iter().map(|step| step.folder.clone()).collect();
         folders.push(root.clone());
@@ -1020,7 +1090,6 @@ impl VersoWindow {
             _reading: reading,
         });
         self.runs.current = self.runs.all.len() - 1;
-        self.show_output(true, cx);
     }
 
     /// Draws new output, and shows what went wrong once it ended.

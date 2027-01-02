@@ -208,6 +208,9 @@ A phone follows the chats over the user's Tailscale network
       (US18), in `crates/verso-terminal`. New ones start with the + beside the
       tabs.
 - [x] Try the terminal on a real Windows.
+- [x] Shells are there again after a restart, with folder, output, commands and
+      what ran (`shells.rs`, and `shell.rs` in `verso-terminal`).
+- [ ] The same for Fish, and try it with the PowerShell of a real Windows.
 - [ ] Tell an idle shell from a busy one on Windows. For now closing always asks
       there.
 - [x] A debugger through the debug adapter protocol (US19), in

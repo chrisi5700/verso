@@ -83,7 +83,8 @@ repositories with a million lines.
   output to the agent.
 - **Debug it the same way**, with breakpoints, stepping, variables and the call
   stack. You can also attach to a program that already runs.
-- **A real terminal** for everything else.
+- **A real terminal** for everything else. Your shells are back after a restart,
+  with the last command ready to run again.
 
 ## Getting around
 

@@ -6,17 +6,26 @@ mod keys;
 mod lines;
 mod program;
 mod screen;
+mod shell;
 
 pub use colors::Palette;
 pub use keys::{Button, Held, Mouse, What};
 pub use program::{Lent, Started};
 pub use screen::{Cursor, Row, Shape, Span, Spot, Step, Style, View};
+pub use shell::Kept;
 
 use alacritty_terminal::event::Event;
+use alacritty_terminal::term::TermMode;
 use program::Program;
 use screen::Screen;
+use shell::{Mark, Shell};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// How many lines of a shell are remembered.
+const MOST_KEPT: usize = 1000;
+/// A basic colour: bright black.
+const MUTED: u8 = 8;
 
 /// How much a terminal shows at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +39,8 @@ pub struct Size {
 pub struct Terminal {
     screen: Arc<Mutex<Screen>>,
     program: Arc<Mutex<Program>>,
+    /// Locked before the others.
+    shell: Option<Arc<Mutex<Shell>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -39,15 +50,76 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Terminal {
     /// For programs that end by themselves or are asked to.
     pub fn new(palette: Palette) -> Self {
-        Self::with(palette, false)
+        Self::with(palette, None)
     }
 
-    /// For a shell, which only ends when its terminal is gone.
-    pub fn for_shell(palette: Palette) -> Self {
-        Self::with(palette, true)
+    /// For a shell, which only ends when its terminal is gone. It can go on
+    /// from an earlier one.
+    pub fn for_shell(palette: Palette, kept: Option<Kept>) -> Self {
+        let output = kept.as_ref().map(|kept| kept.output.clone());
+        let this = Self::with(palette, Some(Shell::new(kept)));
+        if let Some(output) = output.filter(|output| !output.is_empty()) {
+            this.show(&format!("{output}\n"));
+            this.say("Restored. What ran here has ended.", Some(MUTED));
+            if cfg!(windows) {
+                // The system believes that the terminal is empty. This moves
+                // what it shows up, out of its way.
+                this.read(b"\x1b[2J\x1b[H");
+            }
+        }
+        this
     }
 
-    fn with(palette: Palette, shell: bool) -> Self {
+    /// What is worth remembering of a shell. `None` for other programs.
+    pub fn kept(&self) -> Option<Kept> {
+        let shell = lock(self.shell.as_ref()?);
+        let mut kept = shell.kept();
+        if shell.shows_more() {
+            let screen = lock(&self.screen);
+            // An editor is not worth it.
+            if !screen.mode().contains(TermMode::ALT_SCREEN) {
+                kept.output = screen.with_colors(MOST_KEPT);
+            }
+        }
+        // One that says nothing about itself.
+        if shell.marks == 0
+            && let Some(folder) = lock(&self.program).folder()
+        {
+            kept.folder = folder;
+        }
+        Some(kept)
+    }
+
+    /// Changes whenever a shell begins or ends a command.
+    pub fn marks(&self) -> u64 {
+        self.shell.as_ref().map_or(0, |shell| lock(shell).marks)
+    }
+
+    /// Takes in what a program writes.
+    fn hear(&self, bytes: &[u8]) {
+        let Some(shell) = &self.shell else {
+            return self.read(bytes);
+        };
+        let mut shell = lock(shell);
+        let mut from = 0;
+        for (end, mark) in shell.find(bytes) {
+            self.read(&bytes[from..end]);
+            from = end;
+            match mark {
+                Mark::Prompt(folder) => {
+                    shell.prompts(folder, || lock(&self.screen).with_colors(MOST_KEPT));
+                }
+                Mark::Run(command) => shell.runs(command),
+            }
+        }
+        self.read(&bytes[from..]);
+        let mode = lock(&self.screen).mode();
+        if let Some(text) = shell.types(mode.contains(TermMode::BRACKETED_PASTE)) {
+            self.write(keys::paste(&text, mode));
+        }
+    }
+
+    fn with(palette: Palette, shell: Option<Shell>) -> Self {
         // Until it is drawn.
         let size = Size {
             columns: 120,
@@ -55,7 +127,8 @@ impl Terminal {
         };
         Self {
             screen: Arc::new(Mutex::new(Screen::new(palette, size))),
-            program: Arc::new(Mutex::new(Program::new(size, shell))),
+            program: Arc::new(Mutex::new(Program::new(size, shell.is_some()))),
+            shell: shell.map(|shell| Arc::new(Mutex::new(shell))),
         }
     }
 

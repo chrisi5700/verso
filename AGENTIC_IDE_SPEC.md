@@ -268,6 +268,7 @@ As a developer, I want what I build, run, test and type to share one place, wher
 - What Verso starts goes through the build queue as before (US12). What is typed into a shell does not take part in it.
 - Selecting, copying, pasting and searching work as in code. Long output drops its oldest lines and never slows down the window.
 - A shell or program that still runs is named before closing its tab or Verso ends it.
+- Shells are there again when a worktree is opened the next time: the same tabs, each in its folder, with the last 1000 lines of output and its own commands behind the up key. A command that still ran waits at the prompt, so that Enter starts it. Nothing starts by itself. If the panel was hidden, they start once it is shown. This works fully with Bash, Zsh and PowerShell, whose own settings are still read; other shells come back with their output, and on Linux with their folder. Commands that begin with a space are not remembered. The files are only for the user, as output can hold secrets.
 
 **Acceptance.** Run a program from the gutter that asks for a name, type one and see its answer. A failing test still links to its line and is counted. A full-screen program works in the shell and leaves the terminal usable when it ends. All of it works on Linux and Windows.
 

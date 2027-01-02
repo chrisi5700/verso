@@ -31,6 +31,7 @@ use crate::runs::{Runs, Way};
 use crate::search::Search;
 use crate::settings;
 use crate::settings_page::SettingsPage;
+use crate::shells::KeptShells;
 use crate::statistics::StatisticsPage;
 use crate::tabs::{FileTab, full_path};
 use crate::theme::{self, rgb, ui};
@@ -221,6 +222,7 @@ pub struct VersoWindow {
     pub(crate) sidebar: bool,
     pub(crate) sizes: Sizes,
     pub(crate) kept_frame: KeptFrame,
+    pub(crate) kept_shells: KeptShells,
     menu_bar: Entity<AppMenuBar>,
     menu_state: MenuState,
     palette: Option<(Entity<Palette>, Subscription)>,
@@ -273,6 +275,7 @@ impl VersoWindow {
         let breakpoints = kept.as_ref().map(|directory| directory.join("breakpoints"));
         let modes = kept.as_ref().map(|directory| directory.join("modes"));
         let frames = kept.as_ref().map(|directory| directory.join("frames"));
+        let shells = kept.as_ref().map(|directory| directory.join("shells"));
         let purposes = kept.map(|directory| directory.join("purposes"));
         let (kept_frame, frame) = KeptFrame::open(frames.as_deref(), &root);
         let chats = Chats::open(&root, window, cx);
@@ -319,6 +322,7 @@ impl VersoWindow {
             sidebar: frame.sidebar,
             sizes: frame.sizes,
             kept_frame,
+            kept_shells: KeptShells::open(shells.as_deref(), &root),
             menu_bar: AppMenuBar::new(cx),
             menu_state: Default::default(),
             palette: None,
@@ -345,8 +349,10 @@ impl VersoWindow {
         };
         cx.observe_self(Self::update_menus).detach();
         cx.observe_self(Self::keep_frame).detach();
+        cx.observe_self(Self::keep_shells).detach();
         cx.on_app_quit(|this, _| {
             this.kept_frame.save();
+            this.leave_shells();
             this.stop_all_runs();
             async {}
         })
@@ -359,6 +365,7 @@ impl VersoWindow {
         .detach();
         this.use_settings(cx);
         this.watch(cx);
+        this.restore_visible_shells(window, cx);
         this
     }
 

@@ -107,6 +107,14 @@ impl Program {
         }
     }
 
+    /// Where it is now, if the system tells.
+    pub fn folder(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        return std::fs::read_link(format!("/proc/{}/cwd", self.id?)).ok();
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     pub fn resize(&mut self, size: Size) {
         self.size = size;
         if let Some(terminal) = &self.terminal {
@@ -270,7 +278,10 @@ pub fn start(terminal: &Terminal, command: &Command) -> Result<Option<Started>, 
     if let Some(folder) = command.get_current_dir().filter(|folder| !folder.is_dir()) {
         return Err(failed(&format!("There is no folder {}.", folder.display())));
     }
-    let builder = builder(command);
+    let mut builder = builder(command);
+    if let Some(shell) = &terminal.shell {
+        lock(shell).prepare(command, &mut builder);
+    }
     let (news, told) = sync_channel(4);
     let id;
     {
@@ -389,7 +400,7 @@ fn show(
         };
         match next {
             Ok(News::Output(bytes)) => {
-                terminal.read(&bytes);
+                terminal.hear(&bytes);
                 // The lines of an editor are not output.
                 let full = lock(&terminal.screen).mode().contains(TermMode::ALT_SCREEN);
                 let complete = lines.read(&bytes);
@@ -448,7 +459,10 @@ mod tests {
             background: 0,
             basic: [0; 16],
         };
-        Terminal::with(palette, shell)
+        match shell {
+            true => Terminal::for_shell(palette, None),
+            false => Terminal::new(palette),
+        }
     }
 
     #[test]
@@ -536,6 +550,188 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Starts a real shell in a home of its own, and ends it when dropped.
+    #[cfg(unix)]
+    struct Real(Terminal);
+
+    #[cfg(unix)]
+    impl Real {
+        fn start(program: &str, home: &std::path::Path, kept: Option<crate::Kept>) -> Self {
+            let folder = kept.as_ref().map_or(home.to_owned(), |k| k.folder.clone());
+            let palette = terminal(false).screen.lock().unwrap().palette;
+            let terminal = Terminal::for_shell(palette, kept);
+            let mut command = Command::new(program);
+            command.current_dir(folder).env("HOME", home);
+            command.env("HISTFILE", home.join("history"));
+            command.env_remove("ZDOTDIR");
+            let started = terminal.start(&command).unwrap().unwrap();
+            thread::spawn(move || started.show(&mut |_| {}));
+            let this = Self(terminal);
+            this.wait("a prompt", |t| t.marks() > 0);
+            this
+        }
+
+        fn wait(&self, what: &str, done: impl Fn(&Terminal) -> bool) {
+            let limit = Instant::now() + Duration::from_secs(10);
+            while !done(&self.0) {
+                let text = self.0.text().join("\n");
+                assert!(Instant::now() < limit, "no {what}: {text}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Enters a command that ends, and waits for the next prompt.
+        fn enter(&self, text: &str) {
+            let marks = self.0.marks();
+            self.0.type_text(&format!("{text}\r"));
+            self.wait("end", |t| t.marks() == marks + 2);
+        }
+
+        fn kept(&self) -> crate::Kept {
+            self.0.kept().unwrap()
+        }
+
+        fn shows(&self, line: &str) -> bool {
+            self.0.text().iter().any(|other| other.trim_end() == line)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Real {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shells_go_on_after_a_restart() {
+        for program in ["bash", "zsh"] {
+            if Command::new(program).arg("--version").output().is_err() {
+                continue;
+            }
+            let home = std::env::temp_dir().join(format!("verso-{program}-{}", std::process::id()));
+            std::fs::create_dir_all(home.join("in it")).unwrap();
+            let home = std::fs::canonicalize(home).unwrap();
+            // What the reader has set up still counts.
+            let own = "PS1='ready> '\nmine() { echo \"my $1\"; }\nHISTSIZE=100 SAVEHIST=100\n";
+            std::fs::write(home.join(format!(".{program}rc")), own).unwrap();
+            std::fs::write(home.join("history"), "echo before\n").unwrap();
+
+            let shell = Real::start(program, &home, None);
+            shell.enter("mine own");
+            assert!(shell.shows("my own"));
+            shell.enter(r"cd 'in it'; printf '\033[31mred\033[0m \303\251\n'");
+            shell.enter("echo 'a\\b' \u{e9}\u{fc} ; echo \"don't\"");
+            shell.0.type_text("cat -\r");
+            shell.wait("cat", |t| t.kept().unwrap().running.is_some());
+            shell.0.type_text("typed\r");
+            shell.wait("answer", |t| {
+                t.text().iter().filter(|l| *l == "typed").count() == 2
+            });
+            let kept = shell.kept();
+            assert_eq!(kept.folder, home.join("in it"));
+            assert_eq!(kept.running.as_deref(), Some("cat -"));
+            assert_eq!(kept.commands.len(), 4, "{:?}", kept.commands);
+            assert_eq!(
+                kept.commands[2],
+                "echo 'a\\b' \u{e9}\u{fc} ; echo \"don't\""
+            );
+            assert!(kept.output.contains("\x1b[0;38;5;1mred\x1b[0m \u{e9}"));
+            drop(shell);
+
+            // It is there again, and one key starts what ran.
+            let shell = Real::start(program, &home, Some(kept.clone()));
+            assert!(shell.shows("my own") && shell.shows("typed"));
+            shell.wait("offer", |t| {
+                t.text()
+                    .iter()
+                    .any(|line| line.trim_end() == "ready> cat -")
+                    && t.text()
+                        .last()
+                        .is_some_and(|line| line.trim_end() == "ready> cat -")
+            });
+            assert_eq!(shell.kept(), kept);
+            let marks = shell.0.marks();
+            shell.0.type_text("\r");
+            shell.wait("cat again", |t| t.marks() == marks + 1);
+            assert_eq!(shell.kept().running.as_deref(), Some("cat -"));
+            shell.0.press_key(
+                "c",
+                None,
+                Held {
+                    control: true,
+                    ..Held::default()
+                },
+            );
+            shell.wait("prompt", |t| t.marks() == marks + 2);
+            shell.enter("pwd");
+            assert!(shell.shows(&home.join("in it").to_string_lossy()));
+            // After "pwd" and "cat -", twice, comes the one with the accents.
+            shell.enter(&"\x1b[A".repeat(4));
+            let kept = shell.kept();
+            assert_eq!(kept.commands.last(), Some(&kept.commands[2]));
+            shell.enter("history | grep -c 'echo [b]efore'");
+            assert!(shell.shows("1"), "{:?}", shell.0.text());
+            drop(shell);
+            std::fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    /// Only where it is installed. Windows comes with an older one.
+    #[cfg(unix)]
+    #[test]
+    fn powershell_goes_on_after_a_restart() {
+        if Command::new("pwsh").arg("-Version").output().is_err() {
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("verso-pwsh-{}", std::process::id()));
+        let own = home.join(".config").join("powershell");
+        std::fs::create_dir_all(&own).unwrap();
+        let home = std::fs::canonicalize(home).unwrap();
+        std::fs::write(
+            own.join("profile.ps1"),
+            "function prompt { 'ready> ' }\nfunction mine($a) { \"my $a\" }\n",
+        )
+        .unwrap();
+        let shell = Real::start("pwsh", &home, None);
+        shell.enter("mine own");
+        assert!(shell.shows("my own"));
+        shell.enter("$null = mkdir 'in it'; cd 'in it'; echo 'don''t'");
+        let marks = shell.0.marks();
+        shell.0.type_text("Start-Sleep 60\r");
+        shell.wait("sleep", |t| t.marks() == marks + 1);
+        let kept = shell.kept();
+        assert_eq!(kept.folder, home.join("in it"));
+        assert_eq!(kept.running.as_deref(), Some("Start-Sleep 60"));
+        drop(shell);
+
+        let shell = Real::start("pwsh", &home, Some(kept.clone()));
+        assert!(shell.shows("my own"));
+        shell.wait("offer", |t| {
+            let text = t.text();
+            text.last()
+                .is_some_and(|l| l.trim_end() == "ready> Start-Sleep 60")
+        });
+        let marks = shell.0.marks();
+        shell.0.type_text("\r");
+        shell.wait("sleep", |t| t.marks() == marks + 1);
+        shell.0.press_key(
+            "c",
+            None,
+            Held {
+                control: true,
+                ..Held::default()
+            },
+        );
+        shell.wait("prompt", |t| t.marks() == marks + 2);
+        shell.enter("\x1b[A\x1b[A");
+        let commands = shell.kept().commands;
+        assert_eq!(commands.last(), Some(&kept.commands[1]), "{commands:?}");
+        drop(shell);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn something_left_running_does_not_hold_it_up() {
         let started = Instant::now();

@@ -9,8 +9,9 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Osc52, TermMode};
-use alacritty_terminal::vte::ansi::{CursorShape, Processor, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, Processor, Rgb};
 use regex::RegexBuilder;
+use std::fmt::Write;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -291,6 +292,40 @@ impl Screen {
         lines
     }
 
+    /// The last lines as a terminal would be told to show them.
+    pub fn with_colors(&self, most: usize) -> String {
+        let grid = self.term.grid();
+        let wholes: Vec<_> = self.wholes().collect();
+        let used = wholes.iter().rposition(|line| !line.text.is_empty());
+        let wholes = &wholes[..used.map_or(0, |last| last + 1)];
+        let mut text = String::new();
+        for whole in &wholes[wholes.len().saturating_sub(most)..] {
+            let mut look = String::new();
+            for (start, point) in &whole.places {
+                // Without the spaces at the end.
+                if *start >= whole.text.len() {
+                    break;
+                }
+                let cell = &grid[*point];
+                let now = look_of(cell);
+                if now != look {
+                    text.push_str("\x1b[0");
+                    text.push_str(&now);
+                    text.push('m');
+                    look = now;
+                }
+                text.push(letter(cell));
+                text.extend(cell.zerowidth().into_iter().flatten());
+            }
+            if !look.is_empty() {
+                text.push_str("\x1b[0m");
+            }
+            text.push('\n');
+        }
+        text.truncate(text.trim_end_matches('\n').len());
+        text
+    }
+
     pub fn view(&self) -> View {
         let grid = self.term.grid();
         let offset = grid.display_offset();
@@ -523,6 +558,40 @@ impl Screen {
 }
 
 /// Whether a cell only stands for a part of a wide character.
+/// The numbers that stand for how a cell looks, each after a semicolon.
+fn look_of(cell: &Cell) -> String {
+    let mut look = String::new();
+    let mut add = |part: std::fmt::Arguments| {
+        // Writing to a string cannot fail.
+        let _ = look.write_fmt(part);
+    };
+    for (flag, number) in [
+        (Flags::BOLD, 1),
+        (Flags::DIM, 2),
+        (Flags::ITALIC, 3),
+        (Flags::UNDERLINE, 4),
+        (Flags::INVERSE, 7),
+        (Flags::HIDDEN, 8),
+        (Flags::STRIKEOUT, 9),
+    ] {
+        if cell.flags.contains(flag) {
+            add(format_args!(";{number}"));
+        }
+    }
+    for (color, base) in [(cell.fg, 38), (cell.bg, 48)] {
+        match color {
+            Color::Spec(Rgb { r, g, b }) => add(format_args!(";{base};2;{r};{g};{b}")),
+            Color::Indexed(index) => add(format_args!(";{base};5;{index}")),
+            // The others are what is used anyway.
+            Color::Named(name) if (name as usize) < 16 => {
+                add(format_args!(";{base};5;{}", name as usize));
+            }
+            Color::Named(_) => {}
+        }
+    }
+    look
+}
+
 fn is_filler(cell: &Cell) -> bool {
     let flags = Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
     cell.flags.intersects(flags)

@@ -127,7 +127,7 @@ impl Workspaces {
             };
             let free = |open: &Workspace| open.view.read(cx).can_leave(cx);
             if this.read(cx).open.iter().all(free) {
-                this.read(cx).save(cx);
+                this.update(cx, |this, cx| this.save(cx));
                 return true;
             }
             this.update(cx, |this, cx| {
@@ -162,11 +162,13 @@ impl Workspaces {
     }
 
     /// Writes what would be written soon, as closing the window ends that.
-    fn save(&self, cx: &App) {
+    fn save(&self, cx: &mut App) {
         for open in &self.open {
-            let view = open.view.read(cx);
-            view.chats.save(cx);
-            view.kept_frame.save();
+            open.view.update(cx, |view, cx| {
+                view.chats.save(cx);
+                view.kept_frame.save();
+                view.leave_shells();
+            });
         }
     }
 
@@ -585,7 +587,10 @@ impl Workspaces {
         // The one on screen cannot be removed.
         if let Some(index) = index.filter(|&index| index != self.current) {
             let view = self.open[index].view.clone();
-            view.update(cx, |view, cx| view.chats.close(cx));
+            view.update(cx, |view, cx| {
+                view.chats.close(cx);
+                view.forget_shells();
+            });
             self.open.remove(index);
             if index < self.current {
                 self.current -= 1;

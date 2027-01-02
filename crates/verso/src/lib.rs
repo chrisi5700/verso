@@ -52,6 +52,7 @@ mod runs;
 mod search;
 mod settings;
 mod settings_page;
+mod shells;
 mod sources;
 mod statistics;
 mod tabs;
