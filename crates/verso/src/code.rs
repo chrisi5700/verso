@@ -11,6 +11,7 @@ use crate::rendered::{Page, is_markdown};
 use crate::reviewed::Reviewed;
 use crate::runs::run_mark;
 use crate::theme::{self, line_height, rgb, ui};
+use crate::vers_view::is_vers;
 use crate::window::{
     Mode, VersoWindow, command_button, command_icon, count, ellipsis, focused_notice, fold_icon,
     icon, icon_segment, muted, segment, segments,
@@ -317,8 +318,8 @@ impl CodePane {
         let disk = after.exists.then(|| after.buffer.text().clone());
         let earlier = std::mem::replace(&mut self.disk, disk.clone());
         let Some(open) = self.document_mut() else {
-            // Changes are reviewed in the text.
-            self.rendered = document.blocks.is_empty();
+            // Changes are reviewed in the text, except for those of a house.
+            self.rendered = document.blocks.is_empty() || is_vers(&document.path().to_string());
             self.content = Content::Ready(Box::new(document));
             if self.document().is_some_and(|d| !d.after.exists) {
                 self.active = Side::Before;
@@ -514,7 +515,7 @@ impl CodePane {
         let document = self.document().filter(|d| d.after.exists);
         document.is_some_and(|d| {
             let path = d.path().to_string();
-            is_markdown(&path) || is_html(&path) || is_svg(&path)
+            is_markdown(&path) || is_html(&path) || is_svg(&path) || is_vers(&path)
         })
     }
 
@@ -856,6 +857,12 @@ impl CodePane {
                     .flex()
                     .flex_col()
                     .children(page)
+                    .into_any_element()
+            } else if self.is_vers() {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.vers_page(focus, cx))
                     .into_any_element()
             } else if self.is_svg() {
                 div()

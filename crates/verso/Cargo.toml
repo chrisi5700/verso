@@ -72,6 +72,7 @@ verso-review.workspace = true
 verso-run.workspace = true
 verso-syntax.workspace = true
 verso-terminal.workspace = true
+verso-vers.workspace = true
 verso-worktree.workspace = true
 unicode-width.workspace = true
 

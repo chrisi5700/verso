@@ -25,6 +25,7 @@ verso-review = { path = "crates/verso-review" }
 verso-run = { path = "crates/verso-run" }
 verso-syntax = { path = "crates/verso-syntax" }
 verso-terminal = { path = "crates/verso-terminal" }
+verso-vers = { path = "crates/verso-vers" }
 verso-worktree = { path = "crates/verso-worktree" }
 tempfile = "3"
 thiserror = "2"
@@ -57,6 +58,9 @@ opt-level = 1
 
 [profile.dev.package.verso-html]
 opt-level = 1
+
+[profile.dev.package.verso-vers]
+opt-level = 2
 
 [profile.dev.package.verso-mesh]
 opt-level = 3

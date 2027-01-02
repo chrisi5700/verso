@@ -7,6 +7,7 @@ use crate::markdown;
 use crate::media::{MediaView, is_svg};
 use crate::search::repo_path;
 use crate::theme::{self, rgb, ui};
+use crate::vers_view::{VersView, is_vers};
 use crate::window::{VersoWindow, warn};
 use gpui::{
     App, Context, Entity, FocusHandle, ImageSource, KeyDownEvent, ListOffset, SharedString, Window,
@@ -26,6 +27,7 @@ pub(crate) struct Page {
     shown: RefCell<Option<Arc<String>>>,
     html: html_view::Kept,
     pub svg: OnceCell<Entity<MediaView>>,
+    pub vers: OnceCell<Entity<VersView>>,
 }
 
 pub(crate) fn is_markdown(path: &str) -> bool {
@@ -82,6 +84,21 @@ impl CodePane {
     pub fn is_html(&self) -> bool {
         self.document()
             .is_some_and(|document| is_html(&document.path().to_string()))
+    }
+
+    pub fn is_vers(&self) -> bool {
+        self.document()
+            .is_some_and(|document| is_vers(&document.path().to_string()))
+    }
+
+    /// The house in a `.vers` file.
+    pub fn vers_page(
+        &self,
+        focus: &FocusHandle,
+        cx: &mut Context<VersoWindow>,
+    ) -> Entity<VersView> {
+        let new = || cx.new(|_| VersView::new(focus.clone()));
+        self.page.vers.get_or_init(new).clone()
     }
 
     pub fn is_svg(&self) -> bool {

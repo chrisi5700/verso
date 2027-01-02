@@ -284,6 +284,15 @@ A phone follows the chats over the user's Tailscale network
       commits that were squashed can be left behind.
 - [x] Try creating, commenting and merging on a real GitHub repository.
 
+## Vers
+
+A small world in which agents can be watched.
+
+- [x] An empty `.vers` file shows the house, where everybody plays what agents
+      will do. Decide with this whether the look is worth going on.
+- [ ] Show the chats that are open, with a click that leads there.
+- [ ] Settings > Vers file, for one that is outside of all projects.
+
 ## From the review of 27 December 2026
 
 Found by an agent by reading. The serious ones are fixed. These are likely:

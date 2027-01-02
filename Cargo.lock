@@ -9109,6 +9109,7 @@ dependencies = [
  "verso-run",
  "verso-syntax",
  "verso-terminal",
+ "verso-vers",
  "verso-worktree",
 ]
 
@@ -9314,6 +9315,14 @@ dependencies = [
  "rustix",
  "serde",
  "verso-core",
+]
+
+[[package]]
+name = "verso-vers"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "rayon",
 ]
 
 [[package]]

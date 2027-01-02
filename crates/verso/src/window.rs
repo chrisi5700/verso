@@ -2338,6 +2338,7 @@ pub(crate) fn file_icon(name: &str) -> gpui::Svg {
         "stl" | "obj" | "glb" | "gltf" | "ply" | "3mf" | "step" | "stp" | "iges" | "igs" => {
             ("file-box", theme::LITERAL)
         }
+        "vers" => ("house", theme::LITERAL),
         "lock" => ("file-lock", theme::LINE_NUMBER),
         _ if name.starts_with('.') => ("file-cog", theme::LINE_NUMBER),
         _ => ("file", theme::LINE_NUMBER),
