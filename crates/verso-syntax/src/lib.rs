@@ -101,9 +101,9 @@ impl Language {
         let extension = path.extension().and_then(|extension| extension.to_str());
         match extension.unwrap_or("").to_ascii_lowercase().as_str() {
             "rs" => Some(Self::Rust),
-            // C is close enough to C++ for colours and function ranges.
+            // C and Metal are close enough to C++ for colours and function ranges.
             "c" | "cc" | "cpp" | "cppm" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp"
-            | "ixx" => Some(Self::Cpp),
+            | "ixx" | "metal" => Some(Self::Cpp),
             _ => Grammar::for_path(path).map(Self::Other),
         }
     }

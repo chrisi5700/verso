@@ -33,9 +33,9 @@ macro_rules! grammars {
 }
 
 grammars! {
-    Bash CMake CSharp Containerfile Css Diff Go Html Ini Java JavaScript Json Kotlin Lua Make
-    Markdown MarkdownInline Php PowerShell Proto Python Ruby Scss Sql Swift Toml Tsx TypeScript
-    Xml Yaml Zig
+    Bash CMake CSharp Containerfile Css Diff Glsl Go Hlsl Html Ini Java JavaScript Json Kotlin Lua
+    Make Markdown MarkdownInline Php PowerShell Proto Python Ruby Scss Slang Sql Swift Toml Tsx
+    TypeScript Wgsl Xml Yaml Zig
 }
 
 /// What a grammar crate offers.
@@ -120,7 +120,12 @@ impl Grammar {
             "dockerfile" | "containerfile" => Self::Containerfile,
             "css" => Self::Css,
             "diff" | "patch" => Self::Diff,
+            "glsl" | "vert" | "frag" | "geom" | "tesc" | "tese" | "comp" | "rgen" | "rchit"
+            | "rahit" | "rmiss" | "rint" | "rcall" | "vsh" | "fsh" | "gsh" | "glslv" | "glslf" => {
+                Self::Glsl
+            }
             "go" => Self::Go,
+            "hlsl" | "hlsli" | "fx" | "fxh" | "usf" | "ush" | "cginc" | "compute" => Self::Hlsl,
             // Components are pages with scripts and styles, more or less.
             "html" | "htm" | "xhtml" | "vue" | "svelte" => Self::Html,
             "ini" | "cfg" | "conf" | "desktop" | "service" | "socket" | "timer" | "properties" => {
@@ -140,11 +145,14 @@ impl Grammar {
             "py" | "pyi" | "pyw" => Self::Python,
             "rb" | "rake" | "gemspec" | "ru" => Self::Ruby,
             "scss" => Self::Scss,
+            "slang" | "slangh" => Self::Slang,
             "sql" => Self::Sql,
             "swift" => Self::Swift,
             "toml" => Self::Toml,
             "tsx" => Self::Tsx,
             "ts" | "mts" | "cts" => Self::TypeScript,
+            // WESL is WGSL with imports and conditions.
+            "wgsl" | "wesl" => Self::Wgsl,
             "xml" | "svg" | "xsd" | "xsl" | "xslt" | "xaml" | "axaml" | "plist" | "csproj"
             | "fsproj" | "vcxproj" | "props" | "targets" | "resx" | "ui" | "qrc" | "rss"
             | "atom" => Self::Xml,
@@ -193,10 +201,15 @@ impl Grammar {
             },
             Self::Css => data(tree_sitter_css::LANGUAGE, tree_sitter_css::HIGHLIGHTS_QUERY),
             Self::Diff => source(tree_sitter_diff::LANGUAGE, &[DIFF]),
+            Self::Glsl => source(
+                tree_sitter_glsl::LANGUAGE_GLSL,
+                &[tree_sitter_glsl::HIGHLIGHTS_QUERY, GLSL_WORDS],
+            ),
             Self::Go => source(
                 tree_sitter_go::LANGUAGE,
                 &[tree_sitter_go::HIGHLIGHTS_QUERY],
             ),
+            Self::Hlsl => source(tree_sitter_hlsl::LANGUAGE_HLSL, &[HLSL]),
             Self::Html => Source {
                 injections: tree_sitter_html::INJECTIONS_QUERY,
                 ..source(
@@ -279,6 +292,7 @@ impl Grammar {
                     ],
                 )
             },
+            Self::Slang => source(tree_sitter_slang::LANGUAGE_SLANG, &[HLSL, SLANG]),
             Self::Sql => source(
                 tree_sitter_sequel::LANGUAGE,
                 &[tree_sitter_sequel::HIGHLIGHTS_QUERY],
@@ -305,6 +319,10 @@ impl Grammar {
                     tree_sitter_javascript::HIGHLIGHT_QUERY,
                     tree_sitter_typescript::HIGHLIGHTS_QUERY,
                 ],
+            ),
+            Self::Wgsl => source(
+                tree_sitter_wesl::LANGUAGE,
+                &[tree_sitter_wesl::HIGHLIGHTS_QUERY],
             ),
             Self::Xml => data(
                 tree_sitter_xml::LANGUAGE_XML,
@@ -646,6 +664,73 @@ const KOTLIN: &str = r##"
 (call_expression . (navigation_expression (identifier) @function .))
 "##;
 
+/// The grammar's own query marks these as types, and leaves some out.
+const GLSL_WORDS: &str = r##"
+[
+  "in" "out" "inout" "uniform" "shared" "layout" "attribute" "varying" "buffer" "coherent"
+  "readonly" "writeonly" "precision" "highp" "mediump" "lowp" "centroid" "sample" "patch"
+  "smooth" "flat" "noperspective" "invariant" "precise" "restrict" "#elifdef" "#elifndef"
+  "defined"
+] @keyword
+[(true) (false)] @boolean
+((identifier) @keyword (#any-of? @keyword "discard" "demote"))
+((identifier) @variable.builtin (#match? @variable.builtin "^gl_"))
+"##;
+
+/// The grammar brings no query. That of Slang extends it.
+const HLSL: &str = r##"
+[
+  "break" "case" "cbuffer" "class" "const" "constexpr" "continue" "default" "defined" "discard"
+  "do" "else" "enum" "export" "extern" "for" "goto" "if" "in" "inline" "inout" "namespace"
+  "operator" "out" "private" "protected" "public" "register" "return" "sizeof" "static" "struct"
+  "switch" "template" "typedef" "typename" "union" "using" "virtual" "volatile" "while"
+  "#define" "#elif" "#elifdef" "#elifndef" "#else" "#endif" "#if" "#ifdef" "#ifndef" "#include"
+] @keyword
+[(qualifiers) (preproc_directive) (this)] @keyword
+[(true) (false)] @boolean
+(null) @constant.builtin
+(comment) @comment
+[(string_literal) (raw_string_literal) (system_lib_string) (char_literal)] @string
+(number_literal) @number
+[(type_identifier) (primitive_type) (sized_type_specifier) (namespace_identifier)] @type
+(cbuffer_specifier name: (_) @type)
+(attribute name: (_) @attribute)
+((identifier) @constant (#match? @constant "^[A-Z][A-Z0-9_]+$"))
+(function_declarator declarator: [(identifier) (field_identifier)] @function)
+(function_declarator declarator: (qualified_identifier name: (identifier) @function))
+(call_expression function: (identifier) @function)
+(call_expression function: (field_expression field: (field_identifier) @function))
+(call_expression function: (qualified_identifier name: (identifier) @function))
+(template_function name: (identifier) @function)
+(template_method name: (field_identifier) @function)
+(preproc_function_def name: (identifier) @function)
+(semantics (identifier) @attribute)
+; What a field is for looks like its width in bits.
+(bitfield_clause (identifier) @attribute)
+(semantics (call_expression
+  function: (identifier) @keyword
+  arguments: (argument_list (identifier) @attribute)))
+(hlsl_attribute (identifier) @attribute)
+(hlsl_attribute (call_expression function: (identifier) @attribute))
+; A buffer with a register is not known to the grammar, which sees a variable.
+(declaration
+  type: (type_identifier) @keyword
+  declarator: (identifier) @type
+  (#any-of? @keyword "cbuffer" "tbuffer"))
+(function_definition
+  type: (type_identifier) @keyword
+  declarator: (identifier) @type
+  (#any-of? @keyword "cbuffer" "tbuffer"))
+"##;
+
+const SLANG: &str = r##"
+[
+  "This" "__exported" "__init" "__subscript" "as" "associatedtype" "dyn" "extension" "get"
+  "import" "interface" "is" "let" "module" "property" "set" "some" "var" "where"
+] @keyword
+(interface_requirements (identifier) @type)
+"##;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,6 +804,21 @@ mod tests {
                 &[("-a", Removed), ("+b", Added)],
             ),
             (
+                "a.frag",
+                "#version 450\nlayout(location = 0) in vec3 a;\nvoid main() { gl_FragDepth = b(a); discard; } // c",
+                &[
+                    ("#version", Keyword),
+                    ("layout", Keyword),
+                    ("in", Keyword),
+                    ("vec3", Type),
+                    ("main", Function),
+                    ("gl_FragDepth", Keyword),
+                    ("b", Function),
+                    ("discard", Keyword),
+                    ("// c", Comment),
+                ],
+            ),
+            (
                 "a.go",
                 "func a(b string) { c.D(1) }",
                 &[
@@ -726,6 +826,23 @@ mod tests {
                     ("a", Function),
                     ("string", Type),
                     ("D", Function),
+                ],
+            ),
+            (
+                "a.hlsl",
+                "cbuffer Ab : register(b0) { float4x4 c; };\nstruct H { float3 i : NORMAL; };\nfloat4 d(float2 e : TEXCOORD0) : SV_Target { return f.Sample(g, e) * 2.0; }",
+                &[
+                    ("cbuffer", Keyword),
+                    ("Ab", Type),
+                    ("register", Keyword),
+                    ("b0", Type),
+                    ("float4", Type),
+                    ("d", Function),
+                    ("return", Keyword),
+                    ("NORMAL", Type),
+                    ("SV_Target", Type),
+                    ("Sample", Function),
+                    ("2.0", Number),
                 ],
             ),
             (
@@ -824,6 +941,19 @@ mod tests {
                 &[("@mixin", Keyword), ("color", Function), ("// b", Comment)],
             ),
             (
+                "a.slang",
+                "import a;\ninterface IB { float c(); }\n[shader(\"vertex\")]\nfloat4 d(float2 e) { let f = g(e); return f; }",
+                &[
+                    ("import", Keyword),
+                    ("interface", Keyword),
+                    ("IB", Type),
+                    ("\"vertex\"", Literal),
+                    ("d", Function),
+                    ("let", Keyword),
+                    ("g", Function),
+                ],
+            ),
+            (
                 "a.sql",
                 "SELECT count(*) FROM a WHERE b = 'c'",
                 &[("SELECT", Keyword), ("count", Function), ("'c'", Literal)],
@@ -851,6 +981,20 @@ mod tests {
                     ("Ab", Type),
                     ("number", Type),
                     ("d", Function),
+                ],
+            ),
+            (
+                "a.wgsl",
+                "const a = 1u;\n@vertex fn b(c: vec4<f32>) -> vec3f { return d(c); } // e",
+                &[
+                    ("const", Keyword),
+                    ("1u", Number),
+                    ("fn", Keyword),
+                    ("b", Function),
+                    ("vec4", Type),
+                    ("f32", Type),
+                    ("d", Function),
+                    ("// e", Comment),
                 ],
             ),
             (

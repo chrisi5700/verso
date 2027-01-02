@@ -2322,7 +2322,8 @@ pub(crate) fn file_icon(name: &str) -> gpui::Svg {
     let (name, color) = match extension.to_ascii_lowercase().as_str() {
         "rs" | "c" | "cc" | "cpp" | "cxx" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java"
         | "cs" | "swift" | "kt" | "kts" | "lua" | "rb" | "zig" | "php" | "sql" | "proto"
-        | "mjs" | "cjs" => ("file-code", theme::ACCENT),
+        | "mjs" | "cjs" | "wgsl" | "wesl" | "glsl" | "vert" | "frag" | "geom" | "tesc" | "tese"
+        | "comp" | "hlsl" | "hlsli" | "slang" | "metal" => ("file-code", theme::ACCENT),
         "h" | "hh" | "hpp" | "hxx" | "inl" | "ipp" => ("file-code", theme::KEYWORD),
         "html" | "htm" | "css" | "scss" | "xml" | "vue" | "svelte" => ("file-code", theme::REMOVED),
         "json" | "toml" | "yaml" | "yml" | "ini" | "cmake" | "mk" => {
