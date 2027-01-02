@@ -32,6 +32,10 @@ takes. Its `id` is the name of the file.
 
        cargo run -p verso-vers --example picture -- out previews
 
+   Or a large one of a single item:
+
+       cargo run -p verso-vers --example picture -- out preview chair
+
    And this one shows a place with somebody who reads, after 20 seconds:
 
        cargo run -p verso-vers --example picture -- out - house evening 1400x1000 claude:read 20

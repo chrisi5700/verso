@@ -3,7 +3,7 @@
 //! <guests> <second>...`
 //!
 //! `picture <folder> previews` saves one of everything in the catalog, as in
-//! the shop.
+//! the shop, and `picture <folder> preview <id>` a large one of an item.
 //!
 //! Guests are such as `claude:read,codex:ask,claude:queue1`. One with a `+`
 //! in front works for the one before it.
@@ -59,10 +59,9 @@ fn save(picture: &[u8], [width, height]: [usize; 2], path: &str) {
     image.save(path).expect("saved");
 }
 
-/// All of them in one picture, in the order of the catalog.
-fn previews(folder: &str) {
-    const EACH: usize = 220;
-    const ROW: usize = 9;
+/// All of them in one picture, in the order of the catalog, or only one.
+fn previews(folder: &str, only: Option<&str>) {
+    let (each, in_row) = if only.is_some() { (800, 1) } else { (220, 9) };
     let library = Library::load(&Files::new()).expect("models");
     let surface = Surface::new().expect("a graphics card");
     let painter = Painter::new(surface.device(), surface.queue(), Surface::FORMAT, &library)
@@ -79,27 +78,30 @@ fn previews(folder: &str) {
     });
     let worn: Vec<(Kind, Look)> = worn.collect();
     all.extend(worn.iter().map(|(kind, look)| Preview::Worn(*kind, look)));
-    let high = all.len().div_ceil(ROW) * EACH;
-    let mut sheet = vec![0; ROW * EACH * high * 4];
+    if let Some(only) = only {
+        all = vec![Preview::Thing(only)];
+    }
+    let high = all.len().div_ceil(in_row) * each;
+    let mut sheet = vec![0; in_row * each * high * 4];
     let start = Instant::now();
     for (index, what) in all.into_iter().enumerate() {
-        let made = View::preview(&painter, &library, what, [EACH; 2]);
+        let made = View::preview(&painter, &library, what, [each; 2]);
         let (view, scene) = made.expect("a preview");
-        let picture = surface.picture([EACH; 2], |encoder, texture| {
+        let picture = surface.picture([each; 2], |encoder, texture| {
             view.draw(&painter, &scene, 1., under, encoder, texture);
         });
         let picture = picture.expect("a picture");
-        let (left, top) = (index % ROW * EACH, index / ROW * EACH);
-        for (y, row) in picture.chunks(EACH * 4).enumerate() {
-            let at = ((top + y) * ROW * EACH + left) * 4;
-            sheet[at..at + EACH * 4].copy_from_slice(row);
+        let (left, top) = (index % in_row * each, index / in_row * each);
+        for (y, row) in picture.chunks(each * 4).enumerate() {
+            let at = ((top + y) * in_row * each + left) * 4;
+            sheet[at..at + each * 4].copy_from_slice(row);
         }
     }
     println!("previews in {:?}", start.elapsed());
     save(
         &sheet,
-        [ROW * EACH, high],
-        &format!("{folder}/previews.png"),
+        [in_row * each, high],
+        &format!("{folder}/{}.png", only.unwrap_or("previews")),
     );
 }
 
@@ -108,7 +110,12 @@ fn main() {
     if let [folder, what] = &args[..]
         && what == "previews"
     {
-        return previews(folder);
+        return previews(folder, None);
+    }
+    if let [folder, what, id] = &args[..]
+        && what == "preview"
+    {
+        return previews(folder, Some(id));
     }
     let [folder, world, place, mood, size, guests, times @ ..] = &args[..] else {
         panic!("see the top of this file");
