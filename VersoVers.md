@@ -258,7 +258,7 @@ The IDE remembers the selected file path as a personal setting. Only the selecte
 
 ### How it is drawn
 
-- Models are .glb files and shaders are .wgsl files, both in `crates/verso-vers`. Blender and Verso open the models. Each item, garment, building and work of art is a file of its own, with an entry in `models/catalog.toml`. `models/README.md` says how to change and add them.
+- Models are .glb files and shaders are .wgsl files, both in `crates/verso-vers`. Blender and Verso open the models. Each item, garment, building and work of art is a file of its own, with an entry in `models/catalog.toml`. `models/README.md` says how to change and add them. With `VERSO_VERS` set to the folder of the crate, models and shaders are read again whenever they are saved.
 - The graphics card draws. GPUI cannot show a texture of ours on Linux and Windows yet, so each picture is copied back. Only `surface.rs` knows about that.
 - What happens is plain functions that fill plain lists: parts that are drawn, and bodies that throw shadows. There are no objects with behaviour and no library for it.
 

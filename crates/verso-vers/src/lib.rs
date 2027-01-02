@@ -15,6 +15,7 @@
 mod bake;
 mod cast;
 mod catalog;
+mod files;
 mod home;
 mod library;
 mod life;
@@ -30,6 +31,7 @@ mod view;
 
 pub use cast::{Kind, Look};
 pub use catalog::{Art, Catalog, Item, On, PlaceInfo, Placed, Slot, Wear};
+pub use files::Files;
 pub use home::{Counted, Exhibit, Home, Piece, Shown, Until, name_of, turned};
 pub use library::{Library, catalog};
 pub use life::{Doing, Guest, HOUSE, Life, Live, Seen};

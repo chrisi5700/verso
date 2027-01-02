@@ -1,6 +1,7 @@
 //! Draws a scene with the shaders, into any texture on any device.
 
 use crate::bake::Bake;
+use crate::files::Files;
 use crate::library::Library;
 use crate::light::{Eye, SUN, Stage};
 use crate::model::Face;
@@ -56,12 +57,13 @@ struct Step<'a> {
 }
 
 impl Step<'_> {
-    fn pipeline(&self, device: &Device, format: TextureFormat) -> RenderPipeline {
-        let source = [include_str!("../shaders/common.wgsl"), self.shader].concat();
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(self.fragment),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+    fn pipeline(
+        &self,
+        files: &Files,
+        device: &Device,
+        format: TextureFormat,
+    ) -> Result<RenderPipeline, String> {
+        let module = compile(files, device, self.shader)?;
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: self.layouts,
@@ -72,37 +74,63 @@ impl Step<'_> {
             blend: None,
             write_mask: self.writes,
         };
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(self.fragment),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some(self.vertex),
-                compilation_options: Default::default(),
-                buffers: self.buffers,
-            },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(self.keeps_depth),
-                depth_compare: Some(self.compare),
-                stencil: Default::default(),
-                bias: Default::default(),
+        Ok(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(self.fragment),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(self.vertex),
+                    compilation_options: Default::default(),
+                    buffers: self.buffers,
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(self.keeps_depth),
+                    depth_compare: Some(self.compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(self.fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(target)],
+                }),
+                multiview_mask: None,
+                cache: None,
             }),
-            multisample: wgpu::MultisampleState {
-                count: SAMPLES,
-                ..Default::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(self.fragment),
-                compilation_options: Default::default(),
-                targets: &[Some(target)],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+        )
     }
+}
+
+/// Fails if the shader has a mistake, and says in which line.
+pub fn compile(files: &Files, device: &Device, name: &str) -> Result<wgpu::ShaderModule, String> {
+    let (code, common) = files.shader(name);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(name),
+        source: wgpu::ShaderSource::Wgsl(code.into()),
+    });
+    let info = pollster::block_on(module.get_compilation_info());
+    let mut mistakes = info.messages.into_iter();
+    let mistake = mistakes.find(|found| found.message_type == wgpu::CompilationMessageType::Error);
+    let Some(mistake) = mistake else {
+        return Ok(module);
+    };
+    let place = match mistake.location {
+        Some(at) if at.line_number >= common => {
+            let line = at.line_number - common + 1;
+            format!("common.wgsl:{line}:{}", at.line_position)
+        }
+        Some(at) => format!("{name}.wgsl:{}:{}", at.line_number, at.line_position),
+        None => format!("{name}.wgsl"),
+    };
+    Err(format!("{place}: {}", mistake.message))
 }
 
 /// What a shader is given, one after the other.
@@ -147,8 +175,30 @@ pub fn group(
 }
 
 impl Painter {
-    /// Draws into textures of this device and format. Takes a moment.
-    pub fn new(device: &Device, queue: &Queue, format: TextureFormat, library: &Library) -> Self {
+    /// Draws into textures of this device and format. Takes a moment. Fails
+    /// if there is a mistake in a shader.
+    pub fn new(
+        device: &Device,
+        queue: &Queue,
+        format: TextureFormat,
+        library: &Library,
+    ) -> Result<Self, String> {
+        let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let painter = Self::build(device, queue, format, library);
+        match pollster::block_on(errors.pop()) {
+            // A mistake in a shader says more than what it leads to.
+            Some(error) => painter.and(Err(error.to_string())),
+            None => painter,
+        }
+    }
+
+    fn build(
+        device: &Device,
+        queue: &Queue,
+        format: TextureFormat,
+        library: &Library,
+    ) -> Result<Self, String> {
+        let files = &library.files;
         let list = |ty| BindingType::Buffer {
             ty,
             has_dynamic_offset: false,
@@ -173,7 +223,7 @@ impl Painter {
         ];
         let all = layouts.each_ref().map(Some);
         let still = Step {
-            shader: include_str!("../shaders/still.wgsl"),
+            shader: "still",
             vertex: "everywhere",
             fragment: "color",
             layouts: &all,
@@ -202,7 +252,7 @@ impl Painter {
             })
         };
         let parts = Step {
-            shader: include_str!("../shaders/parts.wgsl"),
+            shader: "parts",
             vertex: "place",
             fragment: "color",
             layouts: &all[..1],
@@ -221,22 +271,22 @@ impl Painter {
             corners.extend(faces.iter().flat_map(corners_of));
             meshes_at.push(from..corners.len() as u32);
         }
-        Self {
-            still: still.pipeline(device, format),
-            nears: nears.pipeline(device, format),
-            parts: parts.pipeline(device, format),
+        Ok(Self {
+            still: still.pipeline(files, device, format)?,
+            nears: nears.pipeline(files, device, format)?,
+            parts: parts.pipeline(files, device, format)?,
             corners: device.create_buffer_init(&BufferInitDescriptor {
                 label: Some("corners"),
                 contents: bytemuck::cast_slice(&corners),
                 usage: BufferUsages::VERTEX,
             }),
             meshes: meshes_at,
-            bake: Bake::new(device, &layouts[0]),
+            bake: Bake::new(files, device, &layouts[0])?,
             layouts,
             format,
             device: device.clone(),
             queue: queue.clone(),
-        }
+        })
     }
 
     /// Works out the light for this size.
@@ -462,18 +512,14 @@ fn shadow(eye: &Eye, body: &Body) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    use crate::files::Files;
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 
     /// Says what is wrong and where, which the graphics card does not.
     #[test]
     fn shaders_are_valid() {
-        let common = include_str!("../shaders/common.wgsl");
-        for shader in [
-            include_str!("../shaders/still.wgsl"),
-            include_str!("../shaders/parts.wgsl"),
-            include_str!("../shaders/light.wgsl"),
-        ] {
-            let source = [common, shader].concat();
+        for shader in ["still", "parts", "light"] {
+            let (source, _) = Files::default().shader(shader);
             let module = naga::front::wgsl::parse_str(&source);
             let module = module.unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
             let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());

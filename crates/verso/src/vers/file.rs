@@ -76,7 +76,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("home.vers");
         std::fs::write(&path, "timber = 5\n").unwrap();
-        let catalog = verso_vers::catalog().unwrap();
+        let catalog = verso_vers::catalog(&Default::default()).unwrap();
         let (first, _) = read(&path, &catalog).unwrap();
         let locks = folder.path().join("locks");
         let add = |by: u64| {

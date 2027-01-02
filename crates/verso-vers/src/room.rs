@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn the_way_goes_around_furniture() {
-        let library = Library::load().unwrap();
+        let library = Library::load(&Default::default()).unwrap();
         let home = Home::read("", &library.catalog, 1).unwrap();
         let room = Room::new(&library, &home, "house").unwrap();
         assert!(room.is_free(room.door));
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn furniture_stays_out_of_the_way() {
-        let library = Library::load().unwrap();
+        let library = Library::load(&Default::default()).unwrap();
         let home = Home::read("", &library.catalog, 1).unwrap();
         let room = Room::new(&library, &home, "house").unwrap();
         let refuses = |item: &str, at, turn, instead| {

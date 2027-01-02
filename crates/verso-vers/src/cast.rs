@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn nobody_sinks_into_the_ground() {
-        let meshes = meshes().unwrap();
+        let meshes = meshes(&Default::default()).unwrap();
         for kind in [Kind::Claudlet, Kind::Dot] {
             for step in 0..20 {
                 for (tall, size) in [(1., 1.), (0.8, 1.), (1.2, 0.4)] {

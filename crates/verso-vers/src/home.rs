@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn a_world_is_written_and_read_again() {
-        let catalog = catalog().unwrap();
+        let catalog = catalog(&Default::default()).unwrap();
         let mut home = Home::read("", &catalog, 7).unwrap();
         assert_eq!(home.began, 7);
         assert!(!home.pieces("house").is_empty());
@@ -398,7 +398,7 @@ mod tests {
             time = 20
             near = ["10 sam@example.com", "20 sam@example.com"]
         "#;
-        let home = Home::read(text, &catalog().unwrap(), 7).unwrap();
+        let home = Home::read(text, &catalog(&Default::default()).unwrap(), 7).unwrap();
         let until = &home.counted.repositories[&name_of("/home/sam/project")];
         assert_eq!((until.from, until.time), (5, 20));
         assert_eq!(until.near, BTreeSet::from([10, 20]));
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn only_what_is_paid_for_is_there() {
-        let catalog = catalog().unwrap();
+        let catalog = catalog(&Default::default()).unwrap();
         let mut home = Home::read("", &catalog, 7).unwrap();
         let bought = catalog.items.iter().find(|item| item.price > 0).unwrap();
         home.timber = bought.price;
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_pull_request_keeps_its_art() {
-        let catalog = catalog().unwrap();
+        let catalog = catalog(&Default::default()).unwrap();
         let mut home = Home::read("", &catalog, 7).unwrap();
         let one = |title: &str| Exhibit {
             key: "github.com/a/b#1".into(),

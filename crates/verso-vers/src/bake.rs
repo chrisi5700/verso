@@ -1,8 +1,9 @@
 //! Works out the light on what never moves, for every pixel of the picture.
 //! `light.wgsl` does it, and this hands out the work.
 
+use crate::files::Files;
 use crate::light::Stage;
-use crate::paint::{group, layout, texture};
+use crate::paint::{compile, group, layout, texture};
 use crate::space::V;
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 use wgpu::{
@@ -45,7 +46,7 @@ pub struct Bake {
 }
 
 impl Bake {
-    pub fn new(device: &Device, view: &BindGroupLayout) -> Self {
+    pub fn new(files: &Files, device: &Device, view: &BindGroupLayout) -> Result<Self, String> {
         let buffer = |ty| BindingType::Buffer {
             ty,
             has_dynamic_offset: false,
@@ -65,14 +66,7 @@ impl Bake {
             layout("samples", &[write; 3]),
             layout("lights", &textures),
         ];
-        let source = [
-            include_str!("../shaders/common.wgsl"),
-            include_str!("../shaders/light.wgsl"),
-        ];
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("light"),
-            source: wgpu::ShaderSource::Wgsl(source.concat().into()),
-        });
+        let module = compile(files, device, "light")?;
         let [world, samples, lights] = layouts.each_ref().map(Some);
         let whole = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
@@ -92,14 +86,14 @@ impl Bake {
                 cache: None,
             })
         };
-        Self {
+        Ok(Self {
             look: step("look", 1.),
             shine: step("shine", 1.),
             fill: step("fill", 1.),
             calm: [1., 2., 4.].map(|apart| step("calm", apart)),
             gather: step("gather", 1.),
             layouts,
-        }
+        })
     }
 
     /// Returns what `still.wgsl` needs. The graphics card may still be busy

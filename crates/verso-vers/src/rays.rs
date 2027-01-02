@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn the_nearest_face_is_found() {
         // Two balls above each other.
-        let ball = &meshes().unwrap()[Mesh::Dot as usize];
+        let ball = &meshes(&Default::default()).unwrap()[Mesh::Dot as usize];
         let mut faces = ball.clone();
         faces.extend(ball.iter().map(|face| Face {
             corners: face.corners.map(|corner| corner - UP * 5.),

@@ -1,6 +1,6 @@
 //! Reads the models. They are `.glb` files, which Blender and Verso open too.
 
-use crate::library::file;
+use crate::files::Files;
 use crate::space::{Place, V};
 use gltf::{Gltf, Node};
 use std::collections::HashMap;
@@ -191,14 +191,16 @@ const MESHES: [(&str, &str); 36] = [
 ];
 
 /// The faces of each `Mesh`, in their order.
-pub fn meshes() -> Result<Vec<Vec<Face>>, String> {
+pub fn meshes(from: &Files) -> Result<Vec<Vec<Face>>, String> {
     let mut files: HashMap<&str, Vec<Thing>> = HashMap::new();
     let find = |(name, part): (&'static str, &str)| {
         let things = match files.entry(name) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(new) => {
-                let path = format!("cast/{name}.glb");
-                let bytes = file(&path).ok_or_else(|| format!("{path} is missing"))?;
+                let path = format!("models/cast/{name}.glb");
+                let bytes = from
+                    .read(&path)
+                    .ok_or_else(|| format!("{path} is missing"))?;
                 new.insert(read(&bytes).map_err(|error| format!("{path}: {error}"))?)
             }
         };
@@ -215,7 +217,7 @@ mod tests {
 
     #[test]
     fn every_mesh_is_in_the_files() {
-        let meshes = meshes().unwrap();
+        let meshes = meshes(&Files::default()).unwrap();
         assert!(meshes.iter().all(|faces| !faces.is_empty()));
         assert_eq!(meshes.len(), Mesh::TileTaken as usize + 1);
         assert_eq!(MESHES[Mesh::Book as usize].1, "book");
@@ -223,7 +225,7 @@ mod tests {
 
     #[test]
     fn surfaces_face_outwards() {
-        for face in meshes().unwrap().into_iter().flatten() {
+        for face in meshes(&Files::default()).unwrap().into_iter().flatten() {
             let [a, b, c] = face.corners;
             let across = (b - a).cross(c - a);
             assert!(across.dot(face.normals[0]) > -1e-3, "{face:?}");

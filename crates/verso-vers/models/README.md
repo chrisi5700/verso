@@ -19,12 +19,16 @@ takes. Its `id` is the name of the file.
 
 1. Open the file in Blender, change it, and export over it as glTF Binary with
    "+Y Up" and "Apply Modifiers".
-2. Look at it. This works without building Verso again:
+2. Look at it. Started like this, Verso shows models, `catalog.toml` and the
+   shaders (`../shaders`) again as soon as they are saved, without being built
+   or started again:
 
-       VERSO_VERS_MODELS=$PWD/crates/verso-vers/models cargo run --release
+       VERSO_VERS=crates/verso-vers cargo run --release
 
-   Files are read when the first world opens, so start Verso again for the next
-   change. This one only saves a picture of each, as in the shop:
+   If there is a mistake in one, it says so and goes on with what it had. What
+   a shader is given comes from the code, so new inputs need a build.
+
+   This one only saves a picture of each model, as in the shop:
 
        cargo run -p verso-vers --example picture -- out previews
 

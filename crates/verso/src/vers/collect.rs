@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn everything_counts_once() {
-        let catalog = verso_vers::catalog().unwrap();
+        let catalog = verso_vers::catalog(&Default::default()).unwrap();
         let mut home = Home::read("", &catalog, NOW).unwrap();
         let (timber, stardust) = (home.timber, home.stardust);
         // One is too old, and one is there twice after a rebase.

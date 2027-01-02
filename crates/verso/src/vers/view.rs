@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use verso_vers::{
-    Exhibit, Ghost, HOUSE, Home, Kind, Library, Life, Live, Look, Mood, On, Painter, Piece, Placed,
-    Room, Seen, Slot, Surface, View, turned,
+    Exhibit, Files, Ghost, HOUSE, Home, Kind, Library, Life, Live, Look, Mood, On, Painter, Piece,
+    Placed, Room, Seen, Slot, Surface, View, turned,
 };
 
 /// Time between two pictures.
@@ -53,17 +53,21 @@ struct Wish {
 
 /// Our connection to the graphics card, and the models in it.
 pub(super) struct Card {
-    pub surface: Surface,
+    pub surface: Arc<Surface>,
     pub painter: Painter,
     pub library: Arc<Library>,
 }
 
 impl Card {
-    fn new() -> Result<Self, String> {
-        let library = library()?;
-        let surface = Surface::new()?;
+    /// Uses `surface` if there is one already.
+    fn new(files: &Files, stamp: u64, surface: Option<Arc<Surface>>) -> Result<Self, String> {
+        let library = library(files, stamp)?;
+        let surface = match surface {
+            Some(surface) => surface,
+            None => Arc::new(Surface::new()?),
+        };
         let (device, queue) = (surface.device(), surface.queue());
-        let painter = Painter::new(device, queue, Surface::FORMAT, &library);
+        let painter = Painter::new(device, queue, Surface::FORMAT, &library)?;
         Ok(Self {
             surface,
             painter,
@@ -71,6 +75,10 @@ impl Card {
         })
     }
 }
+
+/// How often models and shaders are looked at while somebody works on them.
+/// They are read once they stay the same for as long.
+const WATCH: Duration = Duration::from_millis(200);
 
 /// How often drawing may fail before we stop trying.
 const TRIES: u32 = 3;
@@ -101,6 +109,14 @@ pub(crate) struct VersView {
     pub(super) card: Option<Arc<Card>>,
     failed: u32,
     problem: Option<String>,
+    /// Where models and shaders are from, how they were when they were read
+    /// last, and when they were looked at last.
+    files: Files,
+    read: u64,
+    saw: u64,
+    watching: Option<Task<()>>,
+    /// What is wrong with them. Those from before are shown then.
+    mistake: Option<SharedString>,
     /// Gets the card and the models.
     preparing: Option<Task<()>>,
 
@@ -178,6 +194,11 @@ impl VersView {
             card: None,
             failed: 0,
             problem: None,
+            files: Files::new(),
+            read: 0,
+            saw: 0,
+            watching: None,
+            mistake: None,
             preparing: None,
             home: None,
             stamp: None,
@@ -228,6 +249,7 @@ impl VersView {
             self.is_narrow = !self.is_narrow;
             cx.notify();
         }
+        self.watch(window, cx);
         if self.problem.is_some() {
             return;
         }
@@ -267,12 +289,17 @@ impl VersView {
         if self.preparing.is_some() {
             return;
         }
-        let card = cx.background_spawn(async { Card::new().map(Arc::new) });
+        let files = self.files.clone();
+        let card = cx.background_spawn(async move {
+            let stamp = files.stamp();
+            (stamp, Card::new(&files, stamp, None).map(Arc::new))
+        });
         self.preparing = Some(cx.spawn_in(window, async move |this, cx| {
-            let card = card.await;
+            let (stamp, card) = card.await;
             // Fails only if the file or the window has been closed.
             let _ = this.update(cx, |this, cx| {
                 this.preparing = None;
+                (this.read, this.saw) = (stamp, stamp);
                 match card {
                     Ok(card) => this.card = Some(card),
                     Err(problem) => this.problem = Some(problem),
@@ -280,6 +307,59 @@ impl VersView {
                 cx.notify();
             });
         }));
+    }
+
+    /// Reads models and shaders again if somebody has changed them.
+    fn watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.files.can_change() || self.watching.is_some() || self.preparing.is_some() {
+            return;
+        }
+        let (files, read, saw) = (self.files.clone(), self.read, self.saw);
+        let surface = self.card.as_ref().map(|card| card.surface.clone());
+        let pause = cx.background_executor().timer(WATCH);
+        let found = cx.background_spawn(async move {
+            pause.await;
+            let stamp = files.stamp();
+            let is_new = stamp == saw && stamp != read;
+            (
+                stamp,
+                is_new.then(|| Card::new(&files, stamp, surface).map(Arc::new)),
+            )
+        });
+        self.watching = Some(cx.spawn_in(window, async move |this, cx| {
+            let (stamp, card) = found.await;
+            // Fails only if the file or the window has been closed.
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.watching = None;
+                this.saw = stamp;
+                // Looks again, also while there is nothing to draw.
+                cx.notify();
+                let Some(card) = card else {
+                    return;
+                };
+                this.read = stamp;
+                match card {
+                    Ok(card) => this.use_card(card, window, cx),
+                    Err(mistake) => this.mistake = Some(mistake.trim().to_owned().into()),
+                }
+            });
+        }));
+    }
+
+    /// Shows the same world with other models and shaders.
+    fn use_card(&mut self, card: Arc<Card>, window: &mut Window, cx: &mut Context<Self>) {
+        self.card = Some(card);
+        (self.problem, self.mistake, self.failed) = (None, None, 0);
+        // The last picture stays until there is a new one.
+        (self.world, self.making) = (None, None);
+        self.shooting = None;
+        for picture in self.shots.drain().filter_map(|(_, picture)| picture) {
+            cx.drop_image(picture, Some(window));
+        }
+        // The rooms are made of the models.
+        if let Some(home) = self.home.take() {
+            self.use_home(home, cx);
+        }
     }
 
     /// Reads the file if it has changed.
@@ -1174,6 +1254,22 @@ impl Render for VersView {
             .child(area.size_full())
             .children(self.card_at_mouse())
             .children(self.footer(cx))
+            .children(self.mistake.clone().map(|mistake| {
+                div()
+                    .absolute()
+                    .top_3()
+                    .left_3()
+                    .right_3()
+                    .p_3()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(theme::CONTROL_LINE))
+                    .bg(rgb(theme::PANEL))
+                    .font_family(theme::code_font())
+                    .text_size(ui(12.))
+                    .line_clamp(20)
+                    .child(mistake)
+            }))
             .children(note.map(|note| {
                 div()
                     .absolute()
@@ -1209,8 +1305,9 @@ impl Render for VersView {
 mod tests {
     use crate::code::tests::{open, settle};
     use gpui::TestAppContext;
+    use std::path::Path;
     use verso_core::RepoPath;
-    use verso_vers::{Home, Placed};
+    use verso_vers::{Files, Home, Placed};
 
     #[gpui::test]
     fn an_empty_file_shows_the_house(cx: &mut TestAppContext) {
@@ -1242,6 +1339,70 @@ mod tests {
             settle(cx);
         }
         house.read_with(cx, |house, _| assert!(house.drawing.is_none()));
+    }
+
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in from.read_dir().unwrap().map(Result::unwrap) {
+            let to = to.join(entry.file_name());
+            match entry.file_type().unwrap().is_dir() {
+                true => copy(&entry.path(), &to),
+                false => drop(std::fs::copy(entry.path(), to).unwrap()),
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn changed_models_and_shaders_show_at_once(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("home.vers"), "").unwrap();
+        let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
+        view.update(cx, |view, cx| {
+            view.open_path(&RepoPath::new("home.vers"), cx)
+        });
+        settle(cx);
+        let house = view.read_with(cx, |view, _| view.code().page.vers.get().unwrap().clone());
+
+        let files = tempfile::tempdir().unwrap();
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../verso-vers");
+        for folder in ["models", "shaders"] {
+            copy(&from.join(folder), &files.path().join(folder));
+        }
+        house.update(cx, |house, cx| {
+            house.files = Files::from_folder(files.path());
+            cx.notify();
+        });
+        let mut wait = || {
+            for _ in 0..6 {
+                cx.executor().advance_clock(super::WATCH);
+                settle(cx);
+            }
+            house.read_with(cx, |house, _| {
+                let card = house.card.clone().unwrap();
+                let name = card.library.catalog.item("bed").unwrap().name.clone();
+                (card, name, house.mistake.clone())
+            })
+        };
+        let (first, name, _) = wait();
+        assert_eq!(name, "Bed");
+        assert!(first.library.files.can_change());
+
+        // A mistake changes nothing but says where it is.
+        let shader = files.path().join("shaders/still.wgsl");
+        let good = std::fs::read_to_string(&shader).unwrap();
+        std::fs::write(&shader, format!("// One\n{{\n{good}")).unwrap();
+        let (second, _, mistake) = wait();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        let mistake = mistake.unwrap();
+        assert!(mistake.starts_with("still.wgsl:2:1: "), "{mistake}");
+
+        std::fs::write(&shader, good + "\n").unwrap();
+        let catalog = files.path().join("models/catalog.toml");
+        let text = std::fs::read_to_string(&catalog).unwrap();
+        std::fs::write(&catalog, text.replace("\"Bed\"", "\"Cot\"")).unwrap();
+        let (_, name, mistake) = wait();
+        assert_eq!((&*name, mistake), ("Cot", None));
+        house.read_with(cx, |house, _| assert!(house.world.is_some()));
     }
 
     #[gpui::test]

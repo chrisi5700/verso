@@ -1,32 +1,16 @@
-//! All models, ready to be drawn. The program has them in itself. With the
-//! folder of them in `VERSO_VERS_MODELS`, they are read from there instead, to
-//! see changes without building Verso again.
+//! All models, ready to be drawn.
 
 use crate::cast::Kind;
 use crate::catalog::Catalog;
+use crate::files::Files;
 use crate::model::{Face, Thing, meshes, read};
 use crate::rays::Rays;
 use crate::space::{Place, V};
-use rust_embed::Embed;
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::PathBuf;
 
-#[derive(Embed)]
-#[folder = "models/"]
-struct Files;
-
-pub fn file(name: &str) -> Option<Cow<'static, [u8]>> {
-    if let Some(folder) = std::env::var_os("VERSO_VERS_MODELS")
-        && let Ok(bytes) = std::fs::read(PathBuf::from(folder).join(name))
-    {
-        return Some(bytes.into());
-    }
-    Files::get(name).map(|file| file.data)
-}
-
-pub fn catalog() -> Result<Catalog, String> {
-    let text = file("catalog.toml").ok_or("catalog.toml is missing")?;
+pub fn catalog(files: &Files) -> Result<Catalog, String> {
+    let text = files.read("models/catalog.toml");
+    let text = text.ok_or("catalog.toml is missing")?;
     let text = std::str::from_utf8(&text).map_err(|error| error.to_string())?;
     Catalog::read(text)
 }
@@ -90,6 +74,8 @@ pub struct Mark {
 }
 
 pub struct Library {
+    /// Where it is from. The shaders are there as well.
+    pub files: Files,
     pub catalog: Catalog,
     /// The faces of everything that can be drawn by itself. The first ones
     /// are those of `Mesh`.
@@ -99,10 +85,11 @@ pub struct Library {
 
 impl Library {
     /// Takes a moment.
-    pub fn load() -> Result<Self, String> {
-        let catalog = catalog()?;
+    pub fn load(files: &Files) -> Result<Self, String> {
+        let catalog = catalog(files)?;
         let mut all = Self {
-            meshes: meshes()?,
+            files: files.clone(),
+            meshes: meshes(files)?,
             models: HashMap::new(),
             catalog,
         };
@@ -112,8 +99,10 @@ impl Library {
         let wears = catalog.wears.iter().map(|wear| ("wear", &wear.id));
         let arts = catalog.arts.iter().map(|art| ("art", &art.id));
         for (folder, id) in places.chain(items).chain(wears).chain(arts) {
-            let name = format!("{folder}/{id}.glb");
-            let bytes = file(&name).ok_or_else(|| format!("{name} is missing"))?;
+            let name = format!("models/{folder}/{id}.glb");
+            let bytes = files
+                .read(&name)
+                .ok_or_else(|| format!("{name} is missing"))?;
             let things = read(&bytes).map_err(|error| format!("{name}: {error}"))?;
             all.add(id.clone(), things);
         }
@@ -199,7 +188,7 @@ mod tests {
 
     #[test]
     fn everything_in_the_catalog_has_a_model() {
-        let library = Library::load().unwrap();
+        let library = Library::load(&Files::default()).unwrap();
         let catalog = &library.catalog;
         let ids = catalog.items.iter().map(|item| &item.id);
         let ids = ids.chain(catalog.wears.iter().map(|wear| &wear.id));
@@ -217,7 +206,7 @@ mod tests {
 
     #[test]
     fn items_say_what_they_are_used_for() {
-        let library = Library::load().unwrap();
+        let library = Library::load(&Files::default()).unwrap();
         assert_eq!(library.uses("chess"), [("idle", 2)]);
         assert_eq!(library.uses("desk").len(), 2);
         assert_eq!(library.uses("lanterns"), [("light", 0)]);
@@ -227,7 +216,7 @@ mod tests {
 
     #[test]
     fn items_keep_to_their_tiles() {
-        let library = Library::load().unwrap();
+        let library = Library::load(&Files::default()).unwrap();
         let catalog = &library.catalog;
         let items = catalog.items.iter().map(|i| (&i.id, i.size, i.on));
         let arts = catalog.arts.iter().map(|a| (&a.id, a.size, a.on));

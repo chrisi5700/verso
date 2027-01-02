@@ -16,8 +16,8 @@ use crate::workspaces::Workspaces;
 use gpui::{App, Context, Global, PathPromptOptions, Task, WeakEntity, Window, WindowId};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use verso_vers::Library;
+use std::sync::{Arc, Mutex, PoisonError};
+use verso_vers::{Files, Library};
 
 /// The chats of each window.
 #[derive(Default)]
@@ -38,11 +38,19 @@ fn workspaces(window: &Window, cx: &App) -> Option<gpui::Entity<Workspaces>> {
 }
 
 /// All models. Reads them if that was not done yet, which takes a moment.
-fn library() -> Result<Arc<Library>, String> {
-    static LIBRARY: OnceLock<Result<Arc<Library>, String>> = OnceLock::new();
-    LIBRARY
-        .get_or_init(|| Library::load().map(Arc::new))
-        .clone()
+/// `stamp` is that of the files.
+fn library(files: &Files, stamp: u64) -> Result<Arc<Library>, String> {
+    static LAST: Mutex<Option<(u64, Arc<Library>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, library)) = last
+        .as_ref()
+        .filter(|(known, library)| *known == stamp && library.files == *files)
+    {
+        return Ok(library.clone());
+    }
+    let library = Arc::new(Library::load(files)?);
+    *last = Some((stamp, library.clone()));
+    Ok(library)
 }
 
 /// The world that collects what the user does, if there is one.

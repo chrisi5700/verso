@@ -12,8 +12,8 @@ use image::{Rgba, RgbaImage};
 use std::collections::BTreeMap;
 use std::time::Instant;
 use verso_vers::{
-    Doing, Guest, Home, Kind, Library, Life, Live, Look, Mood, Painter, Preview, Room, Surface,
-    View,
+    Doing, Files, Guest, Home, Kind, Library, Life, Live, Look, Mood, Painter, Preview, Room,
+    Surface, View,
 };
 
 fn guest(index: usize, text: &str, all: &[Guest]) -> Guest {
@@ -63,9 +63,10 @@ fn save(picture: &[u8], [width, height]: [usize; 2], path: &str) {
 fn previews(folder: &str) {
     const EACH: usize = 220;
     const ROW: usize = 9;
-    let library = Library::load().expect("models");
+    let library = Library::load(&Files::new()).expect("models");
     let surface = Surface::new().expect("a graphics card");
-    let painter = Painter::new(surface.device(), surface.queue(), Surface::FORMAT, &library);
+    let painter = Painter::new(surface.device(), surface.queue(), Surface::FORMAT, &library)
+        .expect("shaders");
     let under = [43., 45., 55.].map(|part: f32| part / 255.);
     let catalog = &library.catalog;
     let ids = catalog.places.iter().map(|place| &place.id);
@@ -118,7 +119,7 @@ fn main() {
     let mood = if day { Mood::Day } else { Mood::Evening };
 
     let start = Instant::now();
-    let library = Library::load().expect("models");
+    let library = Library::load(&Files::new()).expect("models");
     println!("models read in {:?}", start.elapsed());
     let text = match &**world {
         "-" => String::new(),
@@ -142,7 +143,8 @@ fn main() {
 
     let start = Instant::now();
     let surface = Surface::new().expect("a graphics card");
-    let painter = Painter::new(surface.device(), surface.queue(), Surface::FORMAT, &library);
+    let painter = Painter::new(surface.device(), surface.queue(), Surface::FORMAT, &library)
+        .expect("shaders");
     println!("graphics card ready in {:?}", start.elapsed());
     let start = Instant::now();
     let view = View::new(&painter, &library, &rooms[place], mood, size, None).expect("a place");
