@@ -54,6 +54,13 @@ repositories with a million lines.
 - Queue messages, paste screenshots, and read formulas and Markdown properly
   rendered.
 
+### Watch them work
+
+- **A small world for the time in between.** Open a `.vers` file, and every chat
+  is somebody in a little house who reads, writes, waits in the queue or needs
+  you. A click leads to the chat. Commits and tokens buy furniture and hats, and
+  your pull requests become works of art for a museum.
+
 ### See all branches at once
 
 - **No repository yet?** Any folder can be opened, and gets one at the press of a

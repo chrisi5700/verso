@@ -23,7 +23,7 @@ Decorating is the idle game. Buy furniture that inhabitants use, arrange decorat
 
 ### Art direction
 
-Vers uses **orthographic low-poly 3D** throughout the settlement, house and museum. The world should feel like a miniature diorama with the easy readability of isometric pixel art. Everything is modelled in code from simple shapes and drawn by Verso itself, without a graphics card. What stays is lit once with soft shadows; who moves is drawn on top, about 20 times a second, and only while the scene is on screen. Dark themes show the evening and light themes the day. Simple shapes, distinct silhouettes and quiet surroundings keep the inhabitants and their actions easy to follow.
+Vers uses **orthographic low-poly 3D** throughout the settlement, house and museum. The world should feel like a miniature diorama with the easy readability of isometric pixel art. Everything is built from simple shapes with plain colours and drawn on the graphics card. What stays is lit once with soft shadows; who moves is drawn on top, about 20 times a second, and only while the scene is on screen. Dark themes show the evening and light themes the day. Simple shapes, distinct silhouettes and quiet surroundings keep the inhabitants and their actions easy to follow.
 
 In a narrow editor split, the user should still be able to tell who is at the furnace, who is next in line and who needs attention. In the museum, each exhibit should be recognizable from across the room, with finer details to discover up close.
 
@@ -258,9 +258,18 @@ The IDE remembers the selected file path as a personal setting. Only the selecte
 
 ### How it is drawn
 
-- Models are .glb files and shaders are .wgsl files, both in `crates/verso-vers`. Blender and Verso open the models. Names in them matter: `at-fire` is where the fire is, and `leg` is what walks.
+- Models are .glb files and shaders are .wgsl files, both in `crates/verso-vers`. Blender and Verso open the models. Each item, garment, building and work of art is a file of its own, with an entry in `models/catalog.toml`. `models/README.md` says how to change and add them.
 - The graphics card draws. GPUI cannot show a texture of ours on Linux and Windows yet, so each picture is copied back. Only `surface.rs` knows about that.
 - What happens is plain functions that fill plain lists: parts that are drawn, and bodies that throw shadows. There are no objects with behaviour and no library for it.
+
+### What is there so far
+
+- **Buildings.** The house and the museum, which costs 20 Timber. Each is shown by itself, with a tab for each above the scene. There are no grounds around them yet.
+- **Rates.** One commit is 1 Timber, and 50,000 output tokens are 1 Stardust. A new world begins with 20 of each. The first Collect reaches back 7 days.
+- **Collect** also asks GitHub for the pull requests that the user opened in this repository, closed ones included, and puts them into the album. It does so only when pressed.
+- **Keepsakes.** A welcome mat for the first commit, a model ship for 100 commits, reading glasses for 10 pull requests and a jester hat for five chats at once. Those of the list above that need counts Verso does not keep are left out. The folding chair is sold instead.
+- **Placing.** R or the right mouse button turns, Del stores and Esc cancels. What is in the way is shown in red, with the room that it keeps for its users.
+- **The user's world** is the one set under Settings > Vers. Any other can be looked at and decorated, and collects nothing.
 
 ## 8. Steps
 

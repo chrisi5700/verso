@@ -297,8 +297,19 @@ A small world in which agents can be watched.
 - [ ] GPUI copies each picture into its own texture. Once it can show ours,
       `surface.rs` in `verso-vers` goes.
 - [ ] A language server for `.wgsl`.
-- [ ] Show the chats that are open, with a click that leads there.
-- [ ] Settings > Vers file, for one that is outside of all projects.
+- [x] Show the chats that are open and the queue, with a click that leads there.
+- [x] Settings > Vers, for the world that is outside of all projects.
+- [x] Timber and Stardust, the shop, decorating, the wardrobe, and pull requests
+      as works of art in an album and a museum.
+- [x] A file for each model, and how to make them: `models/README.md` there.
+- [ ] Try it on Windows and on a slow graphics card.
+- [ ] The other buildings, and grounds on which they stand.
+- [ ] Display cases, gestures, and whole outfits in one piece.
+- [ ] Filter the album by family, repository and what is shown.
+- [ ] Collect pull requests of repositories that are not open.
+- [ ] Keepsakes for waiting, commands, files and smaller contexts.
+- [ ] Reduced motion.
+- [ ] Packing papers shows only for `/compact`, not when an agent does it itself.
 
 ## From the review of 27 December 2026
 
