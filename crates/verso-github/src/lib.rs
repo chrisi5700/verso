@@ -3,9 +3,9 @@
 
 mod answer;
 
-pub use answer::{Check, Details, Method, PullRequest, Review, Rules, State, Verdict};
+pub use answer::{Check, Details, Method, Own, PullRequest, Review, Rules, State, Verdict};
 
-use answer::{RawDetails, RawPull, RawRules};
+use answer::{RawDetails, RawOwn, RawPull, RawRules};
 use serde::de::DeserializeOwned;
 use std::io::Write;
 use std::path::PathBuf;
@@ -128,6 +128,13 @@ impl Hub {
     /// Those that were merged last.
     pub fn merged(&self) -> Result<Vec<PullRequest>> {
         self.pulls("--state=merged", "--limit=40")
+    }
+
+    /// Those that the user has opened, in any state, latest first.
+    pub fn own(&self) -> Result<Vec<Own>> {
+        let args = ["pr", "list", "--author=@me", "--state=all", "--limit=200"];
+        let raw: Vec<RawOwn> = self.read(&[&args[..], &["--json", RawOwn::FIELDS]].concat())?;
+        Ok(raw.into_iter().map(Own::from).collect())
     }
 
     fn pulls(&self, state: &str, most: &str) -> Result<Vec<PullRequest>> {

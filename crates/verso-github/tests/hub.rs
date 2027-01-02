@@ -131,3 +131,14 @@ fn trouble_is_told_apart() {
     let missing = Hub::with_program(folder.path().join("missing"), folder.path());
     assert_eq!(missing.list().unwrap_err(), Trouble::NotInstalled);
 }
+
+#[test]
+fn own_pull_requests_are_read_with_their_text() {
+    let _alone = alone();
+    let folder = tempfile::tempdir().unwrap();
+    let answer = r#"[{"number":3,"title":"Knots","body":"Ties them","state":"MERGED",
+        "isDraft":false,"author":{"login":"a"},"url":"https://example.invalid/o/r/pull/3"}]"#;
+    let own = hub(folder.path(), answer, "").own().unwrap();
+    assert_eq!((&*own[0].text, own[0].state), ("Ties them", State::Merged));
+    assert!(asked(folder.path()).contains("--author=@me --state=all"));
+}

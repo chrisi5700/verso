@@ -659,3 +659,19 @@ fn commits_count_as_unpushed_until_a_remote_has_them() {
     git(&root, &["switch", "-q", "main"]);
     assert_eq!((count("HEAD"), count("--branches")), (0, 2));
 }
+
+#[test]
+fn commits_since_a_time_come_with_their_authors() {
+    let repo = TestRepo::with_files(&[("a", "a\n")]);
+    repo.git(&["switch", "-q", "-c", "side"]);
+    repo.write("a", "b\n");
+    repo.git(&["commit", "-qam", "b", "--author=Sam <sam@example.com>"]);
+    repo.git(&["config", "user.email", "me@example.com"]);
+    let reader = repo.open();
+    assert_eq!(reader.user_email().unwrap(), "me@example.com");
+    let all = reader.written_since(0).unwrap();
+    let mut authors: Vec<_> = all.iter().map(|(_, author)| &**author).collect();
+    // Both were written in the same second.
+    authors.sort_unstable();
+    assert_eq!(authors, ["sam@example.com", "test@example.invalid"]);
+}

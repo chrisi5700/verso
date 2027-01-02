@@ -184,6 +184,16 @@ impl Conversation {
         self.helpers.iter().find(|helper| helper.step == step)
     }
 
+    /// All subagents there have been.
+    pub fn helpers(&self) -> &[Helper] {
+        &self.helpers
+    }
+
+    /// Whether the last item is text that is still being written.
+    pub fn is_writing(&self) -> bool {
+        self.writing
+    }
+
     /// Shows what a subagent did instead of an own conversation. Returns the
     /// first item that changed.
     pub fn follow(&mut self, helper: &Helper) -> usize {

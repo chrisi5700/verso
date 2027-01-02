@@ -9,6 +9,7 @@ use verso_core::git_command;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Query {
     CatFile,
+    Config,
     Diff,
     ForEachRef,
     HashObject,
@@ -27,6 +28,7 @@ impl Query {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::CatFile => "cat-file",
+            Self::Config => "config",
             Self::Diff => "diff",
             Self::ForEachRef => "for-each-ref",
             Self::HashObject => "hash-object",

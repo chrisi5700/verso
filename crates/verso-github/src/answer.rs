@@ -8,6 +8,17 @@ pub enum State {
     Closed,
 }
 
+impl State {
+    fn of(state: &str, is_draft: bool) -> Self {
+        match state {
+            "MERGED" => Self::Merged,
+            "CLOSED" => Self::Closed,
+            _ if is_draft => Self::Draft,
+            _ => Self::Open,
+        }
+    }
+}
+
 /// What the reviewers have decided together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
@@ -132,12 +143,7 @@ impl From<RawPull> for PullRequest {
         Self {
             number: raw.number,
             title: raw.title,
-            state: match &*raw.state {
-                "MERGED" => State::Merged,
-                "CLOSED" => State::Closed,
-                _ if raw.is_draft => State::Draft,
-                _ => State::Open,
-            },
+            state: State::of(&raw.state, raw.is_draft),
             head: raw.head_ref_name,
             commit: raw.head_ref_oid,
             base: raw.base_ref_name,
@@ -305,6 +311,46 @@ impl From<RawRules> for Rules {
             methods,
             may_write: matches!(&*raw.viewer_permission, "ADMIN" | "MAINTAIN" | "WRITE"),
             deletes: raw.delete_branch_on_merge,
+        }
+    }
+}
+
+/// A pull request that the user has opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Own {
+    pub number: u64,
+    pub title: String,
+    pub text: String,
+    pub state: State,
+    pub author: String,
+    pub url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RawOwn {
+    number: u64,
+    title: String,
+    body: String,
+    state: String,
+    is_draft: bool,
+    author: Person,
+    url: String,
+}
+
+impl RawOwn {
+    pub const FIELDS: &str = "number,title,body,state,isDraft,author,url";
+}
+
+impl From<RawOwn> for Own {
+    fn from(raw: RawOwn) -> Self {
+        Self {
+            number: raw.number,
+            title: raw.title,
+            text: raw.body,
+            state: State::of(&raw.state, raw.is_draft),
+            author: raw.author.name(),
+            url: raw.url,
         }
     }
 }

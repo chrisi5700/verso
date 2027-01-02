@@ -303,6 +303,33 @@ impl Repository {
         Ok(time.and_then(|(_, time)| time.trim_end_matches('}').parse().ok()))
     }
 
+    /// When commits of all branches were written and by whom, for those
+    /// committed after a time. Merges are left out.
+    pub fn written_since(&self, time: i64) -> Result<Vec<(i64, String)>> {
+        let since = format!("--since=@{time}");
+        let args = [
+            "--branches",
+            "--remotes",
+            "--no-merges",
+            "--no-show-signature",
+            "--format=%at %ae",
+            &since,
+        ];
+        let output = run(self.root(), Query::Log, args)?;
+        let text = String::from_utf8_lossy(&output);
+        let commits = text.lines().filter_map(|line| {
+            let (time, author) = line.split_once(' ')?;
+            Some((time.parse().ok()?, author.to_owned()))
+        });
+        Ok(commits.collect())
+    }
+
+    /// The address under which the user commits here.
+    pub fn user_email(&self) -> Result<String> {
+        let output = run(self.root(), Query::Config, ["--get", "user.email"])?;
+        Ok(String::from_utf8_lossy(&output).trim().to_owned())
+    }
+
     /// The names of all remotes.
     pub fn remotes(&self) -> Result<Vec<String>> {
         let output = run(self.root(), Query::Remote, [""; 0])?;
