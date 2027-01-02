@@ -143,6 +143,16 @@ impl Place {
         self.at + self.direction(p)
     }
 
+    /// The other way round, for places that are only turned and moved.
+    pub fn back(&self, p: V) -> V {
+        self.back_direction(p - self.at)
+    }
+
+    pub fn back_direction(&self, d: V) -> V {
+        let [x, y, z] = self.axes;
+        V(x.dot(d), y.dot(d), z.dot(d))
+    }
+
     pub fn direction(&self, d: V) -> V {
         self.axes[0] * d.0 + self.axes[1] * d.1 + self.axes[2] * d.2
     }

@@ -1,7 +1,10 @@
 //! Reads the models. They are `.glb` files, which Blender and Verso open too.
 
+use crate::library::file;
 use crate::space::{Place, V};
 use gltf::{Gltf, Node};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Face {
@@ -27,6 +30,8 @@ impl Face {
 pub struct Thing {
     pub name: String,
     pub at: V,
+    /// Where its own X axis points, from X towards Y.
+    pub facing: f32,
     pub faces: Vec<Face>,
 }
 
@@ -86,6 +91,10 @@ fn add(node: &Node, parent: &Place, bytes: &[u8], all: &mut Vec<Thing>) {
     all.push(Thing {
         name: node.name().unwrap_or_default().to_owned(),
         at: back(place.origin()),
+        facing: {
+            let ahead = back(place.direction(V(1., 0., 0.)));
+            ahead.1.atan2(ahead.0)
+        },
         faces,
     });
     for child in node.children() {
@@ -126,10 +135,23 @@ pub enum Mesh {
     Spark,
     Puff,
     Letter,
+    Pad,
+    Pencil,
+    Hammer,
+    Flag,
+    FlagFailed,
+    Bag,
+    /// A command that nobody but the reader runs.
+    Parcel,
+    /// A question mark.
+    Badge,
+    /// Shows where something will be, or that it cannot be there.
+    Tile,
+    TileTaken,
 }
 
 /// Where each of them is, in the same order.
-const MESHES: [(&str, &str); 26] = [
+const MESHES: [(&str, &str); 36] = [
     ("claudlet", "body"),
     ("claudlet", "leg"),
     ("claudlet", "leg-sitting"),
@@ -156,65 +178,35 @@ const MESHES: [(&str, &str); 26] = [
     ("things", "spark"),
     ("things", "puff"),
     ("things", "letter"),
+    ("tools", "pad"),
+    ("tools", "pencil"),
+    ("tools", "hammer"),
+    ("tools", "flag"),
+    ("tools", "flag-failed"),
+    ("tools", "bag"),
+    ("tools", "parcel"),
+    ("tools", "badge"),
+    ("tools", "tile"),
+    ("tools", "tile-taken"),
 ];
 
 /// The faces of each `Mesh`, in their order.
 pub fn meshes() -> Result<Vec<Vec<Face>>, String> {
-    let files = [
-        ("claudlet", &include_bytes!("../models/claudlet.glb")[..]),
-        ("dot", include_bytes!("../models/dot.glb")),
-        ("face", include_bytes!("../models/face.glb")),
-        ("things", include_bytes!("../models/things.glb")),
-    ];
-    let mut things = Vec::new();
-    for (file, bytes) in files {
-        let read = read(bytes).map_err(|error| format!("{file}.glb: {error}"))?;
-        things.extend(read.into_iter().map(|thing| (file, thing)));
-    }
-    let find = |(file, name): (&str, &str)| {
-        let found = things
-            .iter_mut()
-            .find(|(from, thing)| *from == file && thing.name == name);
-        let (_, thing) = found.ok_or_else(|| format!("{file}.glb has no {name}"))?;
+    let mut files: HashMap<&str, Vec<Thing>> = HashMap::new();
+    let find = |(name, part): (&'static str, &str)| {
+        let things = match files.entry(name) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let path = format!("cast/{name}.glb");
+                let bytes = file(&path).ok_or_else(|| format!("{path} is missing"))?;
+                new.insert(read(&bytes).map_err(|error| format!("{path}: {error}"))?)
+            }
+        };
+        let found = things.iter_mut().find(|thing| thing.name == part);
+        let thing = found.ok_or_else(|| format!("cast/{name}.glb has no {part}"))?;
         Ok(std::mem::take(&mut thing.faces))
     };
     MESHES.into_iter().map(find).collect()
-}
-
-/// The house, and the places in it where something happens.
-pub struct House {
-    things: Vec<Thing>,
-}
-
-impl House {
-    pub fn read() -> Result<Self, String> {
-        let things = read(include_bytes!("../models/house.glb"))
-            .map_err(|error| format!("house.glb: {error}"))?;
-        Ok(Self { things })
-    }
-
-    /// What is seen of it if the window shows this.
-    pub fn faces(&self, window: &str) -> Vec<Face> {
-        let things = self.things.iter();
-        let seen = things.filter(|t| !t.name.starts_with("window-") || t.name == window);
-        seen.flat_map(|thing| &thing.faces).copied().collect()
-    }
-
-    /// Every place with this name. Blender adds numbers to names that are
-    /// there already, as in `at-bulb.001`.
-    pub fn places(&self, name: &str) -> impl Iterator<Item = V> {
-        let things = self.things.iter();
-        let found = things.filter(move |thing| {
-            let rest = thing.name.strip_prefix(name);
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        });
-        found.map(|thing| thing.at)
-    }
-
-    pub fn place(&self, name: &str) -> Result<V, String> {
-        let place = self.places(name).next();
-        place.ok_or_else(|| format!("house.glb has no {name}"))
-    }
 }
 
 #[cfg(test)]
@@ -225,16 +217,12 @@ mod tests {
     fn every_mesh_is_in_the_files() {
         let meshes = meshes().unwrap();
         assert!(meshes.iter().all(|faces| !faces.is_empty()));
-        assert_eq!(meshes.len(), Mesh::Letter as usize + 1);
+        assert_eq!(meshes.len(), Mesh::TileTaken as usize + 1);
         assert_eq!(MESHES[Mesh::Book as usize].1, "book");
     }
 
     #[test]
     fn surfaces_face_outwards() {
-        // The two walls are at 0 and the floor lies on the ground.
-        let house = House::read().unwrap();
-        let up = |face: &&Face| face.normals[0].2 > 0.9;
-        assert!(house.faces("window-day").iter().filter(up).count() > 100);
         for face in meshes().unwrap().into_iter().flatten() {
             let [a, b, c] = face.corners;
             let across = (b - a).cross(c - a);

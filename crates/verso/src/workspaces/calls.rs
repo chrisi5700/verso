@@ -30,7 +30,7 @@ pub(crate) fn agent_called<'a>(address: &str, cx: &'a App) -> Option<&'a Known> 
     cx.try_global::<Agents>()?.0.get(address)
 }
 
-fn chat_title(pane: &AgentPane) -> String {
+pub(super) fn chat_title(pane: &AgentPane) -> String {
     let title: String = pane.talk.title().unwrap_or("New chat").into();
     title.chars().take(80).collect()
 }

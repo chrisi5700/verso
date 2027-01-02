@@ -1,11 +1,12 @@
 //! The page that edits the settings file.
 
-use crate::command::{self, Command};
+use crate::command::{self, Command, Run};
 use crate::model_settings::ModelSettings;
 use crate::settings::{
     self, AGENT_TURNS, CHANGES, FONT_SIZES, NOTIFY, OLD_CODE, THEMES, ThemeChoice,
 };
 use crate::theme::{self, rgb, ui};
+use crate::vers;
 use crate::window::{icon_segment, list_row, muted, segment, segments};
 use gpui::{
     AnyElement, AppContext, Context, Entity, FontWeight, SharedString, Subscription, Window, div,
@@ -164,6 +165,36 @@ impl SettingsPage {
             .into_any_element()
     }
 
+    /// The file of the user's world in Vers.
+    fn world(&self, cx: &mut Context<Self>) -> AnyElement {
+        let file = vers::own_file(cx);
+        let has_one = file.is_some();
+        let path = match file {
+            Some(file) => div().child(file.display().to_string()),
+            None => muted("None. It collects what you and your agents do."),
+        };
+        let buttons = segments()
+            .child(segment("New", false).on_click(|_, window, cx| {
+                vers::new_world(window, cx).detach();
+            }))
+            .child(segment("Choose", false).on_click(|_, _, cx| vers::choose_world(cx)))
+            .when(has_one, |buttons| {
+                let forget = segment("Forget", false);
+                buttons
+                    .child(segment("Open", false).on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(Run(Command::OpenVers)), cx);
+                    }))
+                    .child(forget.on_click(|_, _, cx| settings::set(None, "vers-file", None, cx)))
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(buttons)
+            .child(path)
+            .into_any_element()
+    }
+
     fn size(&self, key: &'static str, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let step = |icon: &'static str, to: f32, cx: &mut Context<Self>| {
             icon_segment(icon, icon, false).on_click(cx.listener(move |_, _, _, cx| {
@@ -316,6 +347,8 @@ impl Render for SettingsPage {
                 self.choices("agent-turns", &AGENT_TURNS, values.agent_turns, cx),
             ))
             .child(self.models.clone())
+            .child(heading("Vers"))
+            .child(setting("World", self.world(cx)))
             .child(heading("Shortcuts"))
             .children(shortcuts)
     }

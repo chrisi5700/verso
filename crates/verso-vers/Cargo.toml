@@ -12,6 +12,9 @@ workspace = true
 bytemuck = "1"
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
 pollster = "0.4"
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
 # The same as in GPUI, so that it is not built twice.
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }
 

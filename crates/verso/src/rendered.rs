@@ -7,7 +7,7 @@ use crate::markdown;
 use crate::media::{MediaView, is_svg};
 use crate::search::repo_path;
 use crate::theme::{self, rgb, ui};
-use crate::vers_view::{VersView, is_vers};
+use crate::vers::{VersView, is_vers};
 use crate::window::{VersoWindow, warn};
 use gpui::{
     App, Context, Entity, FocusHandle, ImageSource, KeyDownEvent, ListOffset, SharedString, Window,
@@ -94,10 +94,17 @@ impl CodePane {
     /// The house in a `.vers` file.
     pub fn vers_page(
         &self,
+        root: &Path,
         focus: &FocusHandle,
         cx: &mut Context<VersoWindow>,
     ) -> Entity<VersView> {
-        let new = || cx.new(|_| VersView::new(focus.clone()));
+        let new = || {
+            let path = self
+                .document()
+                .and_then(|document| document.path().to_path());
+            let path = path.unwrap_or_default();
+            cx.new(|_| VersView::new(root, path, focus.clone()))
+        };
         self.page.vers.get_or_init(new).clone()
     }
 

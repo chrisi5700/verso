@@ -111,6 +111,8 @@ pub struct Settings {
     pub queue: bool,
     /// Whether models name those commands, which costs a little.
     pub name_commands: bool,
+    /// The world that collects what the user does. Empty if there is none.
+    pub vers_file: String,
 }
 
 impl Default for Settings {
@@ -138,6 +140,7 @@ impl Default for Settings {
             send_code: SendCode::From(Vec::new()),
             queue: true,
             name_commands: false,
+            vers_file: String::new(),
         }
     }
 }
@@ -193,6 +196,7 @@ impl Settings {
                 "notifications" => {
                     settings.notify = reader.choice(key, item, &NOTIFY, last.notify);
                 }
+                "vers-file" => settings.vers_file = reader.text(key, item, last.vers_file),
                 "agent-turns" => {
                     settings.agent_turns = reader.choice(key, item, &AGENT_TURNS, last.agent_turns);
                 }

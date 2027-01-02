@@ -12,7 +12,8 @@ pub struct Scene {
 
 #[derive(Clone, Copy)]
 pub struct Part {
-    pub mesh: Mesh,
+    /// Which of `Library::meshes` it is.
+    pub mesh: usize,
     pub place: Place,
     /// The one in `bodies` whose light it gets. None for what is
     /// outside or shines.
@@ -33,6 +34,10 @@ impl Scene {
     }
 
     pub fn put(&mut self, body: Option<usize>, mesh: Mesh, place: Place) {
+        self.put_model(body, mesh as usize, place);
+    }
+
+    pub fn put_model(&mut self, body: Option<usize>, mesh: usize, place: Place) {
         self.parts.push(Part {
             mesh,
             place,

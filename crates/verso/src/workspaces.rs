@@ -2,9 +2,11 @@
 //! and goes on working while another one is shown.
 
 mod calls;
+mod guests;
 mod phone;
 
 pub(crate) use calls::agent_called;
+pub(crate) use guests::Resident;
 
 use crate::agent::News;
 use crate::builds;
@@ -15,6 +17,7 @@ use crate::queue_panel::{self, Need, Who};
 use crate::recent;
 use crate::remote;
 use crate::settings;
+use crate::vers;
 use crate::window::{Place, VersoWindow, WindowEvent, title, warn};
 use gpui::{
     App, Context, Entity, EntityId, SharedString, Subscription, SystemNotification, Task, Window,
@@ -139,6 +142,7 @@ impl Workspaces {
             });
             false
         });
+        vers::note_window(cx.weak_entity(), window, cx);
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             this.compare(window, cx);
         });

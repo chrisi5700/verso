@@ -11,7 +11,7 @@ use crate::rendered::{Page, is_markdown};
 use crate::reviewed::Reviewed;
 use crate::runs::run_mark;
 use crate::theme::{self, line_height, rgb, ui};
-use crate::vers_view::is_vers;
+use crate::vers::is_vers;
 use crate::window::{
     Mode, VersoWindow, command_button, command_icon, count, ellipsis, focused_notice, fold_icon,
     icon, icon_segment, muted, segment, segments,
@@ -862,7 +862,7 @@ impl CodePane {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(self.vers_page(focus, cx))
+                    .child(self.vers_page(root, focus, cx))
                     .into_any_element()
             } else if self.is_svg() {
                 div()

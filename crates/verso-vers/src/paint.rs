@@ -1,8 +1,9 @@
 //! Draws a scene with the shaders, into any texture on any device.
 
 use crate::bake::Bake;
+use crate::library::Library;
 use crate::light::{Eye, SUN, Stage};
-use crate::model::{Face, meshes};
+use crate::model::Face;
 use crate::scene::{Body, Scene};
 use crate::space::V;
 use std::ops::Range;
@@ -147,7 +148,7 @@ pub fn group(
 
 impl Painter {
     /// Draws into textures of this device and format. Takes a moment.
-    pub fn new(device: &Device, queue: &Queue, format: TextureFormat) -> Result<Self, String> {
+    pub fn new(device: &Device, queue: &Queue, format: TextureFormat, library: &Library) -> Self {
         let list = |ty| BindingType::Buffer {
             ty,
             has_dynamic_offset: false,
@@ -215,12 +216,12 @@ impl Painter {
         };
         let mut corners: Vec<[f32; 10]> = Vec::new();
         let mut meshes_at = Vec::new();
-        for faces in meshes()? {
+        for faces in &library.meshes {
             let from = corners.len() as u32;
             corners.extend(faces.iter().flat_map(corners_of));
             meshes_at.push(from..corners.len() as u32);
         }
-        Ok(Self {
+        Self {
             still: still.pipeline(device, format),
             nears: nears.pipeline(device, format),
             parts: parts.pipeline(device, format),
@@ -235,7 +236,7 @@ impl Painter {
             format,
             device: device.clone(),
             queue: queue.clone(),
-        })
+        }
     }
 
     /// Works out the light for this size.
@@ -340,8 +341,10 @@ impl Painter {
         let mut from = 0;
         for same in order.chunk_by(|a, b| a.mesh == b.mesh) {
             let end = from + same.len() as u32;
-            let corners = self.meshes[same[0].mesh as usize].clone();
-            pass.draw(corners, from..end);
+            let corners = self.meshes[same[0].mesh].clone();
+            if !corners.is_empty() {
+                pass.draw(corners, from..end);
+            }
             from = end;
         }
     }

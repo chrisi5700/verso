@@ -123,6 +123,7 @@ commands! {
         ShowChanges "Show changes" "mod-shift-g",
         ShowBreakpoints "Show breakpoints" "mod-shift-d",
         ShowQueue "Show builds and tests in the queue" "mod-shift-j",
+        OpenVers "Open your Vers world",
         ShowBranches "Show branches and worktrees" "mod-shift-b",
         ToggleSidebar "Show or hide the sidebar" "mod-b",
         ToggleIgnored "Show or hide files that Git ignores",

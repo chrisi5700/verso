@@ -61,7 +61,7 @@ mod theme;
 mod times;
 mod tree;
 mod usage;
-mod vers_view;
+mod vers;
 mod watch;
 mod window;
 mod workspaces;

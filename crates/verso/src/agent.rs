@@ -424,6 +424,11 @@ impl AgentPane {
         }
     }
 
+    /// When its turn began.
+    pub(crate) fn since(&self) -> Instant {
+        self.since
+    }
+
     pub(crate) fn waits(&self) -> bool {
         self.waits
     }

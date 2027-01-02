@@ -1,15 +1,31 @@
 //! Who lives in the house. Each pose is calculated, so they can do anything at
 //! any time and never have to finish a movement first.
 
+use crate::catalog::Slot;
 use crate::model::Mesh;
 use crate::scene::Scene;
 use crate::space::{Place, V, ease, mix};
 use std::f32::consts::{FRAC_PI_2, PI};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Claudlet,
     Dot,
+    /// A command that nobody but the reader runs.
+    Parcel,
+}
+
+impl Kind {
+    pub const PROVIDERS: [Self; 2] = [Self::Claudlet, Self::Dot];
+
+    /// What its provider is called in `.vers` files.
+    pub fn provider(self) -> &'static str {
+        match self {
+            Self::Claudlet => "claude",
+            Self::Dot => "codex",
+            Self::Parcel => "",
+        }
+    }
 }
 
 /// What it has in its hands.
@@ -22,7 +38,20 @@ pub enum Hold {
     Log,
     /// How far the page is turned.
     Book(f32),
+    /// Where the pencil is, from its left to its right.
+    Pad(f32),
+    /// How high it is lifted.
+    Hammer(f32),
+    Flag {
+        failed: bool,
+        wave: f32,
+    },
+    /// How far something is put into it.
+    Bag(f32),
 }
+
+/// What somebody wears: where, and which mesh it is.
+pub type Look = Vec<(Slot, usize)>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Pose {
@@ -43,6 +72,7 @@ pub struct Pose {
     pub look: [f32; 2],
     /// 1 if its eyes are open.
     pub eyes: f32,
+    /// Below 0 it is sad.
     pub smile: f32,
     pub sits: bool,
     pub hold: Hold,
@@ -117,9 +147,9 @@ impl Parts<'_> {
     }
 
     fn smile(&mut self, place: &Place, pose: &Pose) {
-        if pose.smile > 0. && pose.eyes > 0.2 {
+        if pose.smile.abs() > 0.05 && pose.eyes > 0.2 {
             // Never so flat that it is too thin to be seen.
-            let much = mix(0.5, 1., pose.smile);
+            let much = mix(0.5, 1., pose.smile.abs()) * pose.smile.signum();
             self.put(Mesh::Smile, place.stretch(V(1., 1., much)));
         }
     }
@@ -135,6 +165,23 @@ impl Parts<'_> {
                 self.put(Mesh::Bell, place);
                 let at = V(0., -swing * 0.12, -0.03);
                 self.put(Mesh::Clapper, place.move_by(at));
+            }
+            Hold::Pad(along) => {
+                let place = place.roll(-0.75);
+                self.put(Mesh::Pad, place);
+                let at = V(0.02, mix(-0.09, 0.09, along), 0.04);
+                self.put(Mesh::Pencil, place.move_by(at));
+            }
+            Hold::Hammer(up) => self.put(Mesh::Hammer, place.roll(mix(1.15, -0.35, up))),
+            Hold::Flag { failed, wave } => {
+                let mesh = if failed { Mesh::FlagFailed } else { Mesh::Flag };
+                self.put(mesh, place.pitch(wave));
+            }
+            Hold::Bag(down) => {
+                let flat = 1. - down * 0.12;
+                self.put(Mesh::Bag, place.stretch(V(1., 1., flat)));
+                let at = V(-0.05, 0., mix(0.5, 0.2, down));
+                self.put(Mesh::Pad, place.move_by(at).roll(-1.3).scale(0.7));
             }
             Hold::Log => self.put(Mesh::Log, place.yaw(FRAC_PI_2)),
             Hold::Book(page) => {
@@ -152,10 +199,16 @@ impl Parts<'_> {
 }
 
 /// Adds somebody to the scene, and says which body it is.
-pub fn act(kind: Kind, pose: &Pose, scene: &mut Scene) -> usize {
+pub fn act(kind: Kind, pose: &Pose, look: &Look, scene: &mut Scene) -> usize {
     match kind {
-        Kind::Claudlet => claudlet(pose, scene),
-        Kind::Dot => dot(pose, scene),
+        Kind::Claudlet => claudlet(pose, look, scene),
+        Kind::Dot => dot(pose, look, scene),
+        Kind::Parcel => {
+            let place = Place::at(pose.at).yaw(pose.facing).scale(pose.size);
+            let body = scene.body(vec![(place.point(V(0., 0., 0.2)), 0.24 * pose.size)]);
+            scene.put(Some(body), Mesh::Parcel, place);
+            body
+        }
     }
 }
 
@@ -169,7 +222,7 @@ const LEGS: [(f32, f32); 6] = [
     (-0.15, -0.28),
 ];
 
-fn claudlet(pose: &Pose, scene: &mut Scene) -> usize {
+fn claudlet(pose: &Pose, look: &Look, scene: &mut Scene) -> usize {
     let baby = ease(0.9, 0.5, pose.size);
     let ground = Place::at(pose.at).yaw(pose.facing).scale(pose.size);
     let wide = 1. / pose.tall.sqrt();
@@ -237,16 +290,31 @@ fn claudlet(pose: &Pose, scene: &mut Scene) -> usize {
     }
     let mouth = V(0.285, gaze, high - 0.075 + lift);
     parts.smile(&body.move_by(mouth), pose);
+    // A bag stands on the floor.
+    let body_lift = if pose.sits { 0. } else { leg };
     let hands = body.move_by(match pose.hold {
         Hold::Bell(_) => V(0.2, -0.56, 0.3),
         Hold::Log => V(0.42, 0., 0.3),
+        Hold::Flag { .. } => V(0.16, -0.56, 0.12),
+        Hold::Hammer(_) => V(0.3, -0.42, 0.34),
+        Hold::Bag(_) => V(0.52, 0., -0.02 - body_lift),
         _ => V(0.46, 0., 0.24),
     });
     parts.held(pose.hold, &hands);
+    for (slot, mesh) in look {
+        let at = match slot {
+            Slot::Head => V(0., 0., 0.56),
+            // Where it looks.
+            Slot::Face => V(0., gaze, lift),
+            Slot::Neck | Slot::Body => V::default(),
+        };
+        let place = body.move_by(at);
+        parts.scene.put_model(Some(who), *mesh, place);
+    }
     who
 }
 
-fn dot(pose: &Pose, scene: &mut Scene) -> usize {
+fn dot(pose: &Pose, look: &Look, scene: &mut Scene) -> usize {
     let baby = ease(0.9, 0.5, pose.size);
     let radius = 0.37;
     let wide = 1. / pose.tall.sqrt();
@@ -259,7 +327,10 @@ fn dot(pose: &Pose, scene: &mut Scene) -> usize {
     let who = scene.body(vec![(body.origin(), radius * pose.size)]);
     let mut parts = Parts { scene, body: who };
     parts.put(Mesh::Dot, body);
-    parts.put(Mesh::Curl, body);
+    // There is no room for it under a hat.
+    if !look.iter().any(|(slot, _)| *slot == Slot::Head) {
+        parts.put(Mesh::Curl, body);
+    }
 
     let eyes = mix(1., 1.16, baby);
     let on = |left: f32, up: f32| {
@@ -280,7 +351,21 @@ fn dot(pose: &Pose, scene: &mut Scene) -> usize {
         parts.put(Mesh::Hand, body.move_by(at));
     }
     parts.smile(&on(gaze, -0.14 + lift), pose);
-    parts.held(pose.hold, &body.move_by(V(0.5, 0., -0.17)));
+    let hands = match pose.hold {
+        Hold::Bell(_) | Hold::Flag { .. } => V(0.16, -0.5, -0.2),
+        Hold::Hammer(_) => V(0.3, -0.42, 0.),
+        Hold::Bag(_) => V(0.54, 0., -0.36),
+        _ => V(0.5, 0., -0.17),
+    };
+    parts.held(pose.hold, &body.move_by(hands));
+    for (slot, mesh) in look {
+        let place = match slot {
+            Slot::Head => body.move_by(V(0., 0., radius)),
+            Slot::Face => body.yaw(gaze).roll(-lift),
+            Slot::Neck | Slot::Body => body,
+        };
+        parts.scene.put_model(Some(who), *mesh, place);
+    }
     who
 }
 
@@ -303,9 +388,9 @@ mod tests {
                         ..Pose::default()
                     };
                     let mut scene = Scene::default();
-                    act(kind, &pose, &mut scene);
+                    act(kind, &pose, &Look::new(), &mut scene);
                     let corners = scene.parts.iter().flat_map(|part| {
-                        let corners = meshes[part.mesh as usize].iter().flat_map(|f| f.corners);
+                        let corners = meshes[part.mesh].iter().flat_map(|f| f.corners);
                         corners.map(|corner| part.place.point(corner).2)
                     });
                     let lowest = corners.fold(f32::MAX, f32::min);

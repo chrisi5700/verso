@@ -385,6 +385,11 @@ impl VersoWindow {
         self.map = Some(map);
     }
 
+    /// The branch that is checked out.
+    pub(crate) fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.active
     }
@@ -869,6 +874,7 @@ impl VersoWindow {
             | Command::ShowQueue
             | Command::NewTerminal
             | Command::ToggleOutput
+            | Command::OpenVers
             | Command::OpenSettings
             | Command::Quit
             | Command::SearchCommands
@@ -1034,6 +1040,7 @@ impl VersoWindow {
                 self.set_tab(Tab::Remote, cx);
             }
             Command::OpenSettingsFile => self.open_settings_file(window, cx),
+            Command::OpenVers => self.open_vers(window, cx),
             Command::CloseTab if self.tab == Tab::Statistics => self.close_statistics(cx),
             Command::CloseTab if self.tab == Tab::Remote => self.close_remote(cx),
             Command::CloseTab => self.close_settings(cx),
