@@ -3,7 +3,7 @@
 
 use super::collect::{self, EARNED, Gain};
 use super::file;
-use super::view::{VersView, image, locks};
+use super::view::{VersView, image, locks, use_of};
 use crate::agent::framed;
 use crate::theme::{self, rgb, ui};
 use crate::usage;
@@ -13,11 +13,12 @@ use gpui::{
     prelude::*, px, relative,
 };
 use gpui_component::input::{Input, InputState};
+use gpui_component::tooltip::Tooltip;
 use std::sync::Arc;
 use verso_github::Hub;
 use verso_vers::{Exhibit, Home, Kind, Look, Piece, Placed, Preview, View};
 
-pub(super) const WIDTH: f32 = 320.;
+pub(super) const WIDTH: f32 = 352.;
 /// How large a small picture is, in pixels of the screen.
 const SHOT: usize = 208;
 /// The colour behind them.
@@ -73,6 +74,14 @@ fn small(text: impl Into<SharedString>) -> gpui::Div {
         .text_size(ui(12.))
         .text_color(rgb(theme::MUTED))
         .child(text.into())
+}
+
+/// The text of a card, if it has one. It keeps the button at the bottom.
+fn filling(text: impl Into<SharedString>) -> gpui::Div {
+    let text = text.into();
+    div()
+        .flex_1()
+        .children((!text.is_empty()).then(|| small(text)))
 }
 
 /// Cards, two in a row.
@@ -188,6 +197,18 @@ impl VersView {
         } else {
             theme::CONTROL_LINE
         };
+        let library = self.card.as_ref().map(|card| card.library.clone());
+        let uses = library.iter().flat_map(|library| library.uses(id));
+        let uses = uses.map(|(what, count)| {
+            let (name, text) = use_of(what, count);
+            let text = SharedString::from(text);
+            div()
+                .id(name)
+                .flex_none()
+                .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                .child(icon(name, 14., theme::MUTED))
+        });
+        let uses: Vec<_> = uses.collect();
         div()
             .id(SharedString::from(format!("card-{id}")))
             .min_w_0()
@@ -200,7 +221,14 @@ impl VersView {
             .border_color(rgb(edge))
             .bg(rgb(UNDER))
             .child(self.shot(id, on, cx))
-            .child(div().truncate().child(name.to_owned()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+                    .children(uses),
+            )
     }
 
     /// What is not placed anywhere.
@@ -281,7 +309,7 @@ impl VersView {
             let owned = home.owned.get(&item.id).copied().unwrap_or(0);
             let id = item.id.clone();
             let can = home.timber >= item.price;
-            let buy = action(format!("Buy for {}", item.price), can);
+            let buy = action(format!("Buy for {} Timber", item.price), can);
             let buy = buy.when(can, |buy| {
                 buy.on_click(cx.listener(move |this, _, _, cx| {
                     let (Some(card), bought) = (this.card.clone(), id.clone()) else {
@@ -298,10 +326,11 @@ impl VersView {
             });
             let about = match owned {
                 0 => item.about.clone(),
+                owned if item.about.is_empty() => format!("You have {owned}"),
                 owned => format!("You have {owned}. {}", item.about),
             };
             let one = self.card(&item.id, None, &item.name, false, cx);
-            let one = one.child(small(about).flex_1()).child(buy);
+            let one = one.child(filling(about)).child(buy);
             items.push(one.into_any_element());
         }
         let mut buildings = Vec::new();
@@ -311,7 +340,7 @@ impl VersView {
             let can = !has && home.timber >= place.price;
             let buy = match has {
                 true => action("Yours", false),
-                false => action(format!("Buy for {}", place.price), can),
+                false => action(format!("Buy for {} Timber", place.price), can),
             };
             let buy = buy.when(can, |buy| {
                 buy.on_click(cx.listener(move |this, _, _, cx| {
@@ -328,7 +357,7 @@ impl VersView {
                 }))
             });
             let one = self.card(&place.id, None, &place.name, false, cx);
-            let one = one.child(small(place.about.clone()).flex_1()).child(buy);
+            let one = one.child(filling(place.about.clone())).child(buy);
             buildings.push(one.into_any_element());
         }
         let mut earned = Vec::new();
@@ -343,7 +372,7 @@ impl VersView {
             };
             let has = home.achievements.contains(id);
             let one = self.card(id, on, &name, false, cx);
-            let one = one.child(small(why).flex_1());
+            let one = one.child(filling(why));
             let one = one.child(small(if has { "Yours" } else { "Not yet" }));
             earned.push(one.into_any_element());
         }
@@ -351,12 +380,11 @@ impl VersView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(small("Each of your commits is one Timber."))
             .child(title("Buildings"))
             .child(grid(buildings))
             .child(title("Furniture and garden"))
             .child(grid(items))
-            .child(title("Given for what you did"))
+            .child(title("Achievement rewards"))
             .child(grid(earned))
             .into_any_element()
     }
@@ -390,7 +418,7 @@ impl VersView {
                 .is_some_and(|(_, _, id)| *id == wear.id);
             let (id, slot) = (wear.id.clone(), wear.slot);
             let mut one = self.card(&wear.id, Some(kind), &wear.name, on || tries, cx);
-            one = one.child(small(wear.about.clone()).flex_1());
+            one = one.child(filling(wear.about.clone()));
             one = if has {
                 let button = action(if on { "Take off" } else { "Put on" }, true);
                 one.child(button.on_click(cx.listener(move |this, _, _, cx| {
@@ -407,7 +435,7 @@ impl VersView {
             } else {
                 let can = home.stardust >= wear.price;
                 let bought = wear.id.clone();
-                let buy = action(format!("Buy for {}", wear.price), can);
+                let buy = action(format!("Buy for {} Stardust", wear.price), can);
                 let buy = buy.when(can, |buy| {
                     buy.on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -438,18 +466,12 @@ impl VersView {
             };
             cards.push(one.into_any_element());
         }
-        let rate = collect::TOKENS / 1000;
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(small(format!(
-                "{rate},000 tokens written by models are one Stardust."
-            )))
             .child(div().flex().child(segments().children(kinds)))
-            .child(small(
-                "Click something to see how it looks. All of them wear the same.",
-            ))
+            .child(small("Click something to try it on."))
             .child(grid(cards))
             .into_any_element()
     }

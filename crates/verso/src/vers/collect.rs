@@ -22,7 +22,7 @@ const MOST_LETTERS: usize = 3000;
 /// What is given for things done, and when.
 pub const EARNED: [(&str, &str); 4] = [
     ("mat", "For your first commit"),
-    ("ship", "For 100 commits, every plank replaced"),
+    ("ship", "For 100 commits"),
     ("glasses", "For 10 pull requests in the album"),
     ("jester", "For five chats at once"),
 ];

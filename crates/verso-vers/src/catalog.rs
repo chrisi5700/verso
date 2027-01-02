@@ -21,6 +21,8 @@ pub struct Catalog {
 pub struct PlaceInfo {
     pub id: String,
     pub name: String,
+    /// Only what its name and what it is used for do not say.
+    #[serde(default)]
     pub about: String,
     /// In Timber. Free places are there from the beginning.
     #[serde(default)]
@@ -65,6 +67,8 @@ pub enum On {
 pub struct Item {
     pub id: String,
     pub name: String,
+    /// Only what its name and what it is used for do not say.
+    #[serde(default)]
     pub about: String,
     /// In Timber. What costs nothing is not for sale.
     #[serde(default)]
@@ -109,6 +113,8 @@ impl Slot {
 pub struct Wear {
     pub id: String,
     pub name: String,
+    /// Only what its name and what it is used for do not say.
+    #[serde(default)]
     pub about: String,
     /// In Stardust. What costs nothing is not for sale.
     #[serde(default)]

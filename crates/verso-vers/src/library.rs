@@ -161,6 +161,31 @@ impl Library {
         self.models.insert(id, model);
     }
 
+    /// What can be done at an item, such as `read`, and by how many. What
+    /// has a lamp is for `light`.
+    pub fn uses(&self, id: &str) -> Vec<(&str, usize)> {
+        let mut all: Vec<(&str, usize)> = Vec::new();
+        let item = self.catalog.item(id);
+        for mark in item
+            .and_then(|_| self.model(id))
+            .iter()
+            .flat_map(|model| &model.marks)
+        {
+            let (what, count) = match &*mark.name {
+                "lamp" | "bulb" => ("light", 0),
+                name => match name.strip_prefix("use-") {
+                    Some(what) => (what, 1),
+                    None => continue,
+                },
+            };
+            match all.iter_mut().find(|(known, _)| *known == what) {
+                Some((_, known)) => *known += count,
+                None => all.push((what, count)),
+            }
+        }
+        all
+    }
+
     pub fn model(&self, id: &str) -> Option<&Model> {
         self.models.get(id)
     }
@@ -188,6 +213,16 @@ mod tests {
                 "{id} has nothing to see"
             );
         }
+    }
+
+    #[test]
+    fn items_say_what_they_are_used_for() {
+        let library = Library::load().unwrap();
+        assert_eq!(library.uses("chess"), [("idle", 2)]);
+        assert_eq!(library.uses("desk").len(), 2);
+        assert_eq!(library.uses("lanterns"), [("light", 0)]);
+        assert!(library.uses("rug").is_empty());
+        assert!(library.uses("museum").is_empty());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! Pictures come back from the graphics card and are shown like any other
 //! image, as GPUI cannot show our texture. See `verso_vers::Surface`.
 
+use super::collect::TOKENS;
 use super::file::{self, Stamp};
 use super::panel::{Panel, Shot, WIDTH};
 use super::{library, workspaces};
@@ -15,11 +16,12 @@ use crate::window::{icon, muted, segment, segments};
 use crate::workspaces::Resident;
 use gpui::{
     AnyElement, App, Bounds, Context, Corners, Entity, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseMoveEvent, Pixels, Point, Render, RenderImage, SharedString, Task, Window,
-    canvas, div, point, prelude::*, px, size,
+    MouseButton, MouseMoveEvent, Pixels, Point, Render, RenderImage, SharedString, Stateful, Task,
+    Window, canvas, div, point, prelude::*, px, size,
 };
 use gpui_component::ActiveTheme;
 use gpui_component::input::InputState;
+use gpui_component::tooltip::Tooltip;
 use image::{Frame, RgbaImage};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -551,8 +553,15 @@ impl VersView {
         };
         self.hovered_piece = match (self.hovered, self.panel) {
             (None, Some(Panel::Decorate)) => piece(),
-            // Furniture says nothing.
-            (None, _) => piece().filter(|piece| matches!(piece, Piece::Exhibit(_))),
+            // What is only for decoration says nothing.
+            (None, _) => piece().filter(|piece| match piece {
+                Piece::Exhibit(_) => true,
+                Piece::Item(index) => {
+                    let room = self.rooms.get(&self.place);
+                    let found = room.and_then(|room| room.pieces.get(*index));
+                    found.is_some_and(|(_, placed)| !card.library.uses(&placed.item).is_empty())
+                }
+            }),
             _ => None,
         };
         cx.notify();
@@ -808,6 +817,7 @@ impl VersView {
 
     /// Who or what the mouse is at.
     fn card_at_mouse(&self) -> Option<AnyElement> {
+        let mut uses = Vec::new();
         let (title, lines): (SharedString, Vec<SharedString>) = match &self.hovered_piece {
             Some(Piece::Exhibit(key)) => {
                 let exhibit = self.exhibit(key)?;
@@ -821,6 +831,7 @@ impl VersView {
                 let (_, placed) = room.pieces.get(*index)?;
                 let card = self.card.as_ref()?;
                 let item = card.library.catalog.item(&placed.item)?;
+                uses = card.library.uses(&placed.item);
                 (item.name.clone().into(), vec![item.about.clone().into()])
             }
             None => {
@@ -877,7 +888,17 @@ impl VersView {
                             .text_color(rgb(theme::MUTED))
                             .child(line)
                     }),
-            );
+            )
+            .children(uses.into_iter().map(|(what, count)| {
+                let (name, text) = use_of(what, count);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_color(rgb(theme::MUTED))
+                    .child(icon(name, 14., theme::MUTED))
+                    .child(text)
+            }));
         // Above the mouse if there is no room below it.
         let card = if y > high * 0.7 {
             card.bottom(px(high - y + 12.))
@@ -977,6 +998,8 @@ impl VersView {
                 },
             )),
         };
+        let timber = "1 for each of your commits".to_owned();
+        let stardust = format!("1 for {},000 tokens that models write", TOKENS / 1000);
         let bar = div()
             .flex_none()
             .px_3()
@@ -1002,17 +1025,41 @@ impl VersView {
                     .flex()
                     .items_center()
                     .gap_4()
-                    .child(amount("trees", home.timber, "Timber"))
-                    .child(amount("sparkles", home.stardust, "Stardust"))
+                    .child(amount("trees", home.timber, "Timber", timber))
+                    .child(amount("sparkles", home.stardust, "Stardust", stardust))
                     .child(collect),
             );
         Some(bar.into_any_element())
     }
 }
 
-/// How much there is of a currency.
-fn amount(name: &str, much: u64, of: &str) -> gpui::Div {
+/// The icon and the words for what can be done at furniture.
+pub(super) fn use_of(what: &str, count: usize) -> (&'static str, String) {
+    let (icon, text) = match what {
+        "think" => ("brain", "Thinking"),
+        "read" => ("book-open", "Reading and searching"),
+        "edit" => ("pencil", "Editing files"),
+        "write" => ("message-square", "Writing answers"),
+        "command" => ("terminal", "Commands outside the queue"),
+        "tend" => ("flame", "Running the queue"),
+        "queue" => ("list-ordered", "Waiting in the queue"),
+        "rest" => ("bed", "Waiting for a usage limit"),
+        "idle" => ("coffee", "Idle"),
+        "light" => ("lamp", "Light"),
+        _ => ("circle", "Something else"),
+    };
+    match count {
+        0 | 1 => (icon, text.to_owned()),
+        _ => (icon, format!("{text}, {count} places")),
+    }
+}
+
+/// How much there is of a currency, and what it is for.
+fn amount(name: &str, much: u64, of: &'static str, from: String) -> Stateful<gpui::Div> {
+    let from = SharedString::from(from);
     div()
+        .id(of)
+        .tooltip(move |window, cx| Tooltip::new(from.clone()).build(window, cx))
         .flex()
         .flex_none()
         .items_center()
@@ -1096,7 +1143,11 @@ impl Render for VersView {
                 }
             },
         );
-        let points = self.hovered.is_some() || self.hovered_piece.is_some();
+        let points = match &self.hovered_piece {
+            Some(Piece::Item(_)) => self.panel == Some(Panel::Decorate),
+            Some(Piece::Exhibit(_)) => true,
+            None => self.hovered.is_some(),
+        };
         let area = div()
             .id("vers-area")
             .debug_selector(|| "vers-area".into())
@@ -1197,7 +1248,7 @@ mod tests {
     fn what_is_placed_is_written_to_the_file(cx: &mut TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("home.vers");
-        std::fs::write(&file, "timber = 3").unwrap();
+        std::fs::write(&file, "timber = 5").unwrap();
         let (view, cx) = open(directory.path(), ["old\n", "new\n"], cx);
         view.update(cx, |view, cx| {
             view.open_path(&RepoPath::new("home.vers"), cx)

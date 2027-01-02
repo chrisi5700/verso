@@ -38,7 +38,8 @@ takes. Its `id` is the name of the file.
 ## Add one
 
 Save the file in its folder and add an entry to `catalog.toml`. Those that are
-there show how. It is in the shop at once. Without a `price` it cannot be
+there show how. It is in the shop at once, with an icon for each use that its
+marks have. An `about` is only needed for what these do not say. Without a `price` it cannot be
 bought, which is for what one gets for an achievement (`EARNED` in
 `crates/verso/src/vers/collect.rs`).
 

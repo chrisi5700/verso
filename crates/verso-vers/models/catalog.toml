@@ -8,7 +8,6 @@
 [[place]]
 id = "house"
 name = "House"
-about = "Where everybody works."
 tiles = [16, 16]
 yard = 3
 starter = [
@@ -26,8 +25,8 @@ starter = [
 [[place]]
 id = "museum"
 name = "Museum"
-about = "Walls and floor for what became of your pull requests."
-price = 20
+about = "Shows what became of your pull requests."
+price = 40
 tiles = [16, 16]
 yard = 3
 
@@ -38,7 +37,6 @@ yard = 3
 [[item]]
 id = "hearth"
 name = "Hearth"
-about = "Burns while the queue runs something."
 size = [6, 3]
 on = "floor"
 group = "furnace"
@@ -47,7 +45,6 @@ starter = true
 [[item]]
 id = "bench"
 name = "Bench"
-about = "The first two in the queue wait here."
 size = [4, 2]
 on = "floor"
 starter = true
@@ -55,7 +52,6 @@ starter = true
 [[item]]
 id = "shelf"
 name = "Bookshelf"
-about = "Those who read or search come here."
 size = [5, 1]
 on = "floor"
 starter = true
@@ -63,7 +59,6 @@ starter = true
 [[item]]
 id = "desk"
 name = "Writing desk"
-about = "Answers are written here."
 size = [4, 4]
 on = "floor"
 starter = true
@@ -71,7 +66,6 @@ starter = true
 [[item]]
 id = "bed"
 name = "Bed"
-about = "For whoever reached a limit."
 size = [3, 5]
 on = "floor"
 starter = true
@@ -79,14 +73,12 @@ starter = true
 [[item]]
 id = "rug"
 name = "Round rug"
-about = "The middle of the house."
 size = [7, 7]
 on = "rug"
 starter = true
 [[item]]
 id = "workbench"
 name = "Workbench"
-about = "Files are edited here."
 size = [4, 3]
 on = "floor"
 starter = true
@@ -94,7 +86,6 @@ starter = true
 [[item]]
 id = "sidetable"
 name = "Side table"
-about = "For commands that are not in the queue."
 size = [2, 3]
 on = "floor"
 starter = true
@@ -102,7 +93,6 @@ starter = true
 [[item]]
 id = "poufs"
 name = "Poufs"
-about = "Two can sit here and think."
 size = [4, 2]
 on = "floor"
 starter = true
@@ -110,104 +100,92 @@ starter = true
 [[item]]
 id = "plant"
 name = "House plant"
-about = "Never needs water."
-price = 2
+price = 4
 size = [2, 2]
 on = "floor"
 
 [[item]]
 id = "runner"
 name = "Woven runner"
-about = "A long rug that fits beneath a queue."
-price = 3
+price = 6
 size = [6, 2]
 on = "rug"
 
 [[item]]
 id = "herbs"
 name = "Herb box"
-about = "Rosemary and lavender for the garden."
-price = 4
+price = 8
 size = [3, 1]
 on = "yard"
 
 [[item]]
 id = "lamp"
 name = "Floor lamp"
-about = "Makes a corner warm."
-price = 4
+price = 8
 size = [1, 1]
 on = "floor"
 
 [[item]]
 id = "lanterns"
 name = "Paper lanterns"
-about = "A string of warm lights for a wall."
-price = 5
+price = 10
 size = [4, 1]
 on = "wall"
 
 [[item]]
 id = "armchair"
 name = "Armchair"
-about = "Idle ones like to sit here."
-price = 5
+price = 10
 size = [2, 2]
 on = "floor"
 
 [[item]]
 id = "longbench"
 name = "Queue bench"
-about = "Room for three more in the queue."
-price = 6
+price = 12
 size = [6, 2]
 on = "floor"
 
 [[item]]
 id = "clock"
 name = "Alpine wall clock"
-about = "Carved from wood, with a pinecone as its pendulum."
-price = 7
+price = 14
 size = [2, 1]
 on = "wall"
 
 [[item]]
 id = "drafting"
 name = "Drafting table"
-about = "Another place to think, with a plan and a ruler."
-price = 7
+price = 14
 size = [4, 4]
 on = "floor"
 
 [[item]]
 id = "typewriter"
 name = "Brass typewriter"
-about = "Another place to edit files."
-price = 8
+price = 16
 size = [3, 3]
 on = "floor"
 
 [[item]]
 id = "chess"
 name = "Chess table"
-about = "Two idle ones can play, and leave at any time."
-price = 9
+price = 18
 size = [5, 2]
 on = "floor"
 
 [[item]]
 id = "pond"
 name = "Koi pond"
-about = "Idle ones watch the fish."
-price = 10
+price = 20
 size = [4, 3]
 on = "yard"
 
 [[item]]
 id = "cauldron"
 name = "Copper cauldron"
-about = "Can take the place of the hearth."
-price = 12
+about = "Can replace the hearth."
+price = 24
 size = [4, 3]
 on = "floor"
 group = "furnace"
@@ -217,22 +195,19 @@ group = "furnace"
 [[item]]
 id = "mat"
 name = "Welcome mat"
-about = "For the first commit."
 size = [3, 2]
 on = "rug"
 
 [[item]]
 id = "chair"
 name = "Folding chair"
-about = "For a day spent in the queue."
-price = 3
+price = 6
 size = [2, 2]
 on = "yard"
 
 [[item]]
 id = "ship"
 name = "Model ship"
-about = "For a hundred contexts made smaller."
 size = [2, 1]
 on = "floor"
 
@@ -242,76 +217,65 @@ on = "floor"
 [[wear]]
 id = "bow"
 name = "Pink bow"
-about = "A little to the side."
-price = 3
+price = 6
 slot = "head"
 
 [[wear]]
 id = "beanie"
 name = "Beanie"
-about = "With a bobble."
-price = 4
+price = 8
 slot = "head"
 
 [[wear]]
 id = "scarf"
 name = "Red wool scarf"
-about = "With long tassels."
-price = 5
+price = 10
 slot = "neck"
 
 [[wear]]
 id = "cap"
 name = "Stationmaster's cap"
-about = "Keeps the queue in order."
-price = 9
+price = 18
 slot = "head"
 
 [[wear]]
 id = "baker"
 name = "Baker's hat"
-about = "Smells of bread."
-price = 10
+price = 20
 slot = "head"
 
 [[wear]]
 id = "apron"
 name = "Baker's apron"
-about = "Goes with the hat."
-price = 10
+price = 20
 slot = "body"
 
 [[wear]]
 id = "wizard"
 name = "Wizard hat"
-about = "Floppy, with stars on it."
-price = 12
+price = 24
 slot = "head"
 
 [[wear]]
 id = "crown"
 name = "Crescent crown"
-about = "For astronomers at court."
-price = 12
+price = 24
 slot = "head"
 
 [[wear]]
 id = "cloak"
 name = "Star cloak"
-about = "Goes with the crown."
-price = 14
+price = 28
 slot = "body"
 
 [[wear]]
 id = "jester"
 name = "Jester hat"
-about = "For five chats at once."
 slot = "head"
 
 [[wear]]
 id = "glasses"
 name = "Reading glasses"
-about = "For ten thousand files opened."
 slot = "face"
 
 # Works of art are what pull requests become. Which one depends on the

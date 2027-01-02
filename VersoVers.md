@@ -123,7 +123,7 @@ Start with a small choice of free outfits and furnishings. Price the first purch
 
 The shop is the main way to play between turns. **Timber buys decorative furniture, functional furniture, buildings and landscaping. Stardust buys outfits, individual accessories and gestures.** Each item below is sold individually. Themes help the user find matching pieces, and any combination can share a room.
 
-For example, while a build runs, spend 3 Timber on a runner and 6 Timber on a queue bench. Lay the runner in front of the hearth and put the bench alongside it. The two waiting Claudlets sit down in order. Spend 12 Stardust on a wizard hat, equip it on Claude and all five Claudlets wear it. The build continues uninterrupted.
+For example, while a build runs, spend 6 Timber on a runner and 12 Timber on a queue bench. Lay the runner in front of the hearth and put the bench alongside it. The two waiting Claudlets sit down in order. Spend 24 Stardust on a wizard hat, equip it on Claude and all five Claudlets wear it. The build continues uninterrupted.
 
 The following prices illustrate relative costs. Currency earning rates and final prices still need balancing.
 
@@ -133,11 +133,11 @@ These pieces change the look of a space. Place them wherever they fit without as
 
 | Item | Price | What appears in the world |
 | --- | ---: | --- |
-| Woven runner | 3 Timber | A long patterned rug that fits beneath a queue or between museum displays. |
-| Herb boxes | 4 Timber | A row of rosemary and lavender along a cottage windowsill. |
-| Paper lanterns | 5 Timber | A string of warm lights above a doorway or garden path. |
-| Alpine wall clock | 7 Timber | A carved wooden clock with a gently swinging pinecone pendulum. |
-| Koi pond | 10 Timber | A garden pool with lily pads and bright fish circling beneath the surface. |
+| Woven runner | 6 Timber | A long patterned rug that fits beneath a queue or between museum displays. |
+| Herb boxes | 8 Timber | A row of rosemary and lavender along a cottage windowsill. |
+| Paper lanterns | 10 Timber | A string of warm lights above a doorway or garden path. |
+| Alpine wall clock | 14 Timber | A carved wooden clock with a gently swinging pinecone pendulum. |
+| Koi pond | 20 Timber | A garden pool with lily pads and bright fish circling beneath the surface. |
 
 #### Functional furniture · Timber
 
@@ -145,12 +145,12 @@ Functional pieces give inhabitants something to use, change how a live activity 
 
 | Item | Price | What it does |
 | --- | ---: | --- |
-| Queue bench | 6 Timber | The first two agents waiting for the scheduler sit in order. Others line up behind them. The next agent rises when its turn arrives. |
-| Drafting table | 7 Timber | A thinking inhabitant unrolls a plan and sketches with a ruler at this desk. |
-| Brass typewriter | 8 Timber | An editing inhabitant types at the workbench and occasionally returns the carriage. |
-| Chess table | 9 Timber | Two idle inhabitants can play a game. Either can leave midgame when its chat resumes. |
-| Glass display case | 10 Timber | Holds a small PR artifact and its plaque in the house or museum. Storing the case returns the exhibit to the album. |
-| Copper cauldron | 12 Timber | Replaces the furnace. An inhabitant stirs a bubbling brew while a scheduled process runs. The flame still indicates an occupied slot. |
+| Queue bench | 12 Timber | The first two agents waiting for the scheduler sit in order. Others line up behind them. The next agent rises when its turn arrives. |
+| Drafting table | 14 Timber | A thinking inhabitant unrolls a plan and sketches with a ruler at this desk. |
+| Brass typewriter | 16 Timber | An editing inhabitant types at the workbench and occasionally returns the carriage. |
+| Chess table | 18 Timber | Two idle inhabitants can play a game. Either can leave midgame when its chat resumes. |
+| Glass display case | 20 Timber | Holds a small PR artifact and its plaque in the house or museum. Storing the case returns the exhibit to the album. |
+| Copper cauldron | 24 Timber | Replaces the furnace. An inhabitant stirs a bubbling brew while a scheduled process runs. The flame still indicates an occupied slot. |
 
 A functional piece can be used as soon as it is placed. New idle activities are purely for fun. A second bench adds seating, and a larger cauldron changes the scene. Neither changes the scheduler.
 
@@ -160,12 +160,12 @@ Try an item on a provider in the wardrobe. Preview complete outfits together or 
 
 | Item | Price | What the user gets |
 | --- | ---: | --- |
-| Red wool scarf | 5 Stardust | A neck accessory with oversized tassels that trail behind a moving inhabitant. |
-| Magnifying glass | 8 Stardust | A reading gesture that brings the inhabitant close to the page to inspect a line. |
-| Wizard hat | 12 Stardust | A floppy, star-stitched hat that dips when the wearer bends over a book. |
-| Stationmaster outfit | 18 Stardust | A peaked cap, navy jacket and pocket watch. The wearer checks the time while queued. |
-| Alpine baker outfit | 20 Stardust | A flour-dusted apron and rolled cap. The wearer brushes flour off the apron between turns. |
-| Court astronomer outfit | 24 Stardust | A crescent crown and embroidered cloak. The wearer traces a constellation while thinking. |
+| Red wool scarf | 10 Stardust | A neck accessory with oversized tassels that trail behind a moving inhabitant. |
+| Magnifying glass | 16 Stardust | A reading gesture that brings the inhabitant close to the page to inspect a line. |
+| Wizard hat | 24 Stardust | A floppy, star-stitched hat that dips when the wearer bends over a book. |
+| Stationmaster outfit | 36 Stardust | A peaked cap, navy jacket and pocket watch. The wearer checks the time while queued. |
+| Alpine baker outfit | 40 Stardust | A flour-dusted apron and rolled cap. The wearer brushes flour off the apron between turns. |
+| Court astronomer outfit | 48 Stardust | A crescent crown and embroidered cloak. The wearer traces a constellation while thinking. |
 
 Outfits leave activity cues visible. A stationmaster waiting for approval still faces the camera and holds up the bell.
 
@@ -264,11 +264,12 @@ The IDE remembers the selected file path as a personal setting. Only the selecte
 
 ### What is there so far
 
-- **Buildings.** The house and the museum, which costs 20 Timber. Each is shown by itself, with a tab for each above the scene. There are no grounds around them yet.
+- **Buildings.** The house and the museum, which costs 40 Timber. Each is shown by itself, with a tab for each above the scene. There are no grounds around them yet.
 - **Rates.** One commit is 1 Timber, and 50,000 output tokens are 1 Stardust. A new world begins with 20 of each. The first Collect reaches back 7 days.
 - **Collect** also asks GitHub for the pull requests that the user opened in this repository, closed ones included, and puts them into the album. It does so only when pressed.
 - **Keepsakes.** A welcome mat for the first commit, a model ship for 100 commits, reading glasses for 10 pull requests and a jester hat for five chats at once. Those of the list above that need counts Verso does not keep are left out. The folding chair is sold instead.
 - **Placing.** R or the right mouse button turns, Del stores and Esc cancels. What is in the way is shown in red, with the room that it keeps for its users.
+- **What furniture is for** is shown by icons in the shop and the storage, and by words when the mouse is over it. Both come from the marks in its model.
 - **The user's world** is the one set under Settings > Vers. Any other can be looked at and decorated, and collects nothing.
 
 ## 8. Steps
@@ -280,8 +281,8 @@ The IDE remembers the selected file path as a personal setting. Only the selecte
 
 ### Checks for steps 2 to 4
 
-- Preview a runner and cancel. Buy the runner and queue bench with 9 Timber. Verify both placements, the unchanged Stardust balance and the seating order. Store the bench mid-queue and verify that the same agents are still waiting in order.
-- Buy the wizard hat for 12 Stardust and equip it on five open Claude chats. Verify a single charge, unchanged Timber and an unchanged Dot outfit. Reopen the world and re-equip the hat for free.
+- Preview a runner and cancel. Buy the runner and queue bench with 18 Timber. Verify both placements, the unchanged Stardust balance and the seating order. Store the bench mid-queue and verify that the same agents are still waiting in order.
+- Buy the wizard hat for 24 Stardust and equip it on five open Claude chats. Verify a single charge, unchanged Timber and an unchanged Dot outfit. Reopen the world and re-equip the hat for free.
 - Try to buy an unaffordable outfit. The preview remains available and neither the wardrobe nor the balance changes.
 - Open the world halfway through a long process. The occupied slots and waiting order are immediately correct.
 - Run five Claude sessions in the same outfit. Identify and open the correct conversation and worktree for each.
