@@ -112,8 +112,9 @@ impl VersView {
             None => Task::ready(()),
         };
         let drawn = cx.background_spawn(async move {
-            pause.await;
-            let mut pixels = world.draw(began.elapsed().as_secs_f32());
+            // For the moment at which it will be seen.
+            let time = began.elapsed() + STEP;
+            let mut pixels = world.draw(time.as_secs_f32());
             for pixel in &mut pixels {
                 let [red, green, blue, cover] = *pixel;
                 let left = 255 - u32::from(cover);
@@ -128,6 +129,7 @@ impl VersView {
             }
             let [width, height] = world.size().map(|length| length as u32);
             let picture = RgbaImage::from_raw(width, height, pixels.into_flattened())?;
+            pause.await;
             Some(Arc::new(RenderImage::new(vec![Frame::new(picture)])))
         });
         self.drawing = Some(cx.spawn_in(window, async move |this, cx| {

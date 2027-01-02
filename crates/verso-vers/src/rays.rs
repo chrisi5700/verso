@@ -132,7 +132,10 @@ impl Rays {
             }
             if node.count == 0 {
                 let (first, second) = (index + 1, node.next as usize);
-                let near = [first, second].map(|half| meets(&self.nodes[half], far));
+                let near = [
+                    meets(&self.nodes[first], far),
+                    meets(&self.nodes[second], far),
+                ];
                 let order = match near {
                     [Some(a), Some(b)] if a <= b => [Some(second), Some(first)],
                     [Some(_), Some(_)] => [Some(first), Some(second)],

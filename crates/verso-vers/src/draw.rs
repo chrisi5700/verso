@@ -5,6 +5,7 @@ use crate::rays::Rays;
 use crate::shape::{Face, Shape};
 use crate::space::{UP, V, chance, ease};
 use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::f32::consts::TAU;
 use std::sync::LazyLock;
 
@@ -76,9 +77,13 @@ pub struct Eye {
 impl Eye {
     /// Where right, up and towards the viewer are.
     pub fn axes() -> [V; 3] {
-        let towards = V(1., 1., 0.86).unit();
-        let right = UP.cross(towards).unit();
-        [right, towards.cross(right), towards]
+        // Asked for with every corner.
+        static AXES: LazyLock<[V; 3]> = LazyLock::new(|| {
+            let towards = V(1., 1., 0.86).unit();
+            let right = UP.cross(towards).unit();
+            [right, towards.cross(right), towards]
+        });
+        *AXES
     }
 
     /// Where a point is in the picture, and how near it is.
@@ -332,6 +337,16 @@ impl Stage {
     /// The picture with what moves. Each pixel is red, green, blue and how
     /// much it covers, multiplied already. `flame` is how bright the fire is.
     pub fn draw(&self, actors: &[Actor], flame: f32) -> Vec<[u8; 4]> {
+        // More of them would mostly wait for each other, and builds need them.
+        static FEW: LazyLock<Option<ThreadPool>> =
+            LazyLock::new(|| ThreadPoolBuilder::new().num_threads(3).build().ok());
+        match &*FEW {
+            Some(few) => few.install(|| self.draw_now(actors, flame)),
+            None => self.draw_now(actors, flame),
+        }
+    }
+
+    fn draw_now(&self, actors: &[Actor], flame: f32) -> Vec<[u8; 4]> {
         let [width, height] = self.eye.size;
         let shadows: Vec<_> = actors.iter().map(|actor| self.shadow(actor)).collect();
         let mut picture = self.still.clone();
@@ -477,8 +492,19 @@ impl Stage {
                 let start = edges.map(|(from, to)| {
                     ((to.0 - from.0) * (py - from.1) - (to.1 - from.1) * (px - from.0)) / area
                 });
-                for x in columns.clone() {
-                    let along = (x - columns.start) as f32;
+                // Which part of the line is inside.
+                let (mut from, mut end) = (0_f32, columns.len() as f32);
+                for (start, change) in start.iter().zip(change) {
+                    let meets = (-1e-4 - start) / change;
+                    if change > 0. {
+                        from = from.max(meets.floor());
+                    } else if change < 0. {
+                        end = end.min(meets.ceil() + 1.);
+                    }
+                }
+                let inside = from as usize..(end.max(0.) as usize).min(columns.len());
+                for step in inside {
+                    let (x, along) = (columns.start + step, step as f32);
                     let first = start[0] + change[0] * along;
                     let second = start[1] + change[1] * along;
                     let third = start[2] + change[2] * along;
@@ -580,11 +606,15 @@ impl Lit<'_> {
         let [_, _, towards] = Eye::axes();
         // The light also gets a little around the edge, as with soft things.
         let sunny = ((normal.dot(SUN) + 0.2) / 1.2).max(0.) * self.sun;
-        let over = (normal.2 * 0.5 + 0.5).powf(0.8);
+        let over = normal.2 * 0.5 + 0.5;
+        let over = over * (1.25 - 0.25 * over);
         let close = ease(-0.1, 0.35, at.2) * 0.35 + 0.65;
         let sky = (air.horizon * 0.5).towards(air.sky.towards(air.horizon, 0.35), over) * close;
         let rim = (1. - normal.dot(towards).max(0.)).powi(3) * 0.3 * over;
-        let fire = fire_at(self.stage.fire, at, normal) * self.fire * air.fire;
+        let fire = match self.fire > 0. {
+            true => fire_at(self.stage.fire, at, normal) * self.fire * air.fire,
+            false => 0.,
+        };
         let light = air.sun * sunny
             + sky * (0.95 + rim)
             + self.lamps * (0.4 + 0.6 * over)
@@ -779,23 +809,23 @@ fn plain(pixel: &Pixel, sun: f32, sky: f32, flame: f32) -> [u8; 4] {
 }
 
 /// How many times its own size a ball keeps the light of the sky away.
-const REACH: f32 = 3.;
+const REACH: f32 = 2.4;
 
 /// How much of the sun and the sky a ball leaves for a place.
 fn shade(pixel: &Pixel, (center, radius): (V, f32)) -> (f32, f32) {
     let to = center - pixel.at;
     let square = to.dot(to);
-    let sun = SUN;
-    let along = to.dot(sun);
-    let from_sun = match along > 0. {
-        true => {
-            let beside = (to - sun * along).length();
-            // Softer the further away it falls.
-            let soft = radius * (0.12 + 0.1 * along);
-            1. - ease(radius + soft, radius - soft, beside) * 0.96
+    let along = to.dot(SUN);
+    let mut from_sun = 1.;
+    if along > 0. {
+        let beside = square - along * along;
+        // Softer the further away it falls.
+        let soft = radius * (0.12 + 0.1 * along);
+        // Most places are not in it, which is quickly seen.
+        if beside < (radius + soft) * (radius + soft) {
+            from_sun -= ease(radius + soft, radius - soft, beside.max(0.).sqrt()) * 0.96;
         }
-        false => 1.,
-    };
+    }
     let reach = radius * REACH;
     if square > reach * reach {
         return (from_sun, 1.);
