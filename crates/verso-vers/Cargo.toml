@@ -1,6 +1,6 @@
 [package]
 name = "verso-vers"
-description = "The little world of .vers files, drawn as pictures"
+description = "The little world of .vers files, drawn on the graphics card"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -9,8 +9,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bytemuck = "1"
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_materials_emissive_strength"] }
+half = "2"
+pollster = "0.4"
 rayon = "1.12"
-serde_json = "1"
+# The same as in GPUI, so that it is not built twice.
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "gif"] }

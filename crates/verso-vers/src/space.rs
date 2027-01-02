@@ -120,6 +120,14 @@ impl Default for Place {
 }
 
 impl Place {
+    pub fn new(axes: [V; 3], at: V) -> Self {
+        Self { axes, at }
+    }
+
+    pub fn axes(&self) -> [V; 3] {
+        self.axes
+    }
+
     pub fn at(at: V) -> Self {
         Self {
             axes: [V(1., 0., 0.), V(0., 1., 0.), UP],

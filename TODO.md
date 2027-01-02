@@ -289,7 +289,14 @@ A phone follows the chats over the user's Tailscale network
 A small world in which agents can be watched.
 
 - [x] An empty `.vers` file shows the house, where everybody plays what agents
-      will do. Decide with this whether the look is worth going on.
+      will do. The look was decided on with this.
+- [x] It is drawn on the graphics card, from models (`.glb`) and shaders
+      (`.wgsl`) in `crates/verso-vers`.
+- [ ] Keep the light on the surfaces instead of for each pixel. Now every new
+      size takes seconds on all threads, and so would new furniture.
+- [ ] GPUI copies each picture into its own texture. Once it can show ours,
+      `surface.rs` in `verso-vers` goes.
+- [ ] Colours and a language server for `.wgsl`.
 - [ ] Show the chats that are open, with a click that leads there.
 - [ ] Settings > Vers file, for one that is outside of all projects.
 

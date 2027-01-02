@@ -1,6 +1,6 @@
 //! Finds what a ray of light meets first.
 
-use crate::shape::Face;
+use crate::model::Face;
 use crate::space::V;
 
 /// How many faces are looked at one by one.
@@ -194,22 +194,27 @@ impl Rays {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shape::ball;
+    use crate::model::{Mesh, meshes};
     use crate::space::{UP, chance};
 
     #[test]
     fn the_nearest_face_is_found() {
-        let mut shape = ball(V::all(1.), 2);
-        shape.add(ball(V::all(1.), 2).at(0., 0., -5.));
-        let rays = Rays::new(&shape.faces);
+        // Two balls above each other.
+        let ball = &meshes().unwrap()[Mesh::Dot as usize];
+        let mut faces = ball.clone();
+        faces.extend(ball.iter().map(|face| Face {
+            corners: face.corners.map(|corner| corner - UP * 5.),
+            ..*face
+        }));
+        let rays = Rays::new(&faces);
         for seed in 0..200 {
-            let (x, y) = (chance(seed) - 0.5, chance(seed + 999) - 0.5);
+            let (x, y) = (chance(seed) * 0.4 - 0.2, chance(seed + 999) * 0.4 - 0.2);
             let from = V(x, y, 9.);
             let hit = rays.first(from, -UP).unwrap();
-            let on_ball = 9. - (1. - x * x - y * y).sqrt();
-            assert!((hit.far - on_ball).abs() < 0.03, "{} {on_ball}", hit.far);
+            let on_ball = 9. - (0.37_f32.powi(2) - x * x - y * y).sqrt();
+            assert!((hit.far - on_ball).abs() < 0.02, "{} {on_ball}", hit.far);
             assert!(!rays.is_blocked(from, UP, 99.));
-            assert!(!rays.is_blocked(from, -UP, 7.9));
+            assert!(!rays.is_blocked(from, -UP, 8.6));
         }
         assert!(rays.first(V(3., 0., 9.), -UP).is_none());
     }

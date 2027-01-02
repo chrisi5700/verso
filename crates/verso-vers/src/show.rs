@@ -1,9 +1,10 @@
 //! What happens in the house. For now, everybody plays what agents will do.
 
-use crate::cast::{Hold, Kind, Pose, act, blink, log};
-use crate::draw::{Actor, Eye, Mood, Stage};
-use crate::house::{self, CHIMNEY, FIRE, PILLOW, SEATS};
-use crate::shape::{Shape, ball, block, lump};
+use crate::cast::{Hold, Kind, Pose, act, blink};
+use crate::light::{Eye, Lamp, Mood, Stage};
+use crate::model::{House, Mesh};
+use crate::paint::{Canvas, Painter};
+use crate::scene::{Part, Scene};
 use crate::space::{Place, V, chance, ease, mix};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
@@ -12,19 +13,55 @@ const JOB: f32 = 20.;
 /// After this long, everything begins again.
 pub const LOOP: f32 = 120.;
 
+/// Places in the house where something happens.
+struct Places {
+    fire: V,
+    chimney: V,
+    pillow: V,
+    /// Where those who wait sit, the next one first.
+    seats: [V; 2],
+}
+
 /// A view of the house, as large as its picture.
-pub struct World(Stage);
+pub struct World {
+    places: Places,
+    stage: Stage,
+    canvas: Canvas,
+}
 
 impl World {
     /// Takes seconds, as it works out the light. The quick one is ready much
     /// sooner, but rough.
-    pub fn new(width: usize, height: usize, mood: Mood, quick: bool) -> Self {
-        let house = house::build(mood);
+    pub fn new(
+        painter: &Painter,
+        [width, height]: [usize; 2],
+        mood: Mood,
+        quick: bool,
+    ) -> Result<Self, String> {
+        let house = House::read()?;
+        let places = Places {
+            fire: house.place("at-fire")?,
+            chimney: house.place("at-chimney")?,
+            pillow: house.place("at-pillow")?,
+            seats: [house.place("at-seat-1")?, house.place("at-seat-2")?],
+        };
+        let mut lamps = vec![Lamp {
+            at: house.place("at-lamp")?,
+            light: V(0.9, 0.62, 0.34),
+        }];
+        lamps.extend(house.places("at-bulb").map(|at| Lamp {
+            at,
+            light: V(0.066, 0.042, 0.021),
+        }));
+        let faces = house.faces(match mood {
+            Mood::Day => "window-day",
+            Mood::Evening => "window-evening",
+        });
         let [right, up, _] = Eye::axes();
         // As large as fits, with the chimney and its smoke.
         let (mut low, mut high) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
-        let corners = house.shape.faces.iter().flat_map(|face| face.corners);
-        for p in corners.chain([CHIMNEY + V(0., 0., 0.9)]) {
+        let corners = faces.iter().flat_map(|face| face.corners);
+        for p in corners.chain([places.chimney + V(0., 0., 0.9)]) {
             let (x, y) = (p.dot(right), p.dot(up));
             low = (low.0.min(x), low.1.min(y));
             high = (high.0.max(x), high.1.max(y));
@@ -36,25 +73,36 @@ impl World {
             scale,
             size: [width, height],
         };
-        Self(Stage::new(
-            &house.shape,
-            house.lamps,
-            FIRE,
-            eye,
-            mood,
-            quick,
-        ))
+        let mut stage = Stage::new(&faces, lamps, places.fire, eye, mood, quick);
+        let canvas = painter.canvas(&stage);
+        (stage.pixels, stage.nears) = Default::default();
+        Ok(Self {
+            places,
+            stage,
+            canvas,
+        })
     }
 
     pub fn size(&self) -> [usize; 2] {
-        self.0.eye().size
+        self.stage.eye.size
     }
 
-    /// The picture at this time in seconds. Each pixel is red, green, blue and
-    /// how much it covers, multiplied already.
-    pub fn draw(&self, time: f32) -> Vec<[u8; 4]> {
+    /// Draws the world at this time in seconds into a texture of its size, on
+    /// a colour of red, green and blue.
+    pub fn draw(
+        &self,
+        painter: &Painter,
+        time: f32,
+        under: [f32; 3],
+        encoder: &mut wgpu::CommandEncoder,
+        into: &wgpu::TextureView,
+    ) {
         let time = time.rem_euclid(LOOP);
-        self.0.draw(&actors(time), flame(time))
+        let scene = play(time, &self.places);
+        let (stage, flame) = (&self.stage, flame(time));
+        let [red, green, blue] = under;
+        let values = [flame, red, green, blue];
+        painter.paint(&self.canvas, stage, &scene, values, encoder, into);
     }
 }
 
@@ -131,19 +179,20 @@ fn walk(stops: &[Stop], time: f32) -> (V, f32, f32) {
     (at * (1. / count), facing.1.atan2(facing.0), speed)
 }
 
-fn actors(time: f32) -> Vec<Actor> {
-    let mut all = Vec::new();
+/// Everything that moves at this time.
+fn play(time: f32, places: &Places) -> Scene {
+    let mut scene = Scene::default();
     for turn in 0..3 {
-        builder(time + turn as f32 * JOB, turn as f32, &mut all);
+        builder(time + turn as f32 * JOB, turn as f32, places, &mut scene);
     }
-    family(time, &mut all);
-    all.push(ringer(time));
-    all.push(writer(time));
-    readers(time, &mut all);
-    sleeper(time, &mut all);
-    fire(time, &mut all);
-    smoke(time, &mut all);
-    all
+    family(time, &mut scene);
+    ringer(time, &mut scene);
+    writer(time, &mut scene);
+    readers(time, &mut scene);
+    sleeper(time, places, &mut scene);
+    fire(time, places, &mut scene);
+    smoke(time, places, &mut scene);
+    scene
 }
 
 fn breath(time: f32, who: f32) -> f32 {
@@ -151,10 +200,10 @@ fn breath(time: f32, who: f32) -> f32 {
 }
 
 /// Works at the furnace, goes to the end of the queue and moves up in it.
-fn builder(time: f32, who: f32, all: &mut Vec<Actor>) {
+fn builder(time: f32, who: f32, places: &Places, scene: &mut Scene) {
     let round = every(time, JOB * 3.);
     let at_fire = (2.28, 1.72);
-    let [next, last] = SEATS;
+    let [next, last] = places.seats;
     let out = FRAC_PI_2;
     let stops = [
         stop(0., at_fire.0, at_fire.1, 0.),
@@ -214,7 +263,7 @@ fn builder(time: f32, who: f32, all: &mut Vec<Actor>) {
     let squash = bump(round, 20.72, 21.05) + bump(round, 57.5, 57.75);
     pose.tall -= squash * 0.16 - bump(round, 20.45, 20.7) * 0.1;
     if round < 16.2 {
-        stoke(round, &mut pose, &mut facing, all);
+        stoke(round, &mut pose, &mut facing, places.fire, scene);
     }
     // Done!
     for start in [15.05, 15.5] {
@@ -233,11 +282,11 @@ fn builder(time: f32, who: f32, all: &mut Vec<Actor>) {
         pose.smile = 0.7;
     }
     (pose.at, pose.facing) = (at, facing);
-    all.push(act(Kind::Claudlet, &pose));
+    act(Kind::Claudlet, &pose, scene);
 }
 
 /// Takes a log from the pile, turns and throws it into the fire.
-fn stoke(round: f32, pose: &mut Pose, facing: &mut f32, all: &mut Vec<Actor>) {
+fn stoke(round: f32, pose: &mut Pose, facing: &mut f32, fire: V, scene: &mut Scene) {
     let to_pile = -1.9;
     let to_fire = -0.42;
     if round >= 15. {
@@ -265,13 +314,11 @@ fn stoke(round: f32, pose: &mut Pose, facing: &mut f32, all: &mut Vec<Actor>) {
     let fly = (at - (THROWN - 0.42)) / 0.42;
     if (0. ..1.).contains(&fly) {
         let from = V(2.68, 1.55, 0.55);
-        let mut way = from.towards(FIRE - V(0., 0.25, 0.2), fly);
+        let mut way = from.towards(fire - V(0., 0.25, 0.2), fly);
         way.2 += (fly * PI).sin() * 0.28;
         let place = Place::at(way).yaw(1.2 - fly).roll(fly * 3.);
-        all.push(Actor {
-            shape: log(0.52, 0.095).put(&place),
-            balls: vec![(way, 0.12)],
-        });
+        let body = scene.body(vec![(way, 0.12)]);
+        scene.put(Some(body), Mesh::Log, place);
     }
     // The flash makes it blink and lean back.
     let flash = bump(at, THROWN, THROWN + 0.9);
@@ -287,7 +334,7 @@ fn stoke(round: f32, pose: &mut Pose, facing: &mut f32, all: &mut Vec<Actor>) {
 }
 
 /// One with its subagents, which follow it like ducklings.
-fn family(time: f32, all: &mut Vec<Actor>) {
+fn family(time: f32, scene: &mut Scene) {
     const ROUND: f32 = 30.;
     let way = |time: f32| {
         let stops = [
@@ -339,7 +386,7 @@ fn family(time: f32, all: &mut Vec<Actor>) {
         ];
         pose.tall = 0.97 + (time * 10.).sin() * 0.03;
     }
-    all.push(act(Kind::Claudlet, &pose));
+    act(Kind::Claudlet, &pose, scene);
     for child in 0..3 {
         let number = child as f32;
         let late = 0.62 + number * 0.44;
@@ -389,12 +436,12 @@ fn family(time: f32, all: &mut Vec<Actor>) {
             small.hands = [turn; 2];
             small.facing = PI / 4. + (number - 1.) * 0.2;
         }
-        all.push(act(Kind::Claudlet, &small));
+        act(Kind::Claudlet, &small, scene);
     }
 }
 
 /// Needs an answer, and holds up its bell until there is one.
-fn ringer(time: f32) -> Actor {
+fn ringer(time: f32, scene: &mut Scene) {
     let at = every(time, 6.);
     let ring = if at < 1.1 {
         (at * 24.).sin() * ease(1.1, 0.3, at)
@@ -414,11 +461,11 @@ fn ringer(time: f32) -> Actor {
         smile: 0.35,
         ..Pose::default()
     };
-    act(Kind::Claudlet, &pose)
+    act(Kind::Claudlet, &pose, scene);
 }
 
 /// Writes at the desk. Stops now and then to read what it wrote.
-fn writer(time: f32) -> Actor {
+fn writer(time: f32, scene: &mut Scene) {
     let at = every(time, 10.);
     let types = ease(0., 0.3, at) * ease(7.2, 6.9, at);
     let beat = time * 15.;
@@ -441,11 +488,11 @@ fn writer(time: f32) -> Actor {
         smile: 0.3,
         ..Pose::default()
     };
-    act(Kind::Claudlet, &pose)
+    act(Kind::Claudlet, &pose, scene);
 }
 
 /// A dot with a book, and a small one that wants to see it too.
-fn readers(time: f32, all: &mut Vec<Actor>) {
+fn readers(time: f32, scene: &mut Scene) {
     let at = every(time, 6.);
     let float = (time * 1.6).sin() * 0.06;
     let page = ((at - 4.6) / 0.7).clamp(0., 1.);
@@ -463,7 +510,7 @@ fn readers(time: f32, all: &mut Vec<Actor>) {
         smile: 0.4 * wow,
         ..Pose::default()
     };
-    all.push(act(Kind::Dot, &pose));
+    act(Kind::Dot, &pose, scene);
     let float = (time * 2.7).sin() * 0.07;
     let peeks = ease(0.1, 0.5, (time * 0.5).sin());
     let small = Pose {
@@ -477,14 +524,14 @@ fn readers(time: f32, all: &mut Vec<Actor>) {
         hands: [0.2 + peeks * 0.4; 2],
         ..Pose::default()
     };
-    all.push(act(Kind::Dot, &small));
+    act(Kind::Dot, &small, scene);
 }
 
 /// Has reached a limit, and sleeps until it is over.
-fn sleeper(time: f32, all: &mut Vec<Actor>) {
+fn sleeper(time: f32, places: &Places, scene: &mut Scene) {
     let breath = (time * 1.25).sin();
     let pose = Pose {
-        at: PILLOW + V(0., 0.14, 0.02),
+        at: places.pillow + V(0., 0.14, 0.02),
         facing: FRAC_PI_2 - 0.35,
         lean: -0.5,
         sway: 0.1,
@@ -492,10 +539,11 @@ fn sleeper(time: f32, all: &mut Vec<Actor>) {
         eyes: 0.,
         ..Pose::default()
     };
-    let mut body = act(Kind::Dot, &pose);
-    body.shape.add(house::blanket(0.03 + breath * 0.03));
-    body.balls.push((V(0.78, 1.5, 0.5), 0.45));
-    all.push(body);
+    let who = act(Kind::Dot, &pose, scene);
+    scene.bodies[who].push((V(0.78, 1.5, 0.5), 0.45));
+    // It lies over them, and moves with their breath.
+    let blanket = Place::at(V(0.78, 1.25, 0.47)).stretch(V(1., 1., 1. + breath * 0.08));
+    scene.put(Some(who), Mesh::Blanket, blanket);
     for index in 0..3 {
         let age = every(time + index as f32 * 1.6, 4.8) / 4.8;
         let size = ease(0., 0.15, age) * ease(1., 0.75, age) * mix(0.15, 0.32, age);
@@ -507,77 +555,50 @@ fn sleeper(time: f32, all: &mut Vec<Actor>) {
             .yaw(-PI / 4.)
             .stretch(V(-size, size, size))
             .roll((age * 6.).sin() * 0.2);
-        all.push(Actor {
-            shape: letter().put(&place),
-            balls: Vec::new(),
-        });
+        scene.put(None, Mesh::Letter, place);
     }
 }
 
-/// A Z that faces the viewer.
-fn letter() -> Shape {
-    let mut shape = Shape::default();
-    for z in [-0.5, 0.35] {
-        shape.add(block(V(0.9, 0.2, 0.2), 0.03).at(0., 0., z));
-    }
-    let place = Place::at(V(0., 0., 0.02)).roll(0.72);
-    shape.add(block(V(0.2, 0.19, 1.), 0.03).at(0., 0., -0.5).put(&place));
-    shape.color(0xFFFFFF).glow(0.95)
-}
-
-fn fire(time: f32, all: &mut Vec<Actor>) {
-    let strong = flame(time);
-    let mut shape = Shape::default();
-    for (index, (x, y, wide, tall, color, glow)) in [
-        (-0.2, 0.66, 0.17, 0.42, 0xFF6A1F, 1.1),
-        (0.22, 0.64, 0.16, 0.38, 0xFF7426, 1.1),
-        (0.02, 0.62, 0.23, 0.6, 0xFF7E22, 1.15),
-        (-0.08, 0.74, 0.14, 0.4, 0xFFB23E, 1.3),
-        (0.12, 0.75, 0.12, 0.32, 0xFFBE4A, 1.3),
-        (0.02, 0.8, 0.085, 0.22, 0xFFE9A0, 1.5),
+fn fire(time: f32, places: &Places, scene: &mut Scene) {
+    let strong = flame(time).min(1.45);
+    for (index, (x, y, wide, tall, mesh)) in [
+        (-0.2, 0.66, 0.17, 0.42, Mesh::Flame),
+        (0.22, 0.64, 0.16, 0.38, Mesh::Flame),
+        (0.02, 0.62, 0.23, 0.6, Mesh::Flame),
+        (-0.08, 0.74, 0.14, 0.4, Mesh::FlameInner),
+        (0.12, 0.75, 0.12, 0.32, Mesh::FlameInner),
+        (0.02, 0.8, 0.085, 0.22, Mesh::FlameCore),
     ]
     .into_iter()
     .enumerate()
     {
         let beat = time * (6.5 + index as f32 * 0.8) + index as f32 * 2.;
-        let tall = tall * (0.8 + 0.18 * beat.sin() + 0.1 * (beat * 1.7).sin()) * strong.min(1.45);
-        let mut tongue = ball(V::all(1.), 2).flat();
-        for face in &mut tongue.faces {
-            face.corners = face.corners.map(|p| {
-                // Pointed above, and the point sways.
-                let up = (p.2 * 0.5 + 0.5).clamp(0., 1.);
-                let thin = (1. - up * up * 0.93) * 1.15;
-                let sway = (beat * 0.8 - up * 2.5).sin() * 0.55 * up * up;
-                V(
-                    (p.0 * thin + sway) * wide,
-                    p.1 * thin * wide * 0.6,
-                    up * up.sqrt() * tall,
-                )
-            });
-        }
-        shape.add(tongue.color(color).glow(glow).at(FIRE.0 + x, y, 0.26));
+        let tall = tall * (0.8 + 0.18 * beat.sin() + 0.1 * (beat * 1.7).sin()) * strong;
+        let place = Place::at(V(places.fire.0 + x, y, 0.26));
+        scene.parts.push(Part {
+            mesh,
+            place: place.stretch(V(wide, wide, tall)),
+            body: None,
+            bend: [beat * 0.8, 0.55],
+        });
     }
     // Sparks.
     for index in 0..7 {
-        let age = every(time * 0.8 + index as f32 * 0.37, 1.);
-        let side = chance(index * 13 + (time * 0.8 + index as f32 * 0.37) as u32) - 0.5;
-        let spark = ball(V::all(0.022 * (1. - age)), 0)
-            .color(0xFFC861)
-            .glow(1.6);
+        let way = time * 0.8 + index as f32 * 0.37;
+        let age = every(way, 1.);
+        let side = chance(index * 13 + way as u32) - 0.5;
         let sway = (age * 9. + index as f32).sin() * 0.05;
-        shape.add(spark.at(
-            FIRE.0 + side * 0.6 + sway,
+        let at = V(
+            places.fire.0 + side * 0.6 + sway,
             0.85 + age * 0.35,
             0.4 + age * 0.95,
-        ));
+        );
+        let size = 0.022 * (1. - age);
+        scene.put(None, Mesh::Spark, Place::at(at).scale(size));
     }
-    all.push(Actor {
-        shape,
-        balls: Vec::new(),
-    });
 }
 
-fn smoke(time: f32, all: &mut Vec<Actor>) {
+fn smoke(time: f32, places: &Places, scene: &mut Scene) {
     for index in 0..5 {
         let age = every(time + index as f32 * 1.1, 5.5) / 5.5;
         let size = 0.3 * ease(0., 0.45, age) * ease(1., 0.55, age) + 0.02;
@@ -587,41 +608,68 @@ fn smoke(time: f32, all: &mut Vec<Actor>) {
         let drift = V(
             -age * age * 0.5,
             age * 0.25 + (age * 5. + index as f32).sin() * 0.08,
-            age * 1.25,
+            age * 1.25 + 0.05,
         );
-        let puff = lump(V(size, size, size * 0.85), 1, index).color(0xFFF4E8);
-        let at = CHIMNEY + drift + V(0., 0., 0.05);
-        all.push(Actor {
-            shape: puff.at(at.0, at.1, at.2),
-            balls: Vec::new(),
-        });
+        // Each one is turned, so that they look different.
+        let place = Place::at(places.chimney + drift).yaw(index as f32 * 2.4);
+        scene.put(None, Mesh::Puff, place.scale(size));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surface::Surface;
 
     #[test]
     fn it_can_be_drawn_at_any_size_and_time() {
+        // Needs something that draws, if only the processor.
+        let Ok(surface) = Surface::new() else {
+            return;
+        };
+        let painter = Painter::new(surface.device(), surface.queue(), Surface::FORMAT).unwrap();
         for [width, height] in [[1, 1], [90, 20], [60, 80]] {
-            let world = World::new(width, height, Mood::Evening, height == 20);
+            let size = [width, height];
+            let world = World::new(&painter, size, Mood::Evening, height == 20).unwrap();
+            let mut seen = Vec::new();
             for time in [0., 3., 1e6] {
-                assert_eq!(world.draw(time).len(), width * height);
+                let picture = surface.picture(size, |encoder, view| {
+                    world.draw(&painter, time, [0., 1., 0.], encoder, view);
+                });
+                let picture = picture.unwrap();
+                assert_eq!(picture.len(), width * height * 4);
+                seen.push(picture);
+            }
+            if width > 1 {
+                // There is a house, on the right colour, and somebody moves.
+                assert_eq!(seen[0][..4], [0, 255, 0, 255]);
+                assert!(seen[0].as_chunks().0.iter().any(|p| *p != [0, 255, 0, 255]));
+                assert!(seen[0] != seen[1]);
             }
         }
     }
 
     #[test]
     fn nobody_jumps_from_one_place_to_another() {
+        let places_in_house = Places {
+            fire: V(3.5, 0.95, 0.62),
+            chimney: V::default(),
+            pillow: V::default(),
+            seats: [V(5.55, 0.78, 0.46), V(6.65, 0.78, 0.46)],
+        };
         let places = |time: f32| {
-            let mut all = Vec::new();
+            let mut scene = Scene::default();
             for turn in 0..3 {
-                builder(time + turn as f32 * JOB, turn as f32, &mut all);
+                let (time, who) = (time + turn as f32 * JOB, turn as f32);
+                builder(time, who, &places_in_house, &mut scene);
             }
-            family(time, &mut all);
-            all.retain(|actor: &Actor| actor.balls.len() == 3);
-            all.iter().map(|actor| actor.balls[0].0).collect::<Vec<_>>()
+            family(time, &mut scene);
+            scene.bodies.retain(|body| body.len() == 3);
+            scene
+                .bodies
+                .iter()
+                .map(|body| body[0].0)
+                .collect::<Vec<_>>()
         };
         const STEP: f32 = 1. / 20.;
         // Both begin again after this.

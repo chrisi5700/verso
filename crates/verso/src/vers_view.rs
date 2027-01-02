@@ -1,5 +1,8 @@
 //! `.vers` files: a little house with those who work in Verso. `verso-vers`
 //! draws it; this keeps it moving while it is on screen.
+//!
+//! Pictures come back from the graphics card and are shown like any other
+//! image, as GPUI cannot show our texture. See `verso_vers::Surface`.
 
 use crate::theme::{self, rgb};
 use gpui::{
@@ -10,14 +13,13 @@ use gpui_component::ActiveTheme;
 use image::{Frame, RgbaImage};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use verso_vers::{Mood, World};
+use verso_vers::{Mood, Painter, Surface, World};
 
-/// Time between two pictures. More of them would look a little smoother, but
-/// builds need the processor too.
-const STEP: Duration = Duration::from_millis(50);
+/// Time between two pictures.
+const STEP: Duration = Duration::from_millis(33);
 /// How long the size has to stay the same before the light is worked out.
 const REST: Duration = Duration::from_millis(120);
-/// Larger pictures are stretched, as they would take too long.
+/// Larger pictures are stretched, as their light would take too long.
 const MOST_PIXELS: f32 = 2_400_000.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,7 +28,27 @@ struct Wish {
     mood: Mood,
 }
 
+/// Our connection to the graphics card.
+struct Card {
+    surface: Surface,
+    painter: Painter,
+}
+
+impl Card {
+    fn new() -> Result<Self, String> {
+        let surface = Surface::new()?;
+        let painter = Painter::new(surface.device(), surface.queue(), Surface::FORMAT)?;
+        Ok(Self { surface, painter })
+    }
+}
+
+/// How often drawing may fail before we stop trying.
+const TRIES: u32 = 3;
+
 pub(crate) struct VersView {
+    card: Option<Arc<Card>>,
+    failed: u32,
+    problem: Option<String>,
     world: Option<(Wish, Arc<World>)>,
     /// What is being prepared.
     making: Option<(Wish, Task<()>)>,
@@ -44,6 +66,9 @@ pub(crate) fn is_vers(path: &str) -> bool {
 impl VersView {
     pub fn new(focus: FocusHandle) -> Self {
         Self {
+            card: None,
+            failed: 0,
+            problem: None,
             world: None,
             making: None,
             drawing: None,
@@ -67,7 +92,7 @@ impl VersView {
                 false => Mood::Day,
             },
         };
-        if wish.size.contains(&0) {
+        if wish.size.contains(&0) || self.problem.is_some() {
             return;
         }
         let has = self.world.as_ref().map(|(has, _)| *has);
@@ -83,14 +108,27 @@ impl VersView {
         let making = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(REST).await;
             for quick in [true, false] {
-                let world = cx.background_spawn(async move {
-                    let [width, height] = wish.size;
-                    Arc::new(World::new(width, height, wish.mood, quick))
+                let Ok(card) = this.read_with(cx, |this, _| this.card.clone()) else {
+                    return;
+                };
+                let made = cx.background_spawn(async move {
+                    let card = match card {
+                        Some(card) => card,
+                        None => Arc::new(Card::new()?),
+                    };
+                    let world = World::new(&card.painter, wish.size, wish.mood, quick)?;
+                    Ok::<_, String>((card, Arc::new(world)))
                 });
-                let world = world.await;
+                let made = made.await;
                 // Fails only if the file or the window has been closed.
-                let _ = this.update_in(cx, |this, _, cx| {
-                    this.world = Some((wish, world));
+                let _ = this.update(cx, |this, cx| {
+                    match made {
+                        Ok((card, world)) => {
+                            this.card = Some(card);
+                            this.world = Some((wish, world));
+                        }
+                        Err(problem) => this.problem = Some(problem),
+                    }
                     cx.notify();
                 });
             }
@@ -101,34 +139,29 @@ impl VersView {
 
     /// Draws the next picture, unless that is being done.
     fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, world)) = self.world.as_ref().filter(|_| self.drawing.is_none()) else {
+        if self.drawing.is_some() {
+            return;
+        }
+        let (Some(card), Some((_, world))) = (self.card.clone(), &self.world) else {
             return;
         };
         let (world, began) = (world.clone(), self.began);
         let under = rgb(theme::EDITOR);
-        let under = [under.b, under.g, under.r].map(|part| (part * 255.) as u32);
         let pause = match self.picture {
             Some(_) => cx.background_executor().timer(STEP),
             None => Task::ready(()),
         };
         let drawn = cx.background_spawn(async move {
             // For the moment at which it will be seen.
-            let time = began.elapsed() + STEP;
-            let mut pixels = world.draw(time.as_secs_f32());
-            for pixel in &mut pixels {
-                let [red, green, blue, cover] = *pixel;
-                let left = 255 - u32::from(cover);
-                // The library wants blue first.
-                let on = |part: u8, under: u32| part.saturating_add((under * left / 255) as u8);
-                *pixel = [
-                    on(blue, under[0]),
-                    on(green, under[1]),
-                    on(red, under[2]),
-                    u8::MAX,
-                ];
-            }
-            let [width, height] = world.size().map(|length| length as u32);
-            let picture = RgbaImage::from_raw(width, height, pixels.into_flattened())?;
+            let time = (began.elapsed() + STEP).as_secs_f32();
+            let under = [under.r, under.g, under.b];
+            let size = world.size();
+            let pixels = card.surface.picture(size, |encoder, texture| {
+                world.draw(&card.painter, time, under, encoder, texture);
+            })?;
+            let [width, height] = size.map(|length| length as u32);
+            // Blue comes first, as the library wants it.
+            let picture = RgbaImage::from_raw(width, height, pixels)?;
             pause.await;
             Some(Arc::new(RenderImage::new(vec![Frame::new(picture)])))
         });
@@ -137,11 +170,21 @@ impl VersView {
             // Fails only if the file or the window has been closed.
             let _ = this.update_in(cx, |this, window, cx| {
                 this.drawing = None;
-                let old = std::mem::replace(&mut this.picture, drawn);
+                cx.notify();
+                let Some(drawn) = drawn else {
+                    // The card may have been away. All of it is made again.
+                    (this.card, this.world) = (None, None);
+                    this.failed += 1;
+                    if this.failed == TRIES {
+                        this.problem = Some("The graphics card stopped drawing.".into());
+                    }
+                    return;
+                };
+                this.failed = 0;
+                let old = this.picture.replace(drawn);
                 if let Some(old) = old {
                     cx.drop_image(old, Some(window));
                 }
-                cx.notify();
             });
         }));
     }
@@ -149,8 +192,15 @@ impl VersView {
 
 impl Render for VersView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let picture = self.picture.clone();
-        let is_empty = picture.is_none();
+        let problem = self.problem.as_ref();
+        let note = match problem {
+            Some(problem) => Some(format!("The house cannot be drawn: {problem}")),
+            None => self
+                .picture
+                .is_none()
+                .then(|| "Lighting the fire".to_owned()),
+        };
+        let picture = self.picture.clone().filter(|_| problem.is_none());
         let view = cx.entity();
         let area = canvas(
             move |bounds, window, cx| view.update(cx, |view, cx| view.place(bounds, window, cx)),
@@ -182,7 +232,7 @@ impl Render for VersView {
             .track_focus(&self.focus)
             .bg(rgb(theme::EDITOR))
             .child(area.size_full())
-            .children(is_empty.then(|| {
+            .children(note.map(|note| {
                 div()
                     .absolute()
                     .inset_0()
@@ -190,7 +240,7 @@ impl Render for VersView {
                     .items_center()
                     .justify_center()
                     .text_color(rgb(theme::MUTED))
-                    .child("Lighting the fire")
+                    .child(note)
             }))
     }
 }
