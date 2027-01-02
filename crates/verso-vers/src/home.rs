@@ -1,9 +1,9 @@
 //! What a `.vers` file says: what one has, where it is and who wears what.
 
 use crate::cast::{Kind, Look};
-use crate::catalog::{Catalog, On, Placed, Slot};
+use crate::catalog::{Catalog, On, Placed, Slot, fingerprint};
 use crate::library::Library;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What everybody begins with, so that the shop can be tried at once.
@@ -43,7 +43,8 @@ pub struct Counted {
     pub tokens_until: u64,
     pub commits: u64,
     /// For each repository, when its last counted commit was written, and
-    /// those written at about the same time.
+    /// those written at about the same time. The names are fingerprints, see
+    /// `name_of`, as people may show or share the file.
     pub repositories: BTreeMap<String, Until>,
     pub most_chats: u64,
     pub commands: u64,
@@ -58,9 +59,31 @@ pub struct Until {
     /// Those before never count.
     pub from: u64,
     pub time: u64,
-    /// When they were written and who by, as commits change their id when they
-    /// are rebased.
-    pub near: BTreeSet<String>,
+    /// When they were written, as commits change their id when they are
+    /// rebased. All of them are by the user.
+    #[serde(deserialize_with = "times")]
+    pub near: BTreeSet<u64>,
+}
+
+/// What a repository is called in the file, which does not tell where it is.
+pub fn name_of(repository: &str) -> String {
+    format!("{:016x}", fingerprint(repository))
+}
+
+/// Worlds from before had the address of the author behind each time.
+fn times<'de, D: Deserializer<'de>>(from: D) -> Result<BTreeSet<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Time {
+        Now(u64),
+        Before(String),
+    }
+    let all = Vec::<Time>::deserialize(from)?;
+    let all = all.into_iter().filter_map(|time| match time {
+        Time::Now(time) => Some(time),
+        Time::Before(text) => text.split(' ').next()?.parse().ok(),
+    });
+    Ok(all.collect())
 }
 
 /// A pull request as a work of art.
@@ -126,6 +149,13 @@ impl Home {
         if home.version > 1 {
             return Err("it was written by a newer Verso".into());
         }
+        // Worlds from before had the folders themselves.
+        let repositories = std::mem::take(&mut home.counted.repositories);
+        let repositories = repositories.into_iter().map(|(name, until)| {
+            let is_folder = name.contains(['/', '\\']);
+            (if is_folder { name_of(&name) } else { name }, until)
+        });
+        home.counted.repositories = repositories.collect();
         if home.began == 0 {
             home.began = now;
         }
@@ -358,6 +388,21 @@ mod tests {
         );
         let again = Home::read(&home.text(), &catalog, 9).unwrap();
         assert_eq!(again, home);
+    }
+
+    #[test]
+    fn a_world_from_before_loses_addresses_and_folders() {
+        let text = r#"
+            [counted.repositories."/home/sam/project"]
+            from = 5
+            time = 20
+            near = ["10 sam@example.com", "20 sam@example.com"]
+        "#;
+        let home = Home::read(text, &catalog().unwrap(), 7).unwrap();
+        let until = &home.counted.repositories[&name_of("/home/sam/project")];
+        assert_eq!((until.from, until.time), (5, 20));
+        assert_eq!(until.near, BTreeSet::from([10, 20]));
+        assert!(!home.text().contains("sam"));
     }
 
     #[test]

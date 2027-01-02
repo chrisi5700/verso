@@ -113,7 +113,7 @@ Themes can tie the house and outbuildings together. A woodland cottage might hav
 | Output tokens recorded by the IDE, without what is read again from the cache | Stardust | Provider outfits, hats, accessories and alternate gestures |
 | Commits by the user's GitHub account | Timber | Furniture, buildings, landscaping and architectural themes |
 
-The file keeps the time up to which commits were counted, and the identity of those around it. A Collect button adds the currency for newer ones; nothing is counted by itself. A commit counts once, also after a rebase or an amend, so the time it was written counts and not when it was last changed. Commits by others that were pulled do not count.
+The file keeps the time up to which commits were counted, and the times of those around it. Neither the address of the user nor the folder of a repository is in the file; a repository is a fingerprint there. A Collect button adds the currency for newer ones; nothing is counted by itself. A commit counts once, also after a rebase or an amend, so the time it was written counts and not when it was last changed. Commits by others that were pulled do not count.
 
 Both balances belong to the world. Tokens earned using one provider can pay for another provider's outfit. A purchase stays unlocked, and switching between owned items is free. Preview changes in the scene before buying. The shop is available only when deliberately opened.
 

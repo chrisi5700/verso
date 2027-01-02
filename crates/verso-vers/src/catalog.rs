@@ -135,6 +135,13 @@ pub struct Art {
     pub on: On,
 }
 
+/// FNV-1a, which is the same everywhere and forever.
+pub(crate) fn fingerprint(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 impl Catalog {
     pub fn read(text: &str) -> Result<Self, String> {
         toml::from_str(text).map_err(|error| format!("catalog.toml: {error}"))
@@ -165,10 +172,7 @@ impl Catalog {
     /// The work of art for this key. It is always the same one, as long as
     /// the catalog does not change.
     pub fn art_for(&self, key: &str) -> Option<&Art> {
-        // FNV-1a, which is the same everywhere and forever.
-        let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
+        let hash = fingerprint(key);
         // One in eight is rare.
         let rare = hash >> 40 & 7 == 0;
         let mut of_kind: Vec<_> = self.arts.iter().filter(|art| art.rare == rare).collect();

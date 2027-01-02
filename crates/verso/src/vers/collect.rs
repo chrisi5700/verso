@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use verso_git::Repository;
 use verso_github::{Hub, Own, State, Trouble};
-use verso_vers::{Catalog, Exhibit, Home};
+use verso_vers::{Catalog, Exhibit, Home, name_of};
 
 /// Output tokens for one Stardust. On a day with much work there are about a
 /// million of them, and on a quiet one some ten thousand.
@@ -30,8 +30,8 @@ pub const EARNED: [(&str, &str); 4] = [
 /// What was found since the last time. Finding it takes a while.
 pub struct Found {
     repository: String,
-    /// When commits were written, and by whom.
-    commits: Vec<(u64, String)>,
+    /// When commits of the user were written.
+    commits: Vec<u64>,
     /// When requests were made, and how many tokens came back.
     requests: Vec<(u64, u64)>,
     pulls: Vec<Exhibit>,
@@ -60,7 +60,7 @@ pub fn find(root: &Path, hub: &Hub, history: Option<&PathBuf>, chats: u64, home:
         Vec::new()
     });
     let login = own.first().map(|pull| pull.author.clone());
-    let repository = verso_agent::project_of(root).display().to_string();
+    let repository = name_of(&verso_agent::project_of(root).display().to_string());
     let now = super::file::now();
     let since = since(home, &repository, now);
     let commits = Repository::open(root).and_then(|repository| {
@@ -71,9 +71,7 @@ pub fn find(root: &Path, hub: &Hub, history: Option<&PathBuf>, chats: u64, home:
             author.eq_ignore_ascii_case(&email)
                 || login.as_ref().is_some_and(|login| is_hidden(author, login))
         });
-        Ok(all
-            .map(|(time, author)| (time.max(0) as u64, author))
-            .collect())
+        Ok(all.map(|(time, _)| time.max(0) as u64).collect())
     });
     let requests = match history {
         Some(history) => verso_agent::requests(Some(history)).0,
@@ -157,19 +155,16 @@ pub fn add(home: &mut Home, catalog: &Catalog, found: &Found, now: u64) -> Gain 
     let repositories = &mut home.counted.repositories;
     let until = repositories.entry(found.repository.clone()).or_default();
     until.from = until.from.max(since.min(now));
-    for (time, author) in &found.commits {
+    for time in &found.commits {
         // Clocks can be wrong.
-        if *time > since && *time <= now + DAY && until.near.insert(format!("{time} {author}")) {
+        if *time > since && *time <= now + DAY && until.near.insert(*time) {
             gain.timber += 1;
             until.time = until.time.max(*time);
         }
     }
     until.time = until.time.max(since);
     let old = until.time.saturating_sub(LATE);
-    let time_of = |key: &String| key.split(' ').next().and_then(|t| t.parse().ok());
-    until
-        .near
-        .retain(|key| time_of(key).is_some_and(|time: u64| time >= old));
+    until.near.retain(|time| *time >= old);
     home.counted.commits += gain.timber;
     home.timber += gain.timber;
 
@@ -225,8 +220,8 @@ mod tests {
 
     fn found(commits: &[u64], requests: &[(u64, u64)]) -> Found {
         Found {
-            repository: "/project".into(),
-            commits: commits.iter().map(|time| (*time, "a@b".into())).collect(),
+            repository: name_of("/project"),
+            commits: commits.to_vec(),
             requests: requests.to_vec(),
             pulls: Vec::new(),
             chats: 1,

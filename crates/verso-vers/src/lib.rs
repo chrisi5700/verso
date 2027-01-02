@@ -30,7 +30,7 @@ mod view;
 
 pub use cast::{Kind, Look};
 pub use catalog::{Art, Catalog, Item, On, PlaceInfo, Placed, Slot, Wear};
-pub use home::{Counted, Exhibit, Home, Piece, Shown, Until, turned};
+pub use home::{Counted, Exhibit, Home, Piece, Shown, Until, name_of, turned};
 pub use library::{Library, catalog};
 pub use life::{Doing, Guest, HOUSE, Life, Live, Seen};
 pub use light::Mood;
